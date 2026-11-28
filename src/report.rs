@@ -543,6 +543,9 @@ struct ChannelRollup {
     /// One record per refusal mismatch, for the gate to name (object, test
     /// type, method, which side delivered).
     refusal_mismatches: Vec<RefusalMismatch>,
+    /// Pairs whose two rows started from different input covariances (the
+    /// `input_cov_source` differs), named for the gate.
+    cov_source_mismatches: Vec<CovSourceMismatch>,
     /// Pairs the comparison could not judge: no fidelity metric was
     /// comparable AND the delivery rule had nothing to read on at least one
     /// side (a row with neither a metric nor a delivery signal). Counted in
@@ -574,6 +577,21 @@ struct ChannelRollup {
 /// A pair where the reference and the channel disagreed on whether the orbit
 /// was delivered: one side delivered, the other refused. Carried per channel
 /// so the summary JSON names it and `ci-check` can print it (empyrean-57o6n).
+/// A pair whose two sides started from different input covariances: the
+/// reference row's `input_cov_source` is not the channel row's. Two channels
+/// that did not start from the same SBDB covariance cannot be at parity, so the
+/// pair is not compared on its numbers; it is counted, never passing, and named.
+#[derive(Debug, Clone)]
+struct CovSourceMismatch {
+    object: String,
+    test_type: String,
+    dt_days: f64,
+    observer: Option<String>,
+    method: String,
+    reference_source: Option<String>,
+    channel_source: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 struct RefusalMismatch {
     object: String,
@@ -1018,6 +1036,7 @@ fn rollup_channels(results: &[ValidationResult]) -> Vec<ChannelRollup> {
         let mut n_refused_identically = 0;
         let mut n_refusal_mismatch = 0;
         let mut refusal_mismatches: Vec<RefusalMismatch> = Vec::new();
+        let mut cov_source_mismatches: Vec<CovSourceMismatch> = Vec::new();
         let mut by_tt_refused_identically: BTreeMap<String, usize> = BTreeMap::new();
         let mut by_tt_refusal_mismatch: BTreeMap<String, usize> = BTreeMap::new();
         let mut n_unjudged = 0;
@@ -1077,6 +1096,21 @@ fn rollup_channels(results: &[ValidationResult]) -> Vec<ChannelRollup> {
             };
             n_compared += 1;
             *by_tt_compared.entry(r.test_type.clone()).or_default() += 1;
+            // Both rows must have started from the same input covariance: the
+            // same `input_cov_source` (the SBDB orbit id, or `none`). A pair
+            // that differs is named and never passes, whatever its numbers say.
+            if r.input_cov_source != core_r.input_cov_source {
+                cov_source_mismatches.push(CovSourceMismatch {
+                    object: r.object.clone(),
+                    test_type: r.test_type.clone(),
+                    dt_days: r.dt_days,
+                    observer: r.observer.clone(),
+                    method: refused_method_name(r),
+                    reference_source: core_r.input_cov_source.clone(),
+                    channel_source: r.input_cov_source.clone(),
+                });
+                continue;
+            }
             let mut row_max_diff = 0.0f64;
             // `any_metric_seen` is a separate flag so that rows where every
             // available metric diff is exactly 0.0 (the bit-identical case for
@@ -1328,6 +1362,7 @@ fn rollup_channels(results: &[ValidationResult]) -> Vec<ChannelRollup> {
             n_refused_identically,
             n_refusal_mismatch,
             refusal_mismatches,
+            cov_source_mismatches,
             n_unjudged,
             unjudged_rows,
             n_unreferenced,
@@ -1562,6 +1597,20 @@ fn write_summary(
                         "observer": m.observer,
                         "method": m.method,
                         "delivered_side": m.delivered_side,
+                    }))
+                    .collect::<Vec<_>>(),
+                "n_cov_source_mismatch": r.cov_source_mismatches.len(),
+                "cov_source_mismatches": r
+                    .cov_source_mismatches
+                    .iter()
+                    .map(|m| serde_json::json!({
+                        "object": m.object,
+                        "test_type": m.test_type,
+                        "dt_days": m.dt_days,
+                        "observer": m.observer,
+                        "method": m.method,
+                        "reference_source": m.reference_source,
+                        "channel_source": m.channel_source,
                     }))
                     .collect::<Vec<_>>(),
                 "n_unjudged": r.n_unjudged,
@@ -11800,8 +11849,8 @@ function ephSepArcsec(row, t1, t2) {{
 // Only Empyrean propagates a covariance, so these are defined only for the
 // Empyrean-vs-JPL pair: the offset vector normalized by Empyrean's propagated
 // covariance, d = sqrt(Δᵀ C⁻¹ Δ). d < 1 means the offset sits inside the 1σ
-// uncertainty ellipsoid. (The validation attaches a synthetic typical-NEO
-// input covariance, so d is measured against that propagated envelope.)
+// uncertainty ellipsoid. (The input covariance is the object's own SBDB
+// covariance, so d is measured against that propagated envelope.)
 function inv3(m) {{
     const a=m[0][0],b=m[0][1],c=m[0][2],d=m[1][0],e=m[1][1],f=m[1][2],g=m[2][0],h=m[2][1],i=m[2][2];
     const det = a*(e*i-f*h) - b*(d*i-f*g) + c*(d*h-e*g);
@@ -14902,6 +14951,51 @@ mod tests {
         assert_eq!(py_r.by_test_type["orbit_determination_radar"].n_compared, 0);
         assert_eq!(py_r.by_test_type["orbit_determination_radar"].n_rows, 1);
         assert_eq!(py_r.by_test_type["orbit_determination"].n_unreferenced, 0);
+    }
+
+    // A pair whose two rows started from different input covariances is not
+    // parity, whatever their numbers say: it is counted as compared, never
+    // passing, and named with both sources. Mutation: drop the source compare in
+    // the pairing loop → the mismatched pair passes → red.
+    #[test]
+    fn a_pair_that_started_from_different_covariances_is_named_and_never_passes() {
+        let mk = |channel: &str, src: &str| {
+            let mut r = parity_od_row(channel, "first_order_detection_on");
+            r.test_type = "propagation".to_string();
+            r.emp_pos_au = Some([1.0, 2.0, 3.0]);
+            r.input_cov_source = Some(src.to_string());
+            r
+        };
+        // Same numbers, different sources.
+        let rollups = rollup_channels(&[mk("core", "sbdb:220"), mk("python", "sbdb:118")]);
+        let py = rollup_for(&rollups, "python");
+        assert_eq!(py.n_total_compared, 1);
+        assert_eq!(py.n_passing, 0, "different covariances are not parity");
+        assert_eq!(py.cov_source_mismatches.len(), 1);
+        let m = &py.cov_source_mismatches[0];
+        assert_eq!(m.reference_source.as_deref(), Some("sbdb:220"));
+        assert_eq!(m.channel_source.as_deref(), Some("sbdb:118"));
+        // Same sources, same numbers: parity.
+        let rollups = rollup_channels(&[mk("core", "sbdb:220"), mk("python", "sbdb:220")]);
+        let py = rollup_for(&rollups, "python");
+        assert_eq!((py.n_passing, py.n_total_compared), (1, 1));
+        assert!(py.cov_source_mismatches.is_empty());
+        // The summary names the pair for ci-check.
+        let tmp =
+            std::env::temp_dir().join(format!("cov-source-summary-{}.json", std::process::id()));
+        let rollups = rollup_channels(&[mk("core", "sbdb:220"), mk("python", "none")]);
+        write_summary(&rollups, &[], &[], &tmp).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&tmp).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        let py = v["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["channel"] == "python")
+            .unwrap();
+        assert_eq!(py["n_cov_source_mismatch"], 1);
+        assert_eq!(py["cov_source_mismatches"][0]["channel_source"], "none");
     }
 
     // The summary's per-object reference counts are what `ci-check --plan`

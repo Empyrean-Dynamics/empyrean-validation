@@ -32,6 +32,7 @@ from pathlib import Path
 
 import pytest
 import run
+from golden import apophis_input_cov, with_seed
 
 _REPO = Path(__file__).resolve().parents[3]
 _DATA_DIR = "/Users/moeyensj/projects/empyrean/data"
@@ -85,7 +86,7 @@ _METHOD_TAGS = [
 def _prop_row(tag: str) -> dict:
     """One synthetic propagation plan row carrying BOGUS inherited per-method
     fields (as if copied from a rust input row) so the reset can be observed."""
-    return {
+    return with_seed({
         "object": "TestNEO",
         "population": "NEO",
         "epoch_mjd_tdb": _EPOCH,
@@ -105,7 +106,7 @@ def _prop_row(tag: str) -> dict:
         "orbit_delivered": False,
         "orbit_status": "LEAK",
         "emp_pos_cov_au2": [[9.0, 9.0, 9.0], [9.0, 9.0, 9.0], [9.0, 9.0, 9.0]],
-    }
+    })
 
 
 def _run(rows: list[dict], tmp_path: Path) -> list[dict]:
@@ -202,7 +203,7 @@ _EPH_METHOD_TAGS = ["first_order_detection_on", "second_order_detection_on"]
 def _eph_row(tag: str) -> dict:
     """One synthetic geocentric (``500``) ephemeris plan row, carrying BOGUS
     inherited per-method fields so the fill can be observed to overwrite them."""
-    return {
+    return with_seed({
         "object": "TestNEO",
         "population": "NEO",
         "epoch_mjd_tdb": _EPOCH,
@@ -220,7 +221,7 @@ def _eph_row(tag: str) -> dict:
         "cov_joint_width": 99,
         "cov_tri": [1.0, 2.0, 3.0],
         "resolved_method": "sigma_point",
-    }
+    })
 
 
 @pytest.fixture(scope="module")
@@ -394,21 +395,39 @@ def test_schema_pins_detect_schema_drift(tmp_path) -> None:
     assert run._MONTE_CARLO_SAMPLE_COUNT != consts["count"]
 
 
-def test_synthetic_covariance_matches_the_rust_channel() -> None:
-    """1 km (1σ) position, 1 mm·s⁻¹ (1σ) velocity, uncorrelated — bit-identical
-    to the rust / cli channels' synthetic_covariance."""
-    c = run._synthetic_covariance()
-    assert c.shape == (6, 6)
-    pos = (1.0 / 149_597_870.700) ** 2
-    vel = (1e-6 / 149_597_870.700 * 86_400.0) ** 2
-    for i in range(3):
-        assert c[i, i] == pos
-        assert c[i + 3, i + 3] == vel
-    # Uncorrelated: every off-diagonal exactly zero.
-    for i in range(6):
-        for j in range(6):
-            if i != j:
-                assert c[i, j] == 0.0
+def test_a_covariance_row_runs_from_the_seed_and_reports_its_source() -> None:
+    """A covariance-bearing row starts from the object's own SBDB covariance, in
+    the cometary state of the same solution at the covariance's own epoch, and
+    the row reports what it ran from. Mutation: build the arrays from the row's
+    Cartesian IC instead → the epoch / representation assertions go red."""
+    seed = apophis_input_cov()
+    arrays = run._seed_arrays(seed)
+    assert arrays["epochs"][0] == seed["epoch_mjd_tdb"] == 59215.0
+    assert arrays["representations"][0] == run._REP_COMETARY
+    assert arrays["frames"][0] == run._FRAME_ECLIPTIC_J2000
+    assert arrays["origins"][0] == run._ORIGIN_SUN
+    assert list(arrays["elements"][0]) == seed["elements"]
+    joint = arrays["joint_wire"][0]
+    assert list(joint["tri"]) == seed["tri"]
+    assert (joint["width"], joint["layout_present"]) == (seed["width"], seed["layout_present"])
+    assert run._input_cov_source(True, seed) == "sbdb:220"
+    assert run._input_cov_source(False, seed) == "none"
+
+
+def test_a_covariance_row_with_no_seed_is_refused_by_name() -> None:
+    """The channel never runs a covariance-bearing row without the object's SBDB
+    covariance. Mutation: default the missing seed → no raise → red."""
+    with pytest.raises(ValueError, match="carries no input_cov"):
+        run._require_input_cov("X first_order_detection_on", None)
+    with pytest.raises(ValueError, match="carries no input_cov"):
+        run._propagate_one(
+            object_id="X", population="NEO", epoch_mjd_tdb=60000.0,
+            target_t_mjd_tdb=60010.0, ic_pos_au=[1.0, 0.0, 0.0],
+            ic_vel_au_d=[0.0, 0.017, 0.0], ic_a1=0.0, ic_a2=0.0, ic_a3=0.0,
+            ic_g_alpha=0.0, ic_g_r0=0.0, ic_g_m=0.0, ic_g_n=0.0, ic_g_k=0.0,
+            ic_non_grav_dt=None, force_model="standard",
+            method_tag="first_order_detection_on", n_timing_runs=1,
+        )
 
 
 # ── Perturber exclusions and declined orbits ─────────────────────────────────

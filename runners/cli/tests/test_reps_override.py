@@ -18,6 +18,7 @@ from pathlib import Path
 
 import drive
 import pytest
+from golden import with_seed
 
 RECORDING_RUNNER = """#!{python}
 import sys
@@ -48,7 +49,7 @@ def _row(test_type: str, dt: float, **kw) -> dict:
         "excluded_perturbers_naif": [],
     }
     r.update(kw)
-    return r
+    return with_seed(r)
 
 
 def _entry(row: dict, reps) -> dict:

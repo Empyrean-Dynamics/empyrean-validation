@@ -845,7 +845,8 @@ pub fn has_radar_fixture(name: &str) -> bool {
 /// row.
 ///
 /// The engine generates a Gaussian mixture by κ-gating and AGM-splitting an
-/// object's own OD covariance at a close approach; an object with no close
+/// object's own SBDB covariance (the seed of every uncertainty row) at a close
+/// approach; an object with no close
 /// approach delivers a single second-order Gaussian, never a mixture, so a
 /// mixture row for it would describe work the engine never does. The caller
 /// supplies no mixture — "wide" is flight width at the encounter, not a wide

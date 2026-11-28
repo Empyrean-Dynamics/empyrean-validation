@@ -226,16 +226,13 @@ struct RunArgs {
     /// this and nothing else; CI sets it via the Makefile's CACHE_DIR).
     #[arg(long, default_value = "../../fixtures")]
     cache_dir: PathBuf,
-    /// Skip attaching a synthetic Cartesian covariance to the input
-    /// orbits. By default each test orbit carries a typical-NEO
-    /// covariance (1 km position σ, 1 mm/s velocity σ) so the
-    /// propagator dispatches to its Jet1 STM path — the path real users
-    /// hit because empyrean is uncertainty-first by design. Setting this
-    /// flag drops covariance and exercises the f64-only path for
-    /// like-for-like timing comparisons against external propagators
-    /// (kete, ASSIST) that don't propagate uncertainty.
+    /// Run only the uncertainty-free `none` method: no covariance is attached
+    /// to any input orbit, and the propagator takes its f64-only path. This is
+    /// the like-for-like timing against external propagators (kete, ASSIST)
+    /// that do not propagate uncertainty. By default every method also runs,
+    /// each starting from the object's own SBDB covariance.
     #[arg(long)]
-    no_covariance: bool,
+    uncertainty_free: bool,
     /// Print the candidate rows (JSON, one object per row, in the order the
     /// run emits them) for the objects in scope and exit. Needs no engine
     /// call: CI prep lists the rows and packs them into reference legs.
@@ -711,7 +708,7 @@ fn run(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
     let config = runner::ValidateConfig {
         tiers: args.tiers,
         n_timing_runs: args.n_timing_runs,
-        attach_covariance: !args.no_covariance,
+        uncertainty_axis: !args.uncertainty_free,
         select: select.as_deref().map(rows::RowSelection::from_rows),
         reps_override,
     };

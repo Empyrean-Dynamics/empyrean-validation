@@ -9,12 +9,16 @@ same schema. The combined JSONs feed into
 
 so the Distribution Channel Fidelity table can compare bindings.
 
-On first-order ephemeris rows this channel publishes the
-engine-delivered sky covariance (grouping with the core channel), while
-the rust channel keeps the harness projection as its golden with the
-delivered covariance beside it as a diagnostic, so the cross-channel
-matrix reads projection (rust) versus delivered (python / core) on those
-rows by design.
+Every row that runs an uncertainty method starts from the object's own JPL
+SBDB covariance: the rust channel's row carries it as ``input_cov`` (the full
+SBDB joint and the state of the same solution at the covariance's own epoch), and
+this channel runs the row from that seed, never from a covariance of its own
+making. A covariance-bearing row without a seed is refused by name. The row's
+``input_cov_source`` is what this channel actually ran from (``sbdb:<orbit_id>``,
+or ``none`` on a ``none`` row).
+
+On ephemeris rows this channel publishes the engine-delivered sky covariance,
+as the rust and core channels do.
 """
 
 from __future__ import annotations
@@ -73,11 +77,11 @@ _AU_KM = 149_597_870.700
 
 # ── Uncertainty-method axis (0.11 per-method products) ──────────────────────
 #
-# Schema `uncertainty_modes` method prefix → (attach_covariance, empyrean
+# Schema `uncertainty_modes` method prefix → (attach, empyrean
 # UncertaintyMethod). Mirrors the rust channel's `build_uncertainty_axes` and
 # the cli channel's `method_for_tag`: `none` is the covariance-free first-order
-# path; every other method attaches the synthetic covariance and runs its named
-# rung. The method is lowered to the low-level `_propagate` wire int via the
+# path; every other method attaches the object's own SBDB covariance (the row's
+# `input_cov`) and runs its named rung. The method is lowered to the low-level `_propagate` wire int via the
 # distribution's own `UncertaintyMethod` map, so the python channel asks for the
 # identical method the rust / cli channels ask for. Keyed on the method PREFIX —
 # the plan's `propagation_uncertainty` is a composite `<method>_<arm>` tag, so
@@ -167,19 +171,81 @@ _PER_METHOD_FIELDS = (
 )
 
 
-def _synthetic_covariance() -> np.ndarray:
-    """A synthetic typical-NEO 6×6 input covariance: 1 km (1σ) position, 1
-    mm·s⁻¹ (1σ) velocity, uncorrelated. Bit-identical to the rust / cli
-    channels' ``synthetic_covariance`` (same literals, same AU/km constant) so
-    a same-method cross-channel diff reflects binding drift, not a different
-    prior.
-    """
-    pos_var_au2 = (1.0 / _AU_KM) ** 2
-    vel_var_au2_d2 = (1e-6 / _AU_KM * 86_400.0) ** 2
-    cov = np.zeros((6, 6), dtype=np.float64)
-    cov[0, 0] = cov[1, 1] = cov[2, 2] = pos_var_au2
-    cov[3, 3] = cov[4, 4] = cov[5, 5] = vel_var_au2_d2
-    return cov
+# The seed's state is the engine's cometary representation (ecliptic J2000, Sun
+# centered; au, deg, MJD TDB): the object's own SBDB solution, at the epoch of
+# its own covariance. The wire codes mirror the C ABI's: representation
+# Cometary 2, frame EclipticJ2000 1, origin Sun 10 (its NAIF id).
+_REP_COMETARY = 2
+_FRAME_ECLIPTIC_J2000 = 1
+_ORIGIN_SUN = 10
+# Packed-joint tags of an SBDB-asserted state joint: kind linear, quality and
+# rank re-derived on ingestion, functional state, provenance asserted, source
+# SBDB (EMPYREAN_JOINT_* in the C header).
+_JOINT_KIND_LINEAR = 0
+_JOINT_QUALITY_PD = 0
+_JOINT_FUNCTIONAL_STATE = 0
+_JOINT_PROVENANCE_ASSERTED = 1
+_JOINT_ASSERTED_SOURCE_SBDB = 0
+
+
+def _require_input_cov(row_label: str, input_cov: dict | None) -> dict:
+    """The row's seed: the object's own SBDB covariance and the state of the same
+    solution, carried on the rust channel's row as ``input_cov``. A
+    covariance-bearing row without one is refused by name; the suite never makes a
+    covariance up, so there is nothing to attach in its place."""
+    if not input_cov:
+        raise ValueError(
+            f"{row_label}: a covariance-bearing row carries no input_cov (the object's "
+            "SBDB covariance); the channel never runs one without it"
+        )
+    return input_cov
+
+
+def _seed_arrays(input_cov: dict) -> dict:
+    """The orbit arrays and the packed-joint wire a seed runs from: the state at
+    the covariance's own epoch (cometary, ecliptic J2000, Sun), the SBDB-asserted
+    joint, and the solution's area-to-mass ratio when it has one."""
+    tri = np.ascontiguousarray(input_cov["tri"], dtype=np.float64)
+    width = int(input_cov["width"])
+    if tri.size != width * (width + 1) // 2:
+        raise ValueError(
+            f"input_cov triangle has {tri.size} entries, width {width} needs "
+            f"{width * (width + 1) // 2}"
+        )
+    amrat = input_cov.get("srp_amrat")
+    return {
+        "epochs": np.array([float(input_cov["epoch_mjd_tdb"])], dtype=np.float64),
+        "elements": np.array([input_cov["elements"]], dtype=np.float64),
+        "representations": np.array([_REP_COMETARY], dtype=np.int32),
+        "frames": np.array([_FRAME_ECLIPTIC_J2000], dtype=np.int32),
+        "origins": np.array([_ORIGIN_SUN], dtype=np.int32),
+        "has_srp": np.array([amrat is not None], dtype=np.uint8),
+        "srp_amrat": np.array([amrat if amrat is not None else 0.0], dtype=np.float64),
+        "srp_cr": np.array([1.0], dtype=np.float64),
+        "joint_wire": [
+            {
+                "layout_present": int(input_cov["layout_present"]),
+                "layout_considered": 0,
+                "layout_marginalized": 0,
+                "width": width,
+                "tri": tri,
+                "kind": _JOINT_KIND_LINEAR,
+                "quality": _JOINT_QUALITY_PD,
+                "cov_rank": 0,
+                "cov_null_axes": 0,
+                "cov_min_eig_corr": float("nan"),
+                "functional": _JOINT_FUNCTIONAL_STATE,
+                "provenance": _JOINT_PROVENANCE_ASSERTED,
+                "asserted_source": _JOINT_ASSERTED_SOURCE_SBDB,
+            }
+        ],
+    }
+
+
+def _input_cov_source(attach_cov: bool, input_cov: dict | None) -> str:
+    """What the row actually ran from: ``sbdb:<orbit_id>`` of the seed it was
+    handed, ``none`` for a covariance-free row."""
+    return f"sbdb:{input_cov['orbit_id']}" if attach_cov else "none"
 
 
 # C-ABI wire discriminant for a delivered covariance kind — the `cov_kind` the
@@ -439,11 +505,8 @@ def _fill_ephemeris_products(row: dict, result: dict, dec_rad: float) -> None:
     carries no kind, joint or resolved method, mirroring a ``none`` propagation
     row.
 
-    The published covariance is the engine-DELIVERED one on every row
-    including first order (grouping this channel with the core channel; the
-    rust channel keeps the harness projection as its golden), so a
-    first-order ephemeris row reads delivered-vs-projection against the rust
-    reference in the cross-channel matrix by design.
+    The published covariance is the engine-DELIVERED one on every row,
+    first order included, as on the rust and core channels.
     """
     status = build_orbit_statuses(result["outcomes"])
     outcome = status.outcome.to_pylist()[0]
@@ -553,16 +616,17 @@ def _propagate_one(
     ic_a1: float,
     ic_a2: float,
     ic_a3: float,
-    ic_g_alpha: float,
-    ic_g_r0: float,
-    ic_g_m: float,
-    ic_g_n: float,
-    ic_g_k: float,
+    ic_g_alpha: float | None,
+    ic_g_r0: float | None,
+    ic_g_m: float | None,
+    ic_g_n: float | None,
+    ic_g_k: float | None,
     ic_non_grav_dt: float | None,
     force_model: str,
     method_tag: str,
     n_timing_runs: int,
     excluded_perturbers_naif: list[int] | None = None,
+    input_cov: dict | None = None,
 ) -> tuple[list[float], float, dict] | _Declined | None:
     """Propagate once under ``method_tag``'s uncertainty method, returning
     ``(out_pos_au, min_time_ms, raw_result)``, the engine's refusal
@@ -570,9 +634,11 @@ def _propagate_one(
     The row's ``excluded_perturbers_naif`` rides the propagation config dict.
 
     The method is mapped to an ``UncertaintyMethod`` and lowered to the
-    low-level wire int; every method but ``none`` attaches the synthetic
-    covariance and requests the provenance-tagged readback so the caller can
-    read the 0.11 per-method products off ``raw_result``.
+    low-level wire int; every method but ``none`` runs from the row's
+    ``input_cov`` (the object's own SBDB covariance and the state of the same
+    solution; refused by name if absent) and requests the provenance-tagged
+    readback so the caller can read the 0.11 per-method products off
+    ``raw_result``.
     """
     tier = _TIER_TO_INT.get(force_model)
     if tier is None:
@@ -590,30 +656,46 @@ def _propagate_one(
     um_int = _UNCERTAINTY_METHOD_TO_INT[method]
 
     times = np.array([target_t_mjd_tdb], dtype=np.float64)
-    epochs = np.array([epoch_mjd_tdb], dtype=np.float64)
-    elements = np.array(
-        [
-            [
-                ic_pos_au[0],
-                ic_pos_au[1],
-                ic_pos_au[2],
-                ic_vel_au_d[0],
-                ic_vel_au_d[1],
-                ic_vel_au_d[2],
-            ]
-        ],
-        dtype=np.float64,
-    )
-    # Attach the synthetic typical-NEO covariance on every method but
-    # none (which runs covariance-free), same prior as the rust / cli
-    # channels so a same-method cross-channel diff reflects binding drift only.
-    covariances = np.zeros((1, 6, 6), dtype=np.float64)
+    # A covariance-bearing method runs from the object's own SBDB covariance, in
+    # the cometary state of the same solution at the covariance's epoch; `none`
+    # runs the Cartesian IC with no covariance at all.
+    seed_kwargs: dict = {}
     if attach_cov:
-        covariances[0] = _synthetic_covariance()
-    has_covariance = np.array([attach_cov])
-    representations = np.array([_REP_CARTESIAN], dtype=np.int32)
-    frames = np.array([_FRAME_ICRF], dtype=np.int32)
-    origins = np.array([0], dtype=np.int32)  # SSB
+        seed = _seed_arrays(
+            _require_input_cov(f"{object_id} {method_tag}", input_cov)
+        )
+        epochs = seed["epochs"]
+        elements = seed["elements"]
+        representations = seed["representations"]
+        frames = seed["frames"]
+        origins = seed["origins"]
+        seed_kwargs = {
+            "covariance": seed["joint_wire"],
+            "has_srp": seed["has_srp"],
+            "srp_amrat": seed["srp_amrat"],
+            "srp_cr": seed["srp_cr"],
+        }
+    else:
+        epochs = np.array([epoch_mjd_tdb], dtype=np.float64)
+        elements = np.array(
+            [
+                [
+                    ic_pos_au[0],
+                    ic_pos_au[1],
+                    ic_pos_au[2],
+                    ic_vel_au_d[0],
+                    ic_vel_au_d[1],
+                    ic_vel_au_d[2],
+                ]
+            ],
+            dtype=np.float64,
+        )
+        representations = np.array([_REP_CARTESIAN], dtype=np.int32)
+        frames = np.array([_FRAME_ICRF], dtype=np.int32)
+        origins = np.array([0], dtype=np.int32)  # SSB
+    # No 6x6 rides beside the joint: the packed joint is the one covariance home.
+    covariances = np.zeros((1, 6, 6), dtype=np.float64)
+    has_covariance = np.array([False])
     a1s = np.array([ic_a1 or 0.0], dtype=np.float64)
     a2s = np.array([ic_a2 or 0.0], dtype=np.float64)
     a3s = np.array([ic_a3 or 0.0], dtype=np.float64)
@@ -622,7 +704,8 @@ def _propagate_one(
     phot_system = np.array([-1], dtype=np.int32)
     # g(r) parameters: pass through if any are non-zero, else let the
     # binding default to inverse_square.
-    has_g = any(v != 0.0 for v in (ic_g_alpha, ic_g_r0, ic_g_m, ic_g_n, ic_g_k))
+    # Exactly the row's g(r) constants when it carries them, no zero guard.
+    has_g = None not in (ic_g_alpha, ic_g_r0, ic_g_m, ic_g_n, ic_g_k)
     ng_alphas = np.array([ic_g_alpha], dtype=np.float64) if has_g else None
     ng_r0s = np.array([ic_g_r0], dtype=np.float64) if has_g else None
     ng_ms = np.array([ic_g_m], dtype=np.float64) if has_g else None
@@ -681,6 +764,7 @@ def _propagate_one(
                 propagation_config_dict={
                     "excluded_perturbers_naif": _excluded_wire(excluded_perturbers_naif)
                 },
+                **seed_kwargs,
                 **mc_kwargs,
             )
         except Exception as e:  # noqa: BLE001
@@ -722,17 +806,18 @@ def _ephemeris_one(
     ic_a1: float,
     ic_a2: float,
     ic_a3: float,
-    ic_g_alpha: float,
-    ic_g_r0: float,
-    ic_g_m: float,
-    ic_g_n: float,
-    ic_g_k: float,
+    ic_g_alpha: float | None,
+    ic_g_r0: float | None,
+    ic_g_m: float | None,
+    ic_g_n: float | None,
+    ic_g_k: float | None,
     ic_non_grav_dt: float | None,
     obs_code: str,
     force_model: str,
     n_timing_runs: int,
     method_tag: str,
     excluded_perturbers_naif: list[int] | None = None,
+    input_cov: dict | None = None,
 ) -> tuple[float, float, float, float, float, dict] | _Declined | BaseException | None:
     """Generate ephemeris at target_t for obs_code under ``method_tag``'s
     uncertainty method, with the row's ``excluded_perturbers_naif`` on the
@@ -786,37 +871,54 @@ def _ephemeris_one(
     obs_vz = np.array(obs_states["vz"], dtype=np.float64)
     obs_epochs = np.array([target_t_mjd_tdb], dtype=np.float64)
 
-    epochs = np.array([epoch_mjd_tdb], dtype=np.float64)
-    elements = np.array(
-        [
-            [
-                ic_pos_au[0],
-                ic_pos_au[1],
-                ic_pos_au[2],
-                ic_vel_au_d[0],
-                ic_vel_au_d[1],
-                ic_vel_au_d[2],
-            ]
-        ],
-        dtype=np.float64,
-    )
-    # Same synthetic prior as the propagation path / rust / cli channels, on
-    # every method but none. The delivered sky covariance is then the
-    # engine's per-method projection, not the covariance-free default.
-    covariances = np.zeros((1, 6, 6), dtype=np.float64)
+    # Same seed as the propagation path / rust / c / cli channels, on every method
+    # but none: the object's own SBDB covariance and the state of the same
+    # solution. The delivered sky covariance is then the engine's per-method
+    # projection of it, not the covariance-free default.
+    seed_kwargs: dict = {}
     if attach_cov:
-        covariances[0] = _synthetic_covariance()
-    has_covariance = np.array([attach_cov])
-    representations = np.array([_REP_CARTESIAN], dtype=np.int32)
-    frames = np.array([_FRAME_ICRF], dtype=np.int32)
-    origins = np.array([0], dtype=np.int32)
+        seed = _seed_arrays(
+            _require_input_cov(f"{object_id} {method_tag}", input_cov)
+        )
+        epochs = seed["epochs"]
+        elements = seed["elements"]
+        representations = seed["representations"]
+        frames = seed["frames"]
+        origins = seed["origins"]
+        seed_kwargs = {
+            "covariance": seed["joint_wire"],
+            "has_srp": seed["has_srp"],
+            "srp_amrat": seed["srp_amrat"],
+            "srp_cr": seed["srp_cr"],
+        }
+    else:
+        epochs = np.array([epoch_mjd_tdb], dtype=np.float64)
+        elements = np.array(
+            [
+                [
+                    ic_pos_au[0],
+                    ic_pos_au[1],
+                    ic_pos_au[2],
+                    ic_vel_au_d[0],
+                    ic_vel_au_d[1],
+                    ic_vel_au_d[2],
+                ]
+            ],
+            dtype=np.float64,
+        )
+        representations = np.array([_REP_CARTESIAN], dtype=np.int32)
+        frames = np.array([_FRAME_ICRF], dtype=np.int32)
+        origins = np.array([0], dtype=np.int32)
+    covariances = np.zeros((1, 6, 6), dtype=np.float64)
+    has_covariance = np.array([False])
     a1s = np.array([ic_a1 or 0.0], dtype=np.float64)
     a2s = np.array([ic_a2 or 0.0], dtype=np.float64)
     a3s = np.array([ic_a3 or 0.0], dtype=np.float64)
     phot_h = np.array([np.nan], dtype=np.float64)
     phot_slope1 = np.array([np.nan], dtype=np.float64)
     phot_system = np.array([-1], dtype=np.int32)
-    has_g = any(v != 0.0 for v in (ic_g_alpha, ic_g_r0, ic_g_m, ic_g_n, ic_g_k))
+    # Exactly the row's g(r) constants when it carries them, no zero guard.
+    has_g = None not in (ic_g_alpha, ic_g_r0, ic_g_m, ic_g_n, ic_g_k)
     ng_alphas = np.array([ic_g_alpha], dtype=np.float64) if has_g else None
     ng_r0s = np.array([ic_g_r0], dtype=np.float64) if has_g else None
     ng_ms = np.array([ic_g_m], dtype=np.float64) if has_g else None
@@ -869,6 +971,7 @@ def _ephemeris_one(
                         "excluded_perturbers_naif": _excluded_wire(excluded_perturbers_naif)
                     }
                 },
+                **seed_kwargs,
                 **mc_kwargs,
             )
         except Exception as e:  # noqa: BLE001
@@ -1418,16 +1521,17 @@ def main() -> int:
                 ic_a1=r.get("ic_a1") or 0.0,
                 ic_a2=r.get("ic_a2") or 0.0,
                 ic_a3=r.get("ic_a3") or 0.0,
-                ic_g_alpha=r.get("ic_g_alpha") or 0.0,
-                ic_g_r0=r.get("ic_g_r0") or 0.0,
-                ic_g_m=r.get("ic_g_m") or 0.0,
-                ic_g_n=r.get("ic_g_n") or 0.0,
-                ic_g_k=r.get("ic_g_k") or 0.0,
+                ic_g_alpha=r.get("ic_g_alpha"),
+                ic_g_r0=r.get("ic_g_r0"),
+                ic_g_m=r.get("ic_g_m"),
+                ic_g_n=r.get("ic_g_n"),
+                ic_g_k=r.get("ic_g_k"),
                 ic_non_grav_dt=r.get("ic_non_grav_dt"),
                 force_model=r["force_model"],
                 method_tag=r.get("propagation_uncertainty"),
                 n_timing_runs=reps_override.get(_reps_key(r), args.n_timing_runs),
                 excluded_perturbers_naif=r.get("excluded_perturbers_naif"),
+                input_cov=r.get("input_cov"),
             )
             if isinstance(ret, _Declined):
                 _write_declined(new, ret)
@@ -1446,6 +1550,8 @@ def main() -> int:
             # per-orbit outcome table, and the retained mixture components.
             attach_cov = _METHOD_BY_TAG[_method_of(r["propagation_uncertainty"])][0]
             _fill_propagation_products(new, prop_result, attach_cov)
+            # What this channel actually ran the row from (its own echo).
+            new["input_cov_source"] = _input_cov_source(attach_cov, r.get("input_cov"))
 
         elif r["test_type"] == "orbit_determination":
             # "/"-bearing object names (comets / interstellars) store the
@@ -1663,17 +1769,18 @@ def main() -> int:
                 ic_a1=r.get("ic_a1") or 0.0,
                 ic_a2=r.get("ic_a2") or 0.0,
                 ic_a3=r.get("ic_a3") or 0.0,
-                ic_g_alpha=r.get("ic_g_alpha") or 0.0,
-                ic_g_r0=r.get("ic_g_r0") or 0.0,
-                ic_g_m=r.get("ic_g_m") or 0.0,
-                ic_g_n=r.get("ic_g_n") or 0.0,
-                ic_g_k=r.get("ic_g_k") or 0.0,
+                ic_g_alpha=r.get("ic_g_alpha"),
+                ic_g_r0=r.get("ic_g_r0"),
+                ic_g_m=r.get("ic_g_m"),
+                ic_g_n=r.get("ic_g_n"),
+                ic_g_k=r.get("ic_g_k"),
                 ic_non_grav_dt=r.get("ic_non_grav_dt"),
                 obs_code=obs_code,
                 force_model=r["force_model"],
                 n_timing_runs=reps_override.get(_reps_key(r), args.n_timing_runs),
                 method_tag=r.get("propagation_uncertainty"),
                 excluded_perturbers_naif=r.get("excluded_perturbers_naif"),
+                input_cov=r.get("input_cov"),
             )
             if isinstance(ret, _Declined):
                 _write_declined(new, ret)
@@ -1717,6 +1824,8 @@ def main() -> int:
             # read off the entry's own `joint` column, exactly as the rust
             # channel reads them off `entry.joint`.
             _fill_ephemeris_products(new, eph_result, dec_rad)
+            _eph_attach = _METHOD_BY_TAG[_method_of(r["propagation_uncertainty"])][0]
+            new["input_cov_source"] = _input_cov_source(_eph_attach, r.get("input_cov"))
 
         out_rows.append(new)
 

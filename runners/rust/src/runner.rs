@@ -33,16 +33,12 @@
 //!
 //! ## Ephemeris sky covariance
 //!
-//! The ephemeris sky covariance has two sources: the harness projection of
-//! the input covariance through the ephemeris Jacobian (the first-order sky
-//! covariance) and the engine's delivered per-method covariance. On
-//! `first_order` / `none` rows the **published** value stays
-//! the harness projection — the pinned first-order golden — and the delivered
-//! covariance is recorded only as a diagnostic (its RA/Dec σ difference, in
-//! `notes`), because switching the published value on these rows is a golden
-//! move that waits on a measured table from the first local run. On every
-//! other method the delivered covariance is the published one (there is no
-//! prior golden). See [`published_sky_covariance`].
+//! The published ephemeris sky covariance is the engine's own delivered
+//! per-method covariance on every row that carries one ([`published_sky_covariance`]).
+//! The harness no longer projects an input covariance of its own through the
+//! ephemeris Jacobian: the input is the object's SBDB covariance, in cometary
+//! elements at its own epoch, and no covariance of the suite's making exists to
+//! project.
 //!
 //! ## 0.11 per-method products, and what the 0.11 wrapper still does not carry
 //!
@@ -67,9 +63,8 @@
 //!   outcome (`outcomes[0]`) and, on a row the engine derived as a mixture, the
 //!   six pre-retention Gaussian-mixture tallies off the entry's `mixture_tally`
 //!   (absent → unset, never a fabricated zero). The published sky 2×2 the
-//!   harness compares still follows [`published_sky_covariance`] (the
-//!   first-order golden stays the harness projection, the delivered joint a
-//!   `notes` diagnostic beside it). See [`read_eph_products`].
+//!   harness compares is the delivered covariance ([`published_sky_covariance`]).
+//!   See [`read_eph_products`].
 //! - **OD transport rows** (`orbit_determination_transport`) carry, per method,
 //!   the post-fit transport of the fitted covariance, reading the same wrapper
 //!   products (delivered packed joint, resolved kind, per-orbit outcome,
@@ -133,12 +128,14 @@ use crate::rows::{DroppedRow, RepsOverride, RowId, RowSelection};
 pub struct ValidateConfig {
     pub tiers: Vec<String>,
     pub n_timing_runs: usize,
-    /// Attach a synthetic Cartesian covariance to every input orbit so
-    /// the propagator dispatches to Jet1 (STM-bearing) integration —
-    /// the production hot path. Set to false to drop covariance and
-    /// exercise the f64-only path (useful for head-to-head timing vs
-    /// external propagators that don't propagate uncertainty).
-    pub attach_covariance: bool,
+    /// Sweep the full uncertainty-method axis. Every method but `none`
+    /// starts from the object's own SBDB covariance
+    /// ([`empyrean_validation::seed`]): the propagator dispatches to Jet1
+    /// (STM-bearing) integration, the production hot path. Set to false to
+    /// run only the `none` method, which attaches no covariance at all and
+    /// exercises the f64-only path (the like-for-like timing against external
+    /// propagators that do not propagate uncertainty).
+    pub uncertainty_axis: bool,
     /// Compute only these rows (a CI reference leg). `None` computes every
     /// candidate row of the selected objects.
     pub select: Option<RowSelection>,
@@ -160,78 +157,11 @@ impl Default for ValidateConfig {
         Self {
             tiers: FORCE_MODEL_TIERS.iter().map(|s| s.to_string()).collect(),
             n_timing_runs: 3,
-            attach_covariance: true,
+            uncertainty_axis: true,
             select: None,
             reps_override: RepsOverride::default(),
         }
     }
-}
-
-// ── Observation-sensitivity row order ───────────────────────────────
-//
-// The engine's observation Jacobian is `[6][n_params]` row-major, and
-// its six output rows are the spherical topocentric observable in this
-// order. Every layer between the engine and this runner (empyrean-core,
-// the C ABI, the safe wrapper) marshals it through unreordered, so these
-// indices are the contract on both sides of the FFI boundary.
-//
-// The angle rows (RA, Dec, and their rates) arrive in degrees per input
-// unit; the range rows arrive in AU per input unit. Reading row 0 as RA
-// therefore yields neither the right observable nor the right unit
-// (empyrean-9666l: this runner published a range/RA covariance under the
-// `emp_radec_cov_arcsec2` name until the pin test below was added).
-//
-// These were local copies while the pin sat at 0.9.0, whose wrapper did
-// not export them. It does now, so they come from the crate: the row
-// order is the FFI contract, and a local copy of a contract is a second
-// place for it to drift. (`SENSITIVITY_ROW_RANGE` is imported by the pin
-// test alone — it names the row that was being misread, and the
-// projection itself never touches it.)
-use empyrean::{SENSITIVITY_ROW_DEC, SENSITIVITY_ROW_RA};
-
-/// Project the input-state covariance onto the sky plane through the
-/// ephemeris Jacobian: \\(C_\text{radec} = J C_\text{in} J^\top\\) over
-/// the RA and Dec rows, returned as a 2×2 in arcsec² with the RA
-/// row/column scaled by cosδ so it matches `d_ra_arcsec`.
-///
-/// `jacobian` is the row-major `[6][n_params]` block as the wrapper
-/// hands it over; only the first six columns are projected, because
-/// `cin` is the 6×6 state covariance and the remaining columns (when a
-/// wide chain carried non-gravitational or other solved-for parameters)
-/// have no counterpart in it.
-///
-/// Returns `None` when the block is too short or too narrow to carry the
-/// rows this needs, rather than indexing past its end.
-fn project_sky_covariance(
-    jacobian: &[f64],
-    n_params: usize,
-    cin: &[[f64; 6]; 6],
-    dec_rad: f64,
-) -> Option<[[f64; 2]; 2]> {
-    if n_params < 6 || jacobian.len() < (SENSITIVITY_ROW_DEC + 1) * n_params {
-        return None;
-    }
-    // Row stride is n_params, and each row is truncated to its 6 state
-    // columns.
-    let state_row = |r: usize| &jacobian[r * n_params..r * n_params + 6];
-    let hra = state_row(SENSITIVITY_ROW_RA);
-    let hdec = state_row(SENSITIVITY_ROW_DEC);
-
-    let quad = |ha: &[f64], hb: &[f64]| {
-        let mut s = 0.0;
-        for i in 0..6 {
-            for j in 0..6 {
-                s += ha[i] * cin[i][j] * hb[j];
-            }
-        }
-        s
-    };
-    let cosd = dec_rad.cos();
-    let deg2_to_arcsec2 = 3600.0_f64 * 3600.0;
-    let c_ra_ra = quad(hra, hra) * cosd * cosd * deg2_to_arcsec2;
-    let c_ra_dec = quad(hra, hdec) * cosd * deg2_to_arcsec2;
-    let c_dec_dec = quad(hdec, hdec) * deg2_to_arcsec2;
-    Some([[c_ra_ra, c_ra_dec], [c_ra_dec, c_dec_dec]])
 }
 
 fn tier_from_str(s: &str) -> ForceModelTier {
@@ -320,6 +250,20 @@ fn orbit_outcome_channel(
             false,
             format!("failed:{}", propagate_failure_variant(*code, message)),
         ),
+    }
+}
+
+/// Why an ephemeris call delivered no entry: the per-orbit outcome's own
+/// `failed:<variant>` and the engine's text when it declined the orbit, else the
+/// bare fact.
+fn no_entry_reason(outcome: Option<&empyrean::OrbitOutcome>) -> String {
+    match outcome {
+        Some(empyrean::OrbitOutcome::Failed { code, message }) => format!(
+            "the ephemeris returned no entry: failed:{} {}",
+            propagate_failure_variant(*code, message),
+            message.replace(['\n', '\r'], " ")
+        ),
+        _ => "the ephemeris returned no entry".to_string(),
     }
 }
 
@@ -484,9 +428,8 @@ fn read_prop_products(
 /// (AU, deg), so the sky block is rows/columns 1 (RA) and 2 (Dec) read in
 /// deg². The RA row and column are scaled by cosδ so the result matches
 /// `d_ra_arcsec`, and deg² is converted to arcsec² — the same convention
-/// [`project_sky_covariance`] applies to the harness projection, so a
-/// first-order row reads the same quantity whether it comes from the
-/// engine's delivered covariance or from the projection fallback.
+/// the observation's own `d_ra_arcsec` uses, so the published covariance and
+/// the offset it is read against are in the same unit.
 fn delivered_sky_covariance(cov6: &[[f64; 6]; 6], dec_rad: f64) -> [[f64; 2]; 2] {
     const RA: usize = 1;
     const DEC: usize = 2;
@@ -498,52 +441,11 @@ fn delivered_sky_covariance(cov6: &[[f64; 6]; 6], dec_rad: f64) -> [[f64; 2]; 2]
     [[c_ra_ra, c_ra_dec], [c_ra_dec, c_dec_dec]]
 }
 
-/// The RA/Dec σ difference (delivered − projection, arcsec) recorded as a
-/// diagnostic note on a first-order ephemeris row whose published sky
-/// covariance stays the harness projection. `None` when either covariance
-/// is absent (there is nothing to compare).
-fn sky_covariance_diagnostic(
-    projected: Option<[[f64; 2]; 2]>,
-    delivered: Option<[[f64; 2]; 2]>,
-) -> Option<String> {
-    let (p, d) = (projected?, delivered?);
-    // Diagonal σ in arcsec (the 2×2 is a variance block in arcsec²).
-    let sigma = |m: [[f64; 2]; 2], i: usize| m[i][i].max(0.0).sqrt();
-    let d_sigma_ra = sigma(d, 0) - sigma(p, 0);
-    let d_sigma_dec = sigma(d, 1) - sigma(p, 1);
-    Some(format!(
-        "sky_cov_diag(delivered-projection): d_sigma_ra_arcsec={d_sigma_ra:.6e} d_sigma_dec_arcsec={d_sigma_dec:.6e}"
-    ))
-}
-
-/// Choose the ephemeris row's **published** sky covariance and its
-/// diagnostic note from the harness projection and the engine-delivered
-/// covariance.
-///
-/// On a first-order / f64 row the published value stays the harness
-/// projection — the pinned first-order golden — and the engine's delivered
-/// covariance is recorded only as a diagnostic (its RA/Dec σ against the
-/// projection, via [`sky_covariance_diagnostic`]): switching the published
-/// value on these rows is a golden move that waits on a measured table from
-/// the first local run. On every other method the delivered covariance is
-/// the published one (there is no prior golden), with the projection as the
-/// fallback when the engine returned no sky covariance for the row.
-fn published_sky_covariance(
-    uncertainty_tag: &str,
-    projected: Option<[[f64; 2]; 2]>,
-    delivered: Option<[[f64; 2]; 2]>,
-) -> (Option<[[f64; 2]; 2]>, Option<String>) {
-    use empyrean_validation::schema::uncertainty_modes as um;
-    // The first-order golden is kept on the covariance-free (`none`) and
-    // `first_order` rows; keyed on the tag's method PREFIX so it holds under
-    // any arm of those two methods.
-    let method = um::method_of(uncertainty_tag);
-    let first_order_pinned = method == Some(um::FIRST_ORDER) || method == Some(um::NONE);
-    if first_order_pinned {
-        (projected, sky_covariance_diagnostic(projected, delivered))
-    } else {
-        (delivered.or(projected), None)
-    }
+/// The ephemeris row's **published** sky covariance: the engine's delivered
+/// per-method covariance, `None` on a row that carries none (the `none`
+/// method). The harness makes no sky covariance of its own.
+fn published_sky_covariance(delivered: Option<[[f64; 2]; 2]>) -> Option<[[f64; 2]; 2]> {
+    delivered
 }
 
 /// The 0.11 per-method ephemeris products read off a delivered
@@ -620,10 +522,15 @@ struct UncertaintyAxis {
 /// The uncertainty-method axis each (object, tier, dt) propagation and each
 /// (object, site, dt) ephemeris row is swept under.
 ///
-/// With covariance attached (the production default) every object is swept
-/// under the engine's six production uncertainty surfaces; with covariance
-/// dropped only the covariance-free `f64` method runs (benchmark mode for a
-/// head-to-head against external propagators that carry no uncertainty).
+/// With the axis on (the production default) every object is swept under the
+/// engine's six production uncertainty surfaces, every one but `none` starting
+/// from **the object's own JPL SBDB covariance** from the pinned snapshot
+/// ([`empyrean_validation::seed`]), with the state of the same solution and
+/// epoch; an object whose record publishes none has those rows dropped as "no
+/// published covariance", never run with a made-up one. With the axis off only
+/// the `none` method runs, which attaches no covariance (benchmark mode for a
+/// like-for-like timing against external propagators that carry no
+/// uncertainty).
 ///
 /// A close-approach object (`is_close_approach`) additionally carries the
 /// `gaussian_mixture` arm: the engine splits the object's own
@@ -641,12 +548,9 @@ struct UncertaintyAxis {
 /// per-call convenience, not the validation-of-record seed): one suite-wide
 /// seed makes a seeded Monte-Carlo row a cross-channel bit check as well as
 /// a moment check.
-fn build_uncertainty_axes(
-    attach_covariance: bool,
-    is_close_approach: bool,
-) -> Vec<UncertaintyAxis> {
+fn build_uncertainty_axes(uncertainty_axis: bool, is_close_approach: bool) -> Vec<UncertaintyAxis> {
     use empyrean_validation::schema::uncertainty_modes as um;
-    if !attach_covariance {
+    if !uncertainty_axis {
         return vec![UncertaintyAxis {
             tag: um::NONE,
             attach: false,
@@ -729,7 +633,7 @@ pub fn candidate_rows(objs: &[&ValidationObject], config: &ValidateConfig) -> Ve
     let mut out = Vec::new();
     for obj in objs {
         let dt_list = obj.dt_days.unwrap_or(DEFAULT_DT_DAYS);
-        for axis in build_uncertainty_axes(config.attach_covariance, is_close_approach(obj.name)) {
+        for axis in build_uncertainty_axes(config.uncertainty_axis, is_close_approach(obj.name)) {
             let tag = um::compose(axis.tag, um::DETECTION_ON).to_string();
             for tier in &config.tiers {
                 for &dt in dt_list {
@@ -812,6 +716,107 @@ fn sky_residuals_arcsec(
     (d_ra_arcsec, d_dec_arcsec)
 }
 
+/// The orbit one axis of an object's sweep propagates, or `None` when the axis
+/// needs the object's SBDB covariance and the record publishes none.
+///
+/// - `attach == false` (the `none` method): the Horizons Cartesian state at the
+///   plan epoch with no covariance, the f64-only path.
+/// - `attach == true`: the SBDB solution's state at the covariance's own epoch
+///   with the covariance's packed joint ([`empyrean_validation::seed`]), plus the
+///   solution's non-gravitational model so the joint's axes have their values.
+fn axis_orbit(data: &ObjData, attach: bool) -> Option<Orbit> {
+    let mut orbit = if attach {
+        empyrean_validation::seed::engine_orbit(data.seed.as_ref()?)
+    } else {
+        Orbit::new(CoordinateState {
+            epoch: Epoch::from_mjd_tdb(data.epoch),
+            elements: [
+                data.ic_pos[0],
+                data.ic_pos[1],
+                data.ic_pos[2],
+                data.ic_vel[0],
+                data.ic_vel[1],
+                data.ic_vel[2],
+            ],
+            covariance: None,
+            representation: Representation::Cartesian,
+            frame: Frame::ICRF,
+            origin: Origin::SSB,
+        })
+    };
+    // Exactly what the SBDB record publishes, with no guard: each of A1..A3, the
+    // g(r) constants, and DT whenever present (DT only delays the A terms, so it
+    // changes nothing with every A at zero; a joint's DT axis with no DT on the
+    // orbit is the engine's own named refusal).
+    orbit = orbit
+        .with_nongrav(data.a1, data.a2, data.a3)
+        .with_g_function(data.ng_alpha, data.ng_r0, data.ng_m, data.ng_n, data.ng_k)
+        .with_non_grav_dt(data.ng_dt);
+    Some(orbit)
+}
+
+/// The `input_cov_source` a propagation / ephemeris row of `data` carries under
+/// `uncertainty_tag`: `sbdb:<orbit_id>` when the method runs on the object's SBDB
+/// covariance, `none` on a `none` row.
+fn input_cov_source_of(data: &ObjData, uncertainty_tag: &str) -> String {
+    match uncertainty_modes_method(uncertainty_tag) {
+        Some(m) if empyrean_validation::seed::method_carries_covariance(m) => {
+            empyrean_validation::seed::source_of(data.seed.as_ref())
+        }
+        _ => empyrean_validation::schema::input_cov_source::NONE.to_string(),
+    }
+}
+
+/// The seed a row under `uncertainty_tag` starts from (`None` on a `none` row).
+fn input_cov_of(
+    data: &ObjData,
+    uncertainty_tag: &str,
+) -> Option<empyrean_validation::schema::InputCovariance> {
+    match uncertainty_modes_method(uncertainty_tag) {
+        Some(m) if empyrean_validation::seed::method_carries_covariance(m) => data.seed.clone(),
+        _ => None,
+    }
+}
+
+fn uncertainty_modes_method(tag: &str) -> Option<&str> {
+    empyrean_validation::schema::uncertainty_modes::method_of(tag)
+}
+
+/// Record every selected propagation and ephemeris row of one uncertainty axis
+/// as dropped for want of a published covariance.
+fn drop_rows_without_covariance(
+    data: &ObjData,
+    uncertainty_tag: &str,
+    tiers: &[String],
+    wanted: &dyn Fn(&RowId) -> bool,
+    dropped: &mut Vec<DroppedRow>,
+) {
+    let reason = empyrean_validation::schema::input_cov_source::NOT_RUN_NO_COVARIANCE;
+    let mut push = |id: RowId| {
+        if wanted(&id) {
+            dropped.push(DroppedRow {
+                id,
+                reason: reason.to_string(),
+            });
+        }
+    };
+    for tier_str in tiers {
+        for &dt in data.dt_list {
+            push(RowId::propagation(
+                &data.name,
+                uncertainty_tag,
+                tier_str,
+                dt,
+            ));
+        }
+    }
+    for &obs_code in empyrean_validation::catalog::OBSERVER_CODES {
+        for &dt in data.dt_list {
+            push(RowId::ephemeris(&data.name, uncertainty_tag, obs_code, dt));
+        }
+    }
+}
+
 /// One object's inputs to the propagation / ephemeris sweep, read from the
 /// pinned snapshot: everything a row needs but the engine's result.
 struct ObjData {
@@ -835,6 +840,9 @@ struct ObjData {
     ng_n: f64,
     ng_k: f64,
     ng_dt: Option<f64>,
+    /// The object's own SBDB covariance and the state it belongs to; `None`
+    /// when its record publishes none (its uncertainty rows are not run).
+    seed: Option<empyrean_validation::schema::InputCovariance>,
     dt_list: &'static [f64],
     horizons_vectors: HashMap<i64, ([f64; 3], [f64; 3])>,
     horizons_ephemeris: HashMap<(&'static str, i64), EphemerisEntry>,
@@ -928,6 +936,10 @@ fn load_object_data(
         obj.name, epoch, a1, ng_dt
     );
 
+    // The object's own SBDB covariance, from the same pinned record.
+    let seed = empyrean_validation::seed::load(obj.sbdb_query, sbdb_cache_dir)
+        .map_err(|e| format!("{}: SBDB covariance: {e}", obj.name))?;
+
     let dt_list = obj.dt_days.unwrap_or(DEFAULT_DT_DAYS);
     let mut horizons_vectors: HashMap<i64, ([f64; 3], [f64; 3])> = HashMap::new();
     for &dt in dt_list {
@@ -1006,6 +1018,7 @@ fn load_object_data(
         ng_n,
         ng_k,
         ng_dt,
+        seed,
         dt_list,
         horizons_vectors,
         horizons_ephemeris,
@@ -1116,6 +1129,8 @@ fn propagation_base_row(
         od_disposition_thrust: Vec::new(),
         od_warnings: Vec::new(),
         propagation_uncertainty: Some(uncertainty_tag.to_string()),
+        input_cov_source: Some(input_cov_source_of(data, uncertainty_tag)),
+        input_cov: input_cov_of(data, uncertainty_tag),
         // The engine's result: filled by the real run only.
         resolved_method: None,
         cov_kind: None,
@@ -1301,11 +1316,11 @@ pub fn run_propagation_validation(
         .build()
         .expect("failed to build thread pool");
 
-    // Uncertainty-method axis. When config.attach_covariance is true (the
+    // Uncertainty-method axis. When config.uncertainty_axis is true (the
     // default) every (object, tier, dt) row is propagated under each of the
     // engine's production uncertainty surfaces so the report can compare
     // timing + accuracy across methods head-to-head; the ephemeris seam
-    // sweeps the same axis. When attach_covariance is false only the
+    // sweeps the same axis. When uncertainty_axis is false only the
     // covariance-free f64 row is emitted (benchmark mode for a head-to-head
     // against external propagators that carry no uncertainty). The axis and
     // its cross-channel reproducibility are documented on
@@ -1323,66 +1338,30 @@ pub fn run_propagation_validation(
                 let mut dropped: Vec<DroppedRow> = Vec::new();
                 let wanted = |id: &RowId| config.select.as_ref().is_none_or(|s| s.contains(id));
                 let modes = build_uncertainty_axes(
-                    config.attach_covariance,
+                    config.uncertainty_axis,
                     is_close_approach(&data.name),
                 );
 
                 for axis in &modes {
-                // Synthetic typical-NEO 6×6 Cartesian covariance:
-                //   1 km position σ, 1 mm/s velocity σ (uncorrelated).
-                //
-                // This is what triggers empyrean's Jet1 / Auto STM
-                // dispatch in the propagator — empyrean is uncertainty-
-                // first, so any orbit with a covariance attached
-                // propagates STM by default. Numbers are placeholder
-                // physical scales; covariance-accuracy validation
-                // against Monte Carlo is a separate (future) test.
-                let covariance = if axis.attach {
-                    let pos_var_au = (1.0 / 149_597_870.700_f64).powi(2);
-                    let vel_var_au_d = (1e-6 / 149_597_870.700_f64 * 86_400.0).powi(2);
-                    let mut c = [[0.0_f64; 6]; 6];
-                    c[0][0] = pos_var_au;
-                    c[1][1] = pos_var_au;
-                    c[2][2] = pos_var_au;
-                    c[3][3] = vel_var_au_d;
-                    c[4][4] = vel_var_au_d;
-                    c[5][5] = vel_var_au_d;
-                    Some(c)
-                } else {
-                    None
-                };
                 // The row's composite tag: this axis's method under the
                 // detection_on arm (the rust runner measures detection on only;
                 // the detection_off / tolerance arms are derived by `arm-plan`).
                 let uncertainty_tag = um::compose(axis.tag, um::DETECTION_ON);
-                let state = CoordinateState {
-                    epoch: Epoch::from_mjd_tdb(data.epoch),
-                    elements: [
-                        data.ic_pos[0],
-                        data.ic_pos[1],
-                        data.ic_pos[2],
-                        data.ic_vel[0],
-                        data.ic_vel[1],
-                        data.ic_vel[2],
-                    ],
-                    covariance,
-                    representation: Representation::Cartesian,
-                    frame: Frame::ICRF,
-                    origin: Origin::SSB,
+                // The input orbit. A `none` row attaches no covariance (the
+                // f64-only path); every other method starts from the object's
+                // own SBDB covariance and the state of the same solution. An
+                // object whose record publishes none has those rows dropped, by
+                // name: no row is ever run with a covariance made up for it.
+                let Some(orbit) = axis_orbit(data, axis.attach) else {
+                    drop_rows_without_covariance(
+                        data,
+                        &uncertainty_tag,
+                        &config.tiers,
+                        &wanted,
+                        &mut dropped,
+                    );
+                    continue;
                 };
-                let mut orbit = Orbit::new(state);
-                if data.a1 != 0.0 || data.a2 != 0.0 || data.a3 != 0.0 {
-                    orbit = orbit
-                        .with_nongrav(data.a1, data.a2, data.a3)
-                        .with_g_function(
-                            data.ng_alpha,
-                            data.ng_r0,
-                            data.ng_m,
-                            data.ng_n,
-                            data.ng_k,
-                        )
-                        .with_non_grav_dt(data.ng_dt);
-                }
 
                 for tier_str in &config.tiers {
                     let tier = tier_from_str(tier_str);
@@ -1687,7 +1666,7 @@ pub fn run_propagation_validation(
                             let Some(entry) = eph.entries.first() else {
                                 dropped.push(DroppedRow {
                                     id: row_id,
-                                    reason: "the ephemeris returned no entry".to_string(),
+                                    reason: no_entry_reason(eph.outcomes.first()),
                                 });
                                 continue;
                             };
@@ -1720,39 +1699,14 @@ pub fn run_propagation_validation(
                                 hor_dec_rad,
                             );
 
-                            // Sky-plane 2×2 covariance (arcsec², RA·cosδ). Two
-                            // sources: the harness projection of the input
-                            // covariance through the ephemeris Jacobian (the
-                            // FIRST-ORDER sky covariance) and the engine's
-                            // delivered per-method covariance (what the requested
-                            // method actually produced). On first-order / f64
-                            // rows the projection stays the PUBLISHED golden and
-                            // the delivered covariance is a diagnostic only; on
-                            // every other method the delivered covariance is
-                            // published — see `published_sky_covariance`.
-                            let projected: Option<[[f64; 2]; 2]> =
-                                match (&covariance, eph.sensitivity.first()) {
-                                    (Some(cin), Some(sens)) => project_sky_covariance(
-                                        &sens.jacobian,
-                                        sens.n_params as usize,
-                                        cin,
-                                        emp_dec_rad,
-                                    ),
-                                    _ => None,
-                                };
+                            // Sky-plane 2×2 covariance (arcsec², RA·cosδ): the
+                            // engine's delivered per-method covariance of this
+                            // row's request (see `published_sky_covariance`).
                             let delivered: Option<[[f64; 2]; 2]> = entry
                                 .covariance
                                 .map(|c| delivered_sky_covariance(&c, emp_dec_rad));
-                            let (emp_radec_cov, sky_cov_diag) =
-                                published_sky_covariance(&uncertainty_tag, projected, delivered);
-                            // Carry the object's free-form notes, plus the
-                            // first-order delivered-vs-projection σ diagnostic
-                            // when one was recorded (first-order rows only).
-                            let eph_notes = match &sky_cov_diag {
-                                Some(diag) if data.notes.is_empty() => diag.clone(),
-                                Some(diag) => format!("{}; {diag}", data.notes),
-                                None => data.notes.clone(),
-                            };
+                            let emp_radec_cov = published_sky_covariance(delivered);
+                            let eph_notes = data.notes.clone();
 
                             let d_rho_km = Some((entry.rho_au - hor.rho_au) * compare::AU_KM);
                             let d_lt_s = if entry.light_time_days.is_finite() {
@@ -1861,16 +1815,16 @@ pub fn run_propagation_validation(
                                 od_disposition_thrust: Vec::new(),
                                 od_warnings: Vec::new(),
                                 propagation_uncertainty: Some(uncertainty_tag.to_string()),
+                                input_cov_source: Some(input_cov_source_of(data, &uncertainty_tag)),
+                                input_cov: input_cov_of(data, &uncertainty_tag),
                                 // Per-method output read off the delivered entry
                                 // (`read_eph_products`, above): the resolved kind
                                 // + packed joint off `entry.joint`, and — on a
                                 // row the engine split — the pre-retention
                                 // mixture tallies off `entry.mixture_tally`. The
                                 // per-orbit outcome channel is `outcomes[0]`; the
-                                // published sky 2×2 stays the first-order
-                                // projection with the delivered joint a `notes`
-                                // diagnostic beside it — see
-                                // `published_sky_covariance`.
+                                // published sky 2×2 is the delivered covariance
+                                // — see `published_sky_covariance`.
                                 resolved_method: ep.resolved_method,
                                 cov_kind: ep.cov_kind,
                                 cov_joint_width: ep.cov_joint_width,
@@ -2067,7 +2021,7 @@ pub fn emit_propagation_rows(
             continue;
         }
         let data = load_object_data(obj, horizons_cache_dir, sbdb_cache_dir)?;
-        for axis in build_uncertainty_axes(config.attach_covariance, is_close_approach(obj.name)) {
+        for axis in build_uncertainty_axes(config.uncertainty_axis, is_close_approach(obj.name)) {
             let uncertainty_tag = um::compose(axis.tag, um::DETECTION_ON);
             for tier_str in &config.tiers {
                 for &dt in data.dt_list {
@@ -2494,6 +2448,8 @@ fn run_radar_od(
         od_warnings: meta_r.warnings,
         od_joint_covariance_width: meta_r.joint_width,
         propagation_uncertainty: None,
+        input_cov_source: None,
+        input_cov: None,
         // The optical+radar fit is a single untagged row (the plan emits no
         // per-method axis on the radar seam), so it carries no OD method axis
         // and no per-fit packed joint — the per-method OD fit rows ride the
@@ -3436,6 +3392,8 @@ pub fn run_od_validation(
                 od_warnings: meta.warnings,
                 od_joint_covariance_width: meta.joint_width,
                 propagation_uncertainty: None,
+                input_cov_source: None,
+                input_cov: None,
                 // The legacy UNTAGGED OD fit row (the report labels it legacy):
                 // no `propagation_uncertainty` key, so its bytes match the
                 // pinned pre-widening consumer. It carries no per-method joint —
@@ -3744,6 +3702,8 @@ pub fn run_od_validation(
                             od_warnings: meta_n.warnings,
                             od_joint_covariance_width: meta_n.joint_width,
                             propagation_uncertainty: None,
+                            input_cov_source: None,
+                            input_cov: None,
                             // Per-method uncertainty output — NOT PRODUCED at
                             // this pin on OD fit rows: ae00643's `ODConfig`
                             // carries no `uncertainty_method` (being added to the
@@ -3944,7 +3904,7 @@ fn comparison_prop_config(od_config: &ODConfig) -> empyrean::PropagationConfig {
 
 /// An invalid-input error the harness raises itself (the wrapper's own
 /// constructor is crate-private): code `-1`, naming no orbit, batch index or
-/// epoch, like the synthetic error above.
+/// epoch, like the synthetic-lane error above.
 fn harness_input_error(message: impl Into<String>) -> empyrean::Error {
     empyrean::Error {
         code: -1,
@@ -4081,143 +4041,6 @@ pub(crate) fn capture_orbit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    // Only the pin test reads this row constant; it names the row the
-    // projection must NOT read.
-    use empyrean::SENSITIVITY_ROW_RANGE;
-
-    /// A `[6][n_params]` block whose every row is a constant, distinct
-    /// value — row `r` is filled with `r + 1` — so the projection's
-    /// output identifies which rows it read. Columns at and beyond index
-    /// 6 (present only on wide chains) are poisoned: they have no
-    /// counterpart in the 6×6 state covariance and must never be
-    /// projected.
-    fn row_labelled_jacobian(n_params: usize) -> Vec<f64> {
-        const POISON: f64 = 1.0e6;
-        let mut j = vec![0.0; 6 * n_params];
-        for r in 0..6 {
-            for c in 0..n_params {
-                j[r * n_params + c] = if c < 6 { (r + 1) as f64 } else { POISON };
-            }
-        }
-        j
-    }
-
-    fn identity6() -> [[f64; 6]; 6] {
-        let mut c = [[0.0; 6]; 6];
-        for (i, row) in c.iter_mut().enumerate() {
-            row[i] = 1.0;
-        }
-        c
-    }
-
-    /// With C_in = I₆ and every entry of row `r` equal to `r + 1`, the
-    /// quadratic form over rows `a`, `b` is `6·(a+1)·(b+1)`. That makes
-    /// the expected 2×2 a closed-form function of WHICH rows were read,
-    /// which is the whole point of the fixture.
-    fn expect_from_rows(row_a: usize, row_b: usize, dec_rad: f64) -> [[f64; 2]; 2] {
-        let cosd = dec_rad.cos();
-        let a2 = 3600.0_f64 * 3600.0;
-        let q = |x: usize, y: usize| 6.0 * ((x + 1) as f64) * ((y + 1) as f64);
-        [
-            [
-                q(row_a, row_a) * cosd * cosd * a2,
-                q(row_a, row_b) * cosd * a2,
-            ],
-            [q(row_a, row_b) * cosd * a2, q(row_b, row_b) * a2],
-        ]
-    }
-
-    fn assert_close(got: [[f64; 2]; 2], want: [[f64; 2]; 2]) {
-        for i in 0..2 {
-            for j in 0..2 {
-                let rel = (got[i][j] - want[i][j]).abs() / want[i][j].abs().max(1.0);
-                assert!(
-                    rel < 1e-12,
-                    "[{i}][{j}]: got {}, want {}",
-                    got[i][j],
-                    want[i][j]
-                );
-            }
-        }
-    }
-
-    /// The contract this whole test module exists for (empyrean-9666l):
-    /// the six Jacobian rows are `[range, RA, Dec, v_range, v_RA, v_Dec]`,
-    /// so the sky-plane projection reads rows 1 and 2. Reading rows 0 and
-    /// 1 — the defect — publishes a range/RA covariance under the
-    /// `emp_radec_cov_arcsec2` name, in AU·deg rather than deg², and
-    /// nothing about the resulting number looks wrong on inspection.
-    #[test]
-    fn sky_covariance_projects_the_ra_and_dec_rows_not_range() {
-        let dec_rad = 0.4;
-        let j = row_labelled_jacobian(6);
-        let got = project_sky_covariance(&j, 6, &identity6(), dec_rad).expect("6-column block");
-
-        assert_close(
-            got,
-            expect_from_rows(SENSITIVITY_ROW_RA, SENSITIVITY_ROW_DEC, dec_rad),
-        );
-
-        // And explicitly NOT the rows the defect read.
-        let wrong = expect_from_rows(SENSITIVITY_ROW_RANGE, SENSITIVITY_ROW_RA, dec_rad);
-        assert!(
-            (got[0][0] - wrong[0][0]).abs() > 1.0,
-            "projection matched the (range, RA) rows — the empyrean-9666l defect is back"
-        );
-    }
-
-    /// A wide chain strides by `n_params`, not by 6. If the stride were
-    /// hard-coded the rows would silently shift, and the poisoned
-    /// non-state columns would land in the quadratic form.
-    #[test]
-    fn sky_covariance_strides_by_n_params_on_a_wide_chain() {
-        let dec_rad = -0.9;
-        for n_params in [6usize, 9, 12] {
-            let j = row_labelled_jacobian(n_params);
-            let got = project_sky_covariance(&j, n_params, &identity6(), dec_rad)
-                .unwrap_or_else(|| panic!("n_params={n_params} block"));
-            assert_close(
-                got,
-                expect_from_rows(SENSITIVITY_ROW_RA, SENSITIVITY_ROW_DEC, dec_rad),
-            );
-        }
-    }
-
-    /// Rows the projection does not read cannot influence it — the
-    /// range and rate rows are inert even when they dominate the block.
-    #[test]
-    fn sky_covariance_ignores_the_range_and_rate_rows() {
-        let dec_rad = 0.1;
-        let mut j = row_labelled_jacobian(6);
-        for r in [SENSITIVITY_ROW_RANGE, 3, 4, 5] {
-            for c in 0..6 {
-                j[r * 6 + c] = 1.0e9;
-            }
-        }
-        let got = project_sky_covariance(&j, 6, &identity6(), dec_rad).expect("6-column block");
-        assert_close(
-            got,
-            expect_from_rows(SENSITIVITY_ROW_RA, SENSITIVITY_ROW_DEC, dec_rad),
-        );
-    }
-
-    /// A block that cannot carry the Dec row is declined, not indexed
-    /// past the end.
-    #[test]
-    fn sky_covariance_declines_a_block_too_short_or_too_narrow() {
-        let dec_rad = 0.0;
-        let full = row_labelled_jacobian(6);
-
-        // Two rows only — enough for the old (rows 0,1) read, not for
-        // this one. Declining is the correct answer.
-        assert!(project_sky_covariance(&full[..12], 6, &identity6(), dec_rad).is_none());
-        // Fewer than 6 state columns: the quadratic form has no 6-vector
-        // to contract the covariance against.
-        assert!(
-            project_sky_covariance(&row_labelled_jacobian(5), 5, &identity6(), dec_rad).is_none()
-        );
-    }
-
     /// The engine-delivered ephemeris covariance is ordered
     /// (rho, RA, Dec, vrho, vRA, vDec) in (AU, deg): the sky block is rows
     /// and columns 1 (RA) and 2 (Dec), RA scaled by cos²δ, Dec unscaled,
@@ -4245,55 +4068,25 @@ mod tests {
         assert!(got[0][0] < 7.0 * a2, "range row leaked into the sky block");
     }
 
-    /// A first-order / f64 ephemeris row PUBLISHES the harness projection —
-    /// the pinned first-order golden — and records the engine's delivered
-    /// covariance only as a diagnostic; switching the published value on
-    /// these rows waits on a measured table. Every other method publishes the
-    /// delivered covariance, with the projection as the fallback.
+    /// The published ephemeris sky covariance is the engine's delivered one on
+    /// every method, and nothing on a row that delivered none: the harness makes
+    /// no sky covariance of its own. Mutation: have `published_sky_covariance`
+    /// return `None` for a delivered covariance, or substitute a value → red.
     #[test]
-    fn first_order_ephemeris_sky_covariance_is_the_projection_not_the_delivered() {
-        use empyrean_validation::schema::uncertainty_modes as um;
-        let proj = [[1.0, 0.0], [0.0, 2.0]];
+    fn published_sky_covariance_is_the_delivered_one_and_nothing_else() {
         let deliv = [[9.0, 0.0], [0.0, 16.0]];
-
-        // First-order: the projection is published; the delivered covariance
-        // is a diagnostic only (its σ difference against the projection).
-        let (published, diag) =
-            published_sky_covariance(um::FIRST_ORDER_DETECTION_ON, Some(proj), Some(deliv));
-        assert_eq!(published, Some(proj));
-        assert!(
-            diag.is_some(),
-            "the delivered-vs-projection σ diagnostic is recorded"
-        );
-
-        // A non-first-order method publishes the delivered covariance, no
-        // diagnostic.
-        let (published, diag) =
-            published_sky_covariance(um::SECOND_ORDER_DETECTION_ON, Some(proj), Some(deliv));
-        assert_eq!(published, Some(deliv));
-        assert!(diag.is_none());
-
-        // A non-first-order method with no delivered covariance falls back to
-        // the projection.
-        let (published, _) =
-            published_sky_covariance(um::SIGMA_POINT_DETECTION_ON, Some(proj), None);
-        assert_eq!(published, Some(proj));
-
-        // none row carries no delivered covariance: the projection (itself
-        // None without an attached covariance) is published, no diagnostic.
-        let (published, diag) = published_sky_covariance(um::NONE_DETECTION_ON, None, None);
-        assert_eq!(published, None);
-        assert!(diag.is_none());
+        assert_eq!(published_sky_covariance(Some(deliv)), Some(deliv));
+        assert_eq!(published_sky_covariance(None), None);
     }
 
-    /// Generate a single ephemeris entry for the synthetic NEO orbit under the
+    /// Generate a single ephemeris entry for the seeded test orbit under the
     /// plan axis `tag`, against the local data tier (geocentric observer).
     /// `None` to skip off a missing data tier, like the propagation helpers, so
     /// the from-engine assertions below are provably exercised when the suite's
     /// offline fixtures are present.
     fn ephemeris_entry_under_axis(tag: &str, target: Epoch) -> Option<EphemerisEntry> {
         let ctx = test_ctx()?;
-        let fitted = synthetic_neo_orbit();
+        let fitted = seeded_test_orbit();
         let axes = build_uncertainty_axes(true, true);
         let axis = axes
             .iter()
@@ -4357,14 +4150,10 @@ mod tests {
 
     /// A `first_order_detection_on` ephemeris row's delivered joint is tagged
     /// kind 0 (Linear) and its `resolved_method` is `first_order_detection_on`.
-    /// Ruling 12: the rust channel keeps the harness projection as the published
-    /// first-order golden with the delivered-vs-projection σ diagnostic riding
-    /// in `notes` BESIDE the delivered joint — confirmed here by
-    /// `published_sky_covariance` returning that diagnostic under the
-    /// first-order tag. Mutation: as above (`read_eph_products` → all `None`) →
+    /// Mutation: as above (`read_eph_products` → all `None`) →
     /// the kind / resolved_method assertions go red.
     #[test]
-    fn ephemeris_first_order_row_kind_zero_with_the_projection_diagnostic() {
+    fn ephemeris_first_order_row_carries_the_delivered_linear_joint() {
         use empyrean_validation::schema::uncertainty_modes as um;
         let target = Epoch::from_mjd_tdb(59_030.0);
         let Some(entry) = ephemeris_entry_under_axis(um::FIRST_ORDER, target) else {
@@ -4381,21 +4170,6 @@ mod tests {
         assert_eq!(
             ep.resolved_method.as_deref(),
             Some(um::FIRST_ORDER_DETECTION_ON)
-        );
-        // The projection diagnostic still rides beside the delivered joint: the
-        // published value stays the projection and the σ difference is recorded.
-        let proj = [[1.0, 0.0], [0.0, 2.0]];
-        let deliv = [[9.0, 0.0], [0.0, 16.0]];
-        let (published, diag) =
-            published_sky_covariance(um::FIRST_ORDER_DETECTION_ON, Some(proj), Some(deliv));
-        assert_eq!(
-            published,
-            Some(proj),
-            "first-order publishes the projection"
-        );
-        assert!(
-            diag.is_some(),
-            "the delivered-vs-projection diagnostic rides"
         );
     }
 
@@ -4523,10 +4297,10 @@ mod tests {
         }
     }
 
-    /// A minimal width-6 derived packed joint for building synthetic mixture
-    /// components; only `kind` / `width` / `tri` are read by the code under
-    /// test, but every field is set so the value is a real `PackedJoint`.
-    fn synthetic_joint(kind: CovarianceKind) -> empyrean::PackedJoint {
+    /// A joint that only names a kind, for the mixture-tally plumbing tests: the
+    /// tallies count components and read each one's `kind`; no test reads the
+    /// matrix, and none feeds it to the engine as an input covariance.
+    fn kind_tag_joint(kind: CovarianceKind) -> empyrean::PackedJoint {
         empyrean::PackedJoint {
             layout: empyrean::AxisLayout {
                 present: 0,
@@ -4550,7 +4324,7 @@ mod tests {
         empyrean::propagate::MixtureComponent {
             weight,
             mean: [0.0; 6],
-            joint: synthetic_joint(CovarianceKind::Mixture),
+            joint: kind_tag_joint(CovarianceKind::Mixture),
             status,
             frame: Frame::ICRF,
             origin: Origin::SSB,
@@ -4805,39 +4579,224 @@ mod tests {
         }
     }
 
-    /// A synthetic fitted orbit carrying the same typical-NEO prior the
-    /// propagation sweep attaches — 1 km position σ, 1 mm/s velocity σ,
-    /// uncorrelated, at a valid epoch — the covariance a fit leaves on its
-    /// orbit, which the transport then carries.
-    fn synthetic_neo_orbit() -> Orbit {
-        let pos_var_au = (1.0 / 149_597_870.700_f64).powi(2);
-        let vel_var_au_d = (1e-6 / 149_597_870.700_f64 * 86_400.0).powi(2);
-        let mut c = [[0.0_f64; 6]; 6];
-        c[0][0] = pos_var_au;
-        c[1][1] = pos_var_au;
-        c[2][2] = pos_var_au;
-        c[3][3] = vel_var_au_d;
-        c[4][4] = vel_var_au_d;
-        c[5][5] = vel_var_au_d;
-        let state = CoordinateState {
-            epoch: Epoch::from_mjd_tdb(59000.0),
-            elements: [1.0, 0.1, 0.05, -0.002, 0.017, 0.001],
-            covariance: Some(c),
-            representation: Representation::Cartesian,
-            frame: Frame::ICRF,
-            origin: Origin::SSB,
+    /// One catalog object's sweep inputs from the pinned snapshot, or `None` to
+    /// skip when the snapshot is not fetched (`make fixtures`).
+    fn snapshot_data(name: &str) -> Option<ObjData> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        if !root.join("sbdb").is_dir() {
+            eprintln!("SKIP: the inputs snapshot is not fetched");
+            return None;
+        }
+        let obj = empyrean_validation::catalog::all_objects()
+            .into_iter()
+            .find(|o| o.name == name)
+            .unwrap_or_else(|| panic!("no catalog object {name}"));
+        Some(
+            load_object_data(obj, &root.join("horizons"), &root.join("sbdb"))
+                .unwrap_or_else(|e| panic!("{e}")),
+        )
+    }
+
+    /// An uncertainty axis starts from the object's own SBDB covariance, at the
+    /// covariance's own epoch: the orbit's state is the seed's cometary state
+    /// (not the Horizons Cartesian IC at the plan epoch) and its joint is the
+    /// seed's matrix. Mutation: build the attached orbit from the Horizons IC
+    /// (`Orbit::new` of `ic_pos` / `ic_vel`) → the epoch and representation
+    /// assertions go red.
+    #[test]
+    fn an_uncertainty_axis_starts_from_the_objects_own_sbdb_covariance() {
+        let Some(data) = snapshot_data("Apophis") else {
+            return;
         };
-        Orbit::new(state)
+        let orbit = axis_orbit(&data, true).expect("Apophis publishes a covariance");
+        let seed = data.seed.as_ref().expect("a seed");
+        assert_eq!(orbit.state.epoch.mjd_tdb().unwrap(), seed.epoch_mjd_tdb);
+        assert_ne!(
+            seed.epoch_mjd_tdb, data.epoch,
+            "the covariance epoch is not the plan epoch"
+        );
+        assert_eq!(orbit.state.representation, Representation::Cometary);
+        assert_eq!(orbit.state.elements, seed.elements);
+        let joint = orbit.covariance.as_ref().expect("the SBDB joint");
+        assert_eq!(joint.tri, seed.tri);
+        assert_eq!(joint.layout.present, seed.layout_present);
+        assert_eq!(seed.orbit_id, "220");
+    }
+
+    /// The uncertainty-free axis attaches nothing: the Horizons Cartesian state
+    /// at the plan epoch, no covariance anywhere. Mutation: attach the seed on
+    /// the `none` axis → the covariance assertions go red.
+    #[test]
+    fn the_none_axis_runs_with_no_covariance() {
+        let Some(data) = snapshot_data("Apophis") else {
+            return;
+        };
+        let orbit = axis_orbit(&data, false).expect("a none orbit");
+        assert!(orbit.covariance.is_none());
+        assert!(orbit.state.covariance.is_none());
+        assert_eq!(orbit.state.representation, Representation::Cartesian);
+        assert_eq!(orbit.state.epoch.mjd_tdb().unwrap(), data.epoch);
+        // Every swept `none` row (and only it) is stamped source `none` with no seed.
+        use empyrean_validation::schema::uncertainty_modes as um;
+        assert_eq!(input_cov_source_of(&data, um::NONE_DETECTION_ON), "none");
+        assert!(input_cov_of(&data, um::NONE_DETECTION_ON).is_none());
+        assert_eq!(
+            input_cov_source_of(&data, um::FIRST_ORDER_DETECTION_ON),
+            "sbdb:220"
+        );
+        assert_eq!(
+            input_cov_of(&data, um::SECOND_ORDER_DETECTION_ON).as_ref(),
+            data.seed.as_ref()
+        );
+    }
+
+    /// An object whose SBDB record publishes no covariance has its uncertainty
+    /// rows recorded as not run, "no published covariance", every one of them
+    /// (propagation and ephemeris), and never run with anything else; its `none`
+    /// rows still run. Mutation: let `axis_orbit` fall back to any covariance
+    /// when the seed is absent → the first assertion goes red.
+    #[test]
+    fn an_object_without_a_covariance_has_its_uncertainty_rows_dropped_by_name() {
+        let Some(mut data) = snapshot_data("Apophis") else {
+            return;
+        };
+        data.seed = None;
+        assert!(axis_orbit(&data, true).is_none(), "no covariance, no row");
+        assert!(
+            axis_orbit(&data, false).is_some(),
+            "the none rows still run"
+        );
+        let tiers = vec!["standard".to_string()];
+        let mut dropped = Vec::new();
+        drop_rows_without_covariance(
+            &data,
+            "first_order_detection_on",
+            &tiers,
+            &|_id: &RowId| true,
+            &mut dropped,
+        );
+        let n_obs = empyrean_validation::catalog::OBSERVER_CODES.len();
+        assert_eq!(dropped.len(), data.dt_list.len() * (1 + n_obs));
+        assert!(
+            dropped
+                .iter()
+                .all(|d| d.reason == "no published covariance")
+        );
+        assert!(
+            dropped
+                .iter()
+                .all(|d| d.id.propagation_uncertainty == "first_order_detection_on")
+        );
+        // Only the selected rows are named.
+        let mut some = Vec::new();
+        drop_rows_without_covariance(
+            &data,
+            "first_order_detection_on",
+            &tiers,
+            &|id: &RowId| id.test_type == "propagation",
+            &mut some,
+        );
+        assert_eq!(some.len(), data.dt_list.len());
+    }
+
+    /// The non-gravitational model attaches exactly what the record publishes,
+    /// with no guard: a DT-only record (every A zero, DT non-zero) still attaches
+    /// its DT and the g(r) constants. Mutation: reintroduce
+    /// `if data.a1 != 0.0 || data.a2 != 0.0 || data.a3 != 0.0 { ... }` around the
+    /// non-grav block in `axis_orbit` → DT is dropped and this goes red.
+    #[test]
+    fn a_dt_only_record_attaches_its_dt() {
+        let Some(mut data) = snapshot_data("67P") else {
+            return;
+        };
+        (data.a1, data.a2, data.a3) = (0.0, 0.0, 0.0);
+        data.ng_dt = Some(45.5);
+        for attach in [true, false] {
+            let o = axis_orbit(&data, attach).unwrap();
+            assert_eq!(o.non_grav_dt, Some(45.5), "attach={attach}");
+            assert_eq!((o.a1, o.a2, o.a3), (0.0, 0.0, 0.0));
+            assert_eq!(o.ng_alpha, data.ng_alpha);
+        }
+    }
+
+    /// A seed whose joint has a DT axis while the orbit carries no DT is refused
+    /// by the engine, by name, at construction (the orphan-DT refusal), never run.
+    #[test]
+    fn an_orphan_dt_axis_is_refused_by_name() {
+        let Some(ctx) = test_ctx() else {
+            return;
+        };
+        let Some(mut data) = snapshot_data("67P") else {
+            return;
+        };
+        data.ng_dt = None;
+        let orbit = axis_orbit(&data, true).unwrap();
+        let cfg = PropagationConfig::default();
+        let target = Epoch::from_mjd_tdb(data.epoch + 30.0);
+        let msg = match ctx.propagate(&[orbit], &[target], &cfg) {
+            Err(e) => e.to_string(),
+            Ok(r) => match r.outcomes.first() {
+                Some(empyrean::OrbitOutcome::Failed { message, .. }) => message.clone(),
+                _ => panic!("an orphan DT axis must be refused"),
+            },
+        };
+        assert!(msg.contains("DT"), "the refusal names DT: {msg}");
+    }
+
+    /// The seed carries the non-gravitational columns SBDB fits: Bennu's AMRAT
+    /// rides the joint and the solution's area-to-mass ratio rides the orbit, and
+    /// a comet's A1..A3 and DT axes ride the joint with their values.
+    #[test]
+    fn the_seed_carries_the_non_gravitational_columns() {
+        let Some(bennu) = snapshot_data("Bennu") else {
+            return;
+        };
+        let o = axis_orbit(&bennu, true).unwrap();
+        assert_eq!(
+            o.covariance.as_ref().unwrap().layout.present,
+            1 << 4,
+            "AMRAT axis"
+        );
+        assert!(o.srp.is_some(), "the AMRAT value rides the orbit");
+        let Some(comet) = snapshot_data("67P") else {
+            return;
+        };
+        let o = axis_orbit(&comet, true).unwrap();
+        assert_eq!(
+            o.covariance.as_ref().unwrap().layout.present,
+            0b1111,
+            "A1..A3 and DT"
+        );
+        assert!(o.a1 != 0.0 || o.a2 != 0.0 || o.a3 != 0.0);
+        assert!(o.non_grav_dt.is_some());
+    }
+
+    /// A fitted-orbit stand-in carrying a real covariance: Apophis's own SBDB
+    /// solution from the pinned snapshot (its state at the covariance's epoch,
+    /// its published joint), the covariance a fit leaves on its orbit, which the
+    /// transport then carries. Nothing here is made up.
+    fn seeded_test_orbit() -> Orbit {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sbdb");
+        let seed = empyrean_validation::seed::load("Apophis", &dir)
+            .unwrap_or_else(|e| panic!("{e} (run `make fixtures`)"))
+            .expect("Apophis publishes a covariance");
+        let mut orbit = empyrean_validation::seed::engine_orbit(&seed);
+        // The state's own 6x6 beside the joint (the joint's state block, real
+        // numbers in the cometary units of the seed), the two channels a fitted
+        // orbit carries.
+        let block = orbit.covariance.as_ref().expect("the joint").state_block();
+        orbit.state.covariance = Some(block);
+        orbit
     }
 
     /// Run the post-fit transport leg against the local data tier for the
-    /// synthetic fitted orbit. Returns `None` when the data tier is
+    /// fitted-orbit stand-in. Returns `None` when the data tier is
     /// unavailable, so the test skips. With the data dir present (the suite's
     /// offline fixtures) the propagation runs for real, so the mutations below
     /// are provably caught.
     fn run_transport_leg_for_test() -> Option<Vec<ValidationResult>> {
         let ctx = test_ctx()?;
-        let fitted = synthetic_neo_orbit();
+        let fitted = seeded_test_orbit();
         Some(od_transport_rows(
             &ctx,
             &fitted,
@@ -4856,7 +4815,7 @@ mod tests {
         ))
     }
 
-    /// Propagate the synthetic fitted orbit to `target` under the plan axis
+    /// Propagate the seeded test orbit to `target` under the plan axis
     /// whose tag is `tag`, returning the delivered result together with the
     /// axis (so a caller can read `attach`). `None` to skip off a missing data
     /// tier. The config mirrors the propagation sweep (method, frame, tier).
@@ -4865,7 +4824,7 @@ mod tests {
         target: Epoch,
     ) -> Option<(empyrean::propagate::PropagationResult, bool)> {
         let ctx = test_ctx()?;
-        let fitted = synthetic_neo_orbit();
+        let fitted = seeded_test_orbit();
         let axes = build_uncertainty_axes(true, true);
         let axis = axes
             .iter()
@@ -4906,7 +4865,7 @@ mod tests {
             .first()
             .and_then(|s| s.joint.clone())
             .expect("first-order propagation delivers a per-state joint");
-        let parent = synthetic_neo_orbit().with_covariance(joint);
+        let parent = seeded_test_orbit().with_covariance(joint);
         assert!(
             parent.covariance.is_some() && parent.state.covariance.is_some(),
             "the parent carries both covariance channels before the variant drops them"
@@ -5078,9 +5037,19 @@ mod tests {
         // A non-zero offset — the sweep propagates to real epochs; the sampled
         // covariance is delivered off the state regardless of the offset.
         let target = Epoch::from_mjd_tdb(59_030.0);
-        for (tag, want_wire) in [
-            (um::SIGMA_POINT, cov_kind_wire(CovarianceKind::SigmaPoint)),
-            (um::MONTE_CARLO, cov_kind_wire(CovarianceKind::MonteCarlo)),
+        // The sigma-point joint keeps the seed's solved axes (Apophis: A1..A3,
+        // width 9); the Monte-Carlo sample covariance is the state block (6).
+        for (tag, want_wire, want_width) in [
+            (
+                um::SIGMA_POINT,
+                cov_kind_wire(CovarianceKind::SigmaPoint),
+                9,
+            ),
+            (
+                um::MONTE_CARLO,
+                cov_kind_wire(CovarianceKind::MonteCarlo),
+                6,
+            ),
         ] {
             let Some((result, attach)) = propagate_under_axis(tag, target) else {
                 return;
@@ -5094,8 +5063,12 @@ mod tests {
                 want_wire,
                 "{tag}: delivered kind"
             );
-            assert_eq!(joint.width, 6, "{tag}: state-only joint width");
-            assert_eq!(joint.tri.len(), 21, "{tag}: packed 6×6 lower triangle");
+            assert_eq!(joint.width, want_width, "{tag}: delivered joint width");
+            assert_eq!(
+                joint.tri.len(),
+                (want_width as usize) * (want_width as usize + 1) / 2,
+                "{tag}: packed lower triangle"
+            );
             assert_eq!(
                 products.resolved_kind.map(cov_kind_wire),
                 Some(want_wire),
@@ -5122,8 +5095,8 @@ mod tests {
         let Some(ctx) = test_ctx() else {
             return;
         };
-        // A delivered state with its joint: the synthetic NEO prior
-        // propagated under first order.
+        // A delivered state with its joint: the seeded test orbit's real
+        // covariance propagated under first order.
         let config = PropagationConfig {
             force_model: ForceModelTier::Standard,
             uncertainty_method: empyrean::UncertaintyMethod::FirstOrder,
@@ -5132,7 +5105,7 @@ mod tests {
         };
         let result = ctx
             .propagate(
-                std::slice::from_ref(&synthetic_neo_orbit()),
+                std::slice::from_ref(&seeded_test_orbit()),
                 &[Epoch::from_mjd_tdb(59_030.0)],
                 &config,
             )
@@ -5204,7 +5177,8 @@ mod tests {
         let Some(ctx) = test_ctx() else {
             return;
         };
-        let bare = synthetic_neo_orbit();
+        let mut bare = seeded_test_orbit();
+        bare.covariance = None;
         assert!(bare.state.covariance.is_some() && bare.covariance.is_none());
         let err = capture_orbit(&ctx, "TestNEO", orbit_sources::EMPYREAN_OD, None, &bare)
             .expect_err("a covariance without its joint is refused");
@@ -5233,8 +5207,9 @@ mod tests {
             "the SigmaPoint transport delivers the SigmaPoint kind"
         );
         assert_eq!(sp.cov_kind, Some(cov_kind_wire(CovarianceKind::SigmaPoint)));
-        assert_eq!(sp.cov_joint_width, Some(6));
-        assert_eq!(sp.cov_tri.as_ref().map(|t| t.len()), Some(21));
+        // The sigma-point joint keeps the seed's solved axes (Apophis, width 9).
+        assert_eq!(sp.cov_joint_width, Some(9));
+        assert_eq!(sp.cov_tri.as_ref().map(|t| t.len()), Some(45));
         assert_eq!(sp.orbit_delivered, Some(true));
         assert_eq!(
             sp.orbit_status.as_deref(),
@@ -5602,15 +5577,18 @@ mod tests {
             eprintln!("SKIP: pinned inputs snapshot unavailable");
             return;
         }
-        // 2020 CD3's sigma_point ephemeris at dt = -3650 d is refused: the
-        // sampled sky ensemble disperses 2.1 rad (run 42506609035).
-        let row = RowId::ephemeris("2020 CD3", "sigma_point_detection_on", "W84", -3650.0);
-        let run = run_rows(&ctx, "2020 CD3", Some(vec![row.clone()]));
+        // Bennu's SBDB solution fits an area-to-mass ratio, so its covariance
+        // declares a solved AMRAT variance, and the engine refuses a sampled
+        // (sigma-point) sky ensemble for such an orbit by name. (The refusal this
+        // test used to pin, 2020 CD3's dispersed ensemble, belonged to the made-up
+        // covariance; under CD3's own SBDB covariance the row delivers.)
+        let row = RowId::ephemeris("Bennu", "sigma_point_detection_on", "W84", -365.0);
+        let run = run_rows(&ctx, "Bennu", Some(vec![row.clone()]));
         assert!(run.rows.is_empty());
         assert_eq!(run.dropped.len(), 1);
         assert_eq!(run.dropped[0].id, row);
         assert!(
-            run.dropped[0].reason.contains("dispersed"),
+            run.dropped[0].reason.contains("solved AMRAT variance"),
             "{}",
             run.dropped[0].reason
         );

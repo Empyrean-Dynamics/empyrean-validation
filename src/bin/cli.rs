@@ -345,6 +345,13 @@ struct ReportArgs {
     /// never silently pooled under one tool with near-duplicate arm names.
     #[arg(long, value_delimiter = ',')]
     predict_run: Vec<PathBuf>,
+    /// The pinned snapshot's SBDB directory (`fixtures/sbdb`). With it the
+    /// summary's input-covariance check also compares every uncertainty row's
+    /// `input_cov_source` to the snapshot's own orbit id for that object;
+    /// without it the check still requires the `sbdb:<orbit_id>` form and the
+    /// seed on every uncertainty row.
+    #[arg(long)]
+    sbdb_dir: Option<PathBuf>,
     /// The `YYYYMMDD_HHMMSS` timestamp the publish step files this run's archive
     /// under (`archive/<timestamp>/`). The workflow mints it once, before the
     /// report is rendered, and both the render and the upload use it. The cite
@@ -2333,6 +2340,24 @@ fn report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
     .map_err(|e| format!("report: {e}"))?;
     eprintln!("Wrote report to {}", args.output.display());
     if let Some(p) = &args.summary {
+        // The input-covariance gate: every uncertainty row names the SBDB
+        // covariance it started from. Computed over every row of every input,
+        // written into the summary for `ci-check`.
+        let expected = match &args.sbdb_dir {
+            Some(dir) => Some(empyrean_validation::seed::snapshot_orbit_ids(dir)?),
+            None => None,
+        };
+        let failures = empyrean_validation::seed::input_cov_failures(&all, expected.as_ref());
+        let raw = std::fs::read_to_string(p).map_err(|e| format!("read {}: {e}", p.display()))?;
+        let mut summary: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", p.display()))?;
+        summary["n_input_cov_failures"] = serde_json::json!(failures.len());
+        summary["input_cov_failures"] = serde_json::json!(failures);
+        std::fs::write(
+            p,
+            serde_json::to_string_pretty(&summary).unwrap_or_default(),
+        )
+        .map_err(|e| format!("write {}: {e}", p.display()))?;
         eprintln!("Wrote CI summary to {}", p.display());
     }
     Ok(())
@@ -2760,6 +2785,26 @@ fn ci_check_outcome(
                     ));
                 }
             }
+            // Name every pair whose two rows started from different input
+            // covariances (the cross-channel provenance check).
+            if let Some(mm) = ch["cov_source_mismatches"].as_array() {
+                for m in mm {
+                    let obj = m["object"].as_str().unwrap_or("?");
+                    let tt = m["test_type"].as_str().unwrap_or("?");
+                    let dt = m["dt_days"].as_f64().unwrap_or(f64::NAN);
+                    let obs = m["observer"]
+                        .as_str()
+                        .map(|o| format!(" / {o}"))
+                        .unwrap_or_default();
+                    let method = m["method"].as_str().unwrap_or("?");
+                    let reference = m["reference_source"].as_str().unwrap_or("missing");
+                    let channel = m["channel_source"].as_str().unwrap_or("missing");
+                    failures.push(format!(
+                        "{want}: input covariance differs — {obj} / {tt} / dt {dt:+.0} d{obs} / \
+                         {method}: the reference started from `{reference}`, {want} from `{channel}`"
+                    ));
+                }
+            }
             // Name every pair the summary could not judge (no comparable
             // metric, no delivery verdict covering both sides) so a shortfall
             // of one row points at the row instead of sending a reader
@@ -2919,6 +2964,59 @@ fn reference_declined_outcome(summary: &serde_json::Value) -> GateOutcome {
              unreferenced [{}]",
             named.join(", ")
         )],
+    }
+}
+
+/// The summary-level checks `ci-check` makes beyond the per-channel ones: the
+/// declined reference radar rows, and the input-covariance gate.
+fn summary_level_outcome(summary: &serde_json::Value) -> GateOutcome {
+    let declined = reference_declined_outcome(summary);
+    let input_cov = input_cov_outcome(summary);
+    GateOutcome {
+        failures: declined
+            .failures
+            .into_iter()
+            .chain(input_cov.failures)
+            .collect(),
+        notes: declined.notes.into_iter().chain(input_cov.notes).collect(),
+    }
+}
+
+/// The input-covariance gate: every propagation and ephemeris uncertainty row
+/// names the SBDB covariance it started from (`input_cov_source =
+/// sbdb:<orbit_id>`, matching the pinned snapshot). `report` computes the failing
+/// rows into the summary; this fails each one by name (the first 25, then the
+/// count). A summary without the count predates the rule and is refused.
+fn input_cov_outcome(summary: &serde_json::Value) -> GateOutcome {
+    let Some(n) = summary["n_input_cov_failures"].as_u64() else {
+        return GateOutcome {
+            failures: vec![
+                "the summary carries no n_input_cov_failures; it predates the input-covariance \
+                 gate, so regenerate it with this build of `report`"
+                    .to_string(),
+            ],
+            notes: Vec::new(),
+        };
+    };
+    let named: Vec<&str> = summary["input_cov_failures"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    let mut failures: Vec<String> = named
+        .iter()
+        .take(25)
+        .map(|f| format!("input covariance: {f}"))
+        .collect();
+    if n as usize > failures.len() {
+        failures.push(format!(
+            "input covariance: {n} uncertainty row(s) in all fail the input-covariance gate \
+             ({} named above)",
+            failures.len()
+        ));
+    }
+    GateOutcome {
+        failures,
+        notes: Vec::new(),
     }
 }
 
@@ -3163,9 +3261,9 @@ fn ci_check(args: CiCheckArgs) -> Result<(), Box<dyn std::error::Error>> {
         mut failures,
         mut notes,
     } = ci_check_outcome(channels, &args.strict_channels, &min_rows, &args.summary);
-    let declined = reference_declined_outcome(&summary);
-    failures.extend(declined.failures);
-    notes.extend(declined.notes);
+    let summary_level = summary_level_outcome(&summary);
+    failures.extend(summary_level.failures);
+    notes.extend(summary_level.notes);
     // Printed before the verdict, pass or fail: an excused or dropped row is
     // never hidden behind a green.
     for note in &notes {
@@ -3567,6 +3665,7 @@ mod tests {
                 summary: Some(summary_path.clone()),
                 predict_agg: vec![],
                 predict_run: vec![],
+                sbdb_dir: None,
                 archive_timestamp: None,
             })
             .expect("report");
@@ -4103,6 +4202,58 @@ mod tests {
         assert!(old.failures[0].contains("no n_reference_declined"));
     }
 
+    // ── ci-check: the input-covariance gate ───────────────────────────
+
+    /// `ci-check` fails each row `report` found without the SBDB covariance it
+    /// must start from, by name, and refuses a summary that predates the gate.
+    /// Mutations: drop `input_cov_outcome` from `ci_check` (nothing fails),
+    /// drop the old-summary refusal (a stale summary passes), or truncate the
+    /// named rows (the name assertion goes red).
+    #[test]
+    fn ci_check_fails_each_row_without_the_sbdb_covariance_by_name() {
+        let clean = serde_json::json!({
+            "n_reference_declined": 0,
+            "n_input_cov_failures": 0,
+            "input_cov_failures": [],
+        });
+        assert!(summary_level_outcome(&clean).failures.is_empty());
+
+        let failing = serde_json::json!({
+            "n_reference_declined": 0,
+            "n_input_cov_failures": 2,
+            "input_cov_failures": [
+                "rust: Apophis / propagation / first_order_detection_on dt=365: input_cov_source is missing",
+                "python: Bennu / ephemeris / auto_detection_on dt=30 / W84: input_cov_source `synthetic` is not `sbdb:<orbit_id>`"
+            ],
+        });
+        let f = summary_level_outcome(&failing).failures;
+        assert_eq!(f.len(), 2, "{f:?}");
+        assert!(
+            f[0].contains("Apophis") && f[0].contains("first_order_detection_on"),
+            "{f:?}"
+        );
+        assert!(
+            f[1].contains("Bennu") && f[1].contains("synthetic"),
+            "{f:?}"
+        );
+
+        // More rows than are named: the count is stated.
+        let many: Vec<String> = (0..40).map(|i| format!("row {i}")).collect();
+        let big = serde_json::json!({
+            "n_reference_declined": 0,
+            "n_input_cov_failures": 40,
+            "input_cov_failures": many,
+        });
+        let f = summary_level_outcome(&big).failures;
+        assert_eq!(f.len(), 26, "25 named rows and the count: {f:?}");
+        assert!(f[25].contains("40 uncertainty row(s)"), "{f:?}");
+
+        // A summary from before the gate is refused, not read as clean.
+        let old = summary_level_outcome(&serde_json::json!({"n_reference_declined": 0}));
+        assert_eq!(old.failures.len(), 1);
+        assert!(old.failures[0].contains("predates the input-covariance gate"));
+    }
+
     // ── ci-check --plan: reference rows per planned object ───────────
 
     fn summary_with_reference(counts: &[(&str, u64)]) -> serde_json::Value {
@@ -4212,6 +4363,7 @@ mod tests {
             summary: Some(summary_path.clone()),
             predict_agg: vec![],
             predict_run: vec![],
+            sbdb_dir: None,
             archive_timestamp: None,
         })
         .expect("report");
@@ -4263,6 +4415,7 @@ mod tests {
             summary: None,
             predict_agg: vec![],
             predict_run: vec![],
+            sbdb_dir: None,
             archive_timestamp: None,
         })
         .expect_err("absent sidecar must fail");
@@ -4287,6 +4440,7 @@ mod tests {
             summary: None,
             predict_agg: vec![],
             predict_run: vec![],
+            sbdb_dir: None,
             archive_timestamp: None,
         })
         .expect("staged sidecar");
@@ -4308,6 +4462,7 @@ mod tests {
             summary: None,
             predict_agg: vec![],
             predict_run: vec![],
+            sbdb_dir: None,
             archive_timestamp: None,
         })
         .expect("prop-only run needs no sidecar");
@@ -4665,6 +4820,7 @@ mod tests {
             summary: None,
             predict_agg: vec![],
             predict_run: vec![],
+            sbdb_dir: None,
             archive_timestamp: None,
         })
         .unwrap();
@@ -5497,6 +5653,7 @@ mod tests {
             summary: Some(summary.clone()),
             predict_agg: vec![],
             predict_run: vec![],
+            sbdb_dir: None,
             archive_timestamp: None,
         })
         .unwrap();
@@ -5533,6 +5690,7 @@ mod tests {
             summary: Some(summary.clone()),
             predict_agg: vec![],
             predict_run: vec![],
+            sbdb_dir: None,
             archive_timestamp: None,
         })
         .unwrap();
@@ -5896,6 +6054,7 @@ mod tests {
             summary: Some(summary.clone()),
             predict_agg: vec![],
             predict_run: vec![],
+            sbdb_dir: None,
             archive_timestamp: None,
         })
         .unwrap();

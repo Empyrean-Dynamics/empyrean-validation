@@ -41,6 +41,7 @@ from pathlib import Path
 
 import drive
 import pytest
+from golden import with_seed as _with_seed
 
 _REPO = Path(__file__).resolve().parents[3]
 _SCHEMA_RS = _REPO / "src" / "schema.rs"
@@ -86,37 +87,40 @@ def _prop_row(tag: str | None, *, leak: bool = False) -> dict:
                 "emp_pos_cov_au2": [[9.0, 9.0, 9.0], [9.0, 9.0, 9.0], [9.0, 9.0, 9.0]],
             }
         )
-    return row
+    return _with_seed(row)
 
 
 def _eph_row(tag: str) -> dict:
     """One synthetic geocentric (``500``) ephemeris plan row carrying the given
     method tag, for the runner ``eph`` line."""
-    return {
-        "object": "TestNEO",
-        "population": "NEO",
-        "epoch_mjd_tdb": _EPOCH,
-        "t_mjd_tdb": _TARGET,
-        "dt_days": 365.0,
-        "force_model": "standard",
-        "test_type": "ephemeris",
-        "propagation_uncertainty": tag,
-        "ic_pos_au": _IC_POS,
-        "ic_vel_au_d": _IC_VEL,
-        "observer": "500",
-        "notes": "",
-    }
+    return _with_seed(
+        {
+            "object": "TestNEO",
+            "population": "NEO",
+            "epoch_mjd_tdb": _EPOCH,
+            "t_mjd_tdb": _TARGET,
+            "dt_days": 365.0,
+            "force_model": "standard",
+            "test_type": "ephemeris",
+            "propagation_uncertainty": tag,
+            "ic_pos_au": _IC_POS,
+            "ic_vel_au_d": _IC_VEL,
+            "observer": "500",
+            "notes": "",
+        }
+    )
 
 
 # Captured runner `prop` responses (the binary's render_products ordering;
-# runners/c/runner.c). 8 fixed fields then the 12 product tokens.
+# runners/c/runner.c). 8 fixed fields, the 12 product tokens, then the
+# `input_cov_source=` echo of what the row ran from.
 _SECOND_ORDER_LINE = (
     "ok -1.06e0 8.30e-3 -2.39e-2 1.65e-3 -1.42e-2 -5.25e-3 25.759042 "
     "resolved_method=second_order cov_kind=1 cov_joint_width=6 "
     "orbit_delivered=1 orbit_status=delivered mix_n_components_total=na "
     "mix_weight_delivered=na mix_n_failed=na mix_n_unresolved=na "
     "mix_n_curvature_refused=na mix_n_sky_linearization_refused=na "
-    "cov_tri=" + ",".join(["1.0e0"] * 21)
+    "cov_tri=" + ",".join(["1.0e0"] * 21) + " input_cov_source=sbdb:220"
 )
 _MIXTURE_LINE = (
     "ok 1.0e0 2.0e0 3.0e0 4.0e0 5.0e0 6.0e0 9.9 "
@@ -124,7 +128,7 @@ _MIXTURE_LINE = (
     "orbit_delivered=1 orbit_status=delivered mix_n_components_total=4 "
     "mix_weight_delivered=9.87e-1 mix_n_failed=0 mix_n_unresolved=1 "
     "mix_n_curvature_refused=2 mix_n_sky_linearization_refused=na "
-    "cov_tri=" + ",".join(["0.0e0"] * 21)
+    "cov_tri=" + ",".join(["0.0e0"] * 21) + " input_cov_source=sbdb:220"
 )
 # A token-less (none / legacy) response: just the 8 fixed fields.
 _LEGACY_LINE = "ok 1.0e0 2.0e0 3.0e0 4.0e0 5.0e0 6.0e0 7.5"
@@ -139,8 +143,8 @@ def test_parse_products_second_order_line() -> None:
     line still carries that token → ``_parse_products`` raises on the unknown
     key, or the value assertion flips → red."""
     parts = _SECOND_ORDER_LINE.split()
-    assert parts[0] == "ok" and len(parts) == 20
-    prod = drive._parse_products(parts[8:])
+    assert parts[0] == "ok" and len(parts) == 21
+    prod = drive._parse_products(parts[8:-1])
     assert prod["resolved_method"] == "second_order"
     assert prod["cov_kind"] == 1
     assert prod["cov_joint_width"] == 6
@@ -157,7 +161,7 @@ def test_parse_products_mixture_line_tallies() -> None:
     """A mixture response parses its int / float tallies; a per-field `-1 → na`
     tally (``mix_n_sky_linearization_refused`` on the propagation seam) reads
     None, never 0. Mutation: a parser that coerced `na`/ints wrongly → red."""
-    prod = drive._parse_products(_MIXTURE_LINE.split()[8:])
+    prod = drive._parse_products(_MIXTURE_LINE.split()[8:-1])
     assert prod["cov_kind"] == 3
     assert prod["mix_n_components_total"] == 4
     assert prod["mix_weight_delivered"] == pytest.approx(0.987)
@@ -174,9 +178,9 @@ def test_parse_products_refuses_unknown_and_missing() -> None:
     refused by name. Mutation: a parser that skipped unknown keys / tolerated a
     missing field → no raise → red here."""
     with pytest.raises(ValueError, match="unknown product token key"):
-        drive._parse_products(["bogus_key=1"] + _SECOND_ORDER_LINE.split()[8:])
+        drive._parse_products(["bogus_key=1"] + _SECOND_ORDER_LINE.split()[8:-1])
     with pytest.raises(ValueError, match="missing product tokens"):
-        drive._parse_products(_SECOND_ORDER_LINE.split()[9:])  # drop one token
+        drive._parse_products(_SECOND_ORDER_LINE.split()[9:-1])  # drop one token
 
 
 # ── Byte-identity + no-leak on token-less rows ───────────────────────────────
@@ -243,8 +247,9 @@ def test_method_token_sent_for_non_none_absent_for_none() -> None:
     tag → red (and the SecondOrder binary response would report linear
     end-to-end)."""
     so_line = drive._prop_daemon_line(_prop_row("second_order_detection_on"))
-    assert so_line.endswith(" second_order_detection_on")
-    assert len(so_line.split()) == 21  # "prop" + 18 fields + EXCL + method token
+    # "prop" + 18 fields + EXCL + method token + the 12 seed tokens
+    assert " second_order_detection_on " in so_line
+    assert len(so_line.split()) == 33
 
     for tag in (
         "first_order_detection_on",
@@ -254,8 +259,8 @@ def test_method_token_sent_for_non_none_absent_for_none() -> None:
         "gaussian_mixture_detection_on",
     ):
         line = drive._prop_daemon_line(_prop_row(tag))
-        assert line.endswith(f" {tag}"), tag
-        assert len(line.split()) == 21, tag
+        assert f" {tag} " in line, tag
+        assert len(line.split()) == 33, tag
 
     none_line = drive._prop_daemon_line(_prop_row("none_detection_on"))
     # The none tag is sent too, so the binary reports the row's per-orbit
@@ -381,8 +386,9 @@ def test_end_to_end_second_order_through_binary() -> None:
     out_line = _run_once(_binary(), line)
     parts = out_line.split()
     assert parts[0] == "ok", out_line
-    assert len(parts) == 20, out_line
-    prod = drive._parse_products(parts[8:])
+    assert len(parts) == 21, out_line
+    prod = drive._parse_products(parts[8:-1])
+    assert parts[-1] == "input_cov_source=sbdb:220", out_line
     assert prod["resolved_method"] == "second_order"
     assert prod["cov_kind"] == 1
     assert prod["cov_joint_width"] == 6
@@ -403,7 +409,8 @@ def test_end_to_end_none_row_reports_its_outcome_without_a_covariance() -> None:
     r = _prop_row("none_detection_on")
     out_line = _run_once(_binary(), drive._prop_daemon_line(r))
     parts = out_line.split()
-    assert parts[0] == "ok" and len(parts) == 20, out_line
+    assert parts[0] == "ok" and len(parts) == 21, out_line
+    assert parts[-1] == "input_cov_source=none", out_line
     row = drive._build_prop_row(r, parts, drive._method_token(r), "TS", "VER")
     assert row["orbit_delivered"] is True
     assert row["orbit_status"] == "delivered"
@@ -420,7 +427,7 @@ def test_end_to_end_absent_tally_reads_none() -> None:
     ``mix_*`` fields decode to None (the runner emitted `na`), never a
     fabricated 0."""
     line = drive._prop_daemon_line(_prop_row("second_order_detection_on"))
-    prod = drive._parse_products(_run_once(_binary(), line).split()[8:])
+    prod = drive._parse_products(_run_once(_binary(), line).split()[8:-1])
     for f in (
         "mix_n_components_total",
         "mix_weight_delivered",
@@ -493,8 +500,10 @@ def test_end_to_end_ephemeris_line_second_order_products() -> None:
     out_line = _run_once(_binary(), line)
     parts = out_line.split()
     assert parts[0] == "ok", out_line
-    assert len(parts) == 18, out_line  # ok + 5 fixed eph fields + 12 product tokens
-    prod = drive._parse_products(parts[6:])
+    # ok + 5 fixed eph fields + 12 product tokens + the input_cov_source echo
+    assert len(parts) == 19, out_line
+    assert parts[-1] == "input_cov_source=sbdb:220", out_line
+    prod = drive._parse_products(parts[6:-1])
     assert prod["resolved_method"] == "second_order"
     assert prod["cov_kind"] == 1
     assert prod["cov_joint_width"] == 6
@@ -540,13 +549,13 @@ def test_excl_token_rides_every_prop_and_eph_line() -> None:
     prop = _prop_row("second_order_detection_on")
     prop["excluded_perturbers_naif"] = [2000004]
     toks = drive._prop_daemon_line(prop).split()
-    assert len(toks) == 21 and toks[19] == "2000004", toks
+    assert len(toks) == 33 and toks[19] == "2000004", toks
     assert toks[20] == "second_order_detection_on"
     assert drive._prop_daemon_line(_prop_row(None)).split()[19:] == ["-"]
     eph = _eph_row("sigma_point_detection_on")
     eph["excluded_perturbers_naif"] = [2000004, 2000002]
     toks = drive._eph_daemon_line(eph).split()
-    assert toks[19:] == ["500", "2000004,2000002", "sigma_point_detection_on"], toks
+    assert toks[19:22] == ["500", "2000004,2000002", "sigma_point_detection_on"], toks
     assert drive._eph_daemon_line(_eph_row("none_detection_on")).split()[19:] == [
         "500",
         "-",
@@ -653,9 +662,9 @@ def test_end_to_end_vesta_exclusion_delivers_and_its_absence_is_refused() -> Non
     r = _vesta_eph_row("sigma_point_detection_on")
     out_line = _run_once(_binary(), drive._eph_daemon_line(r))
     parts = out_line.split()
-    assert parts[0] == "ok" and len(parts) == 18, out_line
+    assert parts[0] == "ok" and len(parts) == 19, out_line
     assert all(math.isfinite(float(v)) for v in parts[1:4]), out_line
-    prod = drive._parse_products(parts[6:])
+    prod = drive._parse_products(parts[6:-1])
     assert prod["orbit_delivered"] is True
     assert prod["orbit_status"] == "delivered"
     assert prod["resolved_method"] == "sigma_point"
@@ -708,3 +717,93 @@ def test_row_account_line_is_honest() -> None:
 if __name__ == "__main__":
     os.environ.setdefault("EMPYREAN_DATA_DIR", str(_DATA_DIR))
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+# ── The seed: every covariance-bearing row runs from the SBDB covariance ─────
+
+
+def test_the_driver_refuses_a_covariance_row_with_no_seed() -> None:
+    """A covariance-bearing row that carries no ``input_cov`` is refused by name
+    in the driver; there is nothing to send in its place. Mutation: have
+    ``_seed_tokens`` fall back to any default → no raise → red."""
+    row = _prop_row("first_order_detection_on")
+    del row["input_cov"]
+    with pytest.raises(ValueError, match="carries no input_cov"):
+        drive._prop_daemon_line(row)
+    # A `none` row needs no seed.
+    assert drive._prop_daemon_line(_prop_row("none_detection_on")) is not None
+
+
+def test_the_seed_tokens_are_the_rows_seed_and_nothing_else() -> None:
+    """The seed tokens carry the row's covariance and state bit for bit:
+    orbit id, epoch, the six cometary elements, layout, width, AMRAT (`-` when
+    the solution fits none) and the full triangle."""
+    row = _prop_row("first_order_detection_on")
+    c = row["input_cov"]
+    toks = drive._seed_tokens(row).split()
+    assert toks[0] == c["orbit_id"]
+    assert float(toks[1]) == c["epoch_mjd_tdb"]
+    assert [float(t) for t in toks[2:8]] == c["elements"]
+    assert (int(toks[8]), int(toks[9])) == (c["layout_present"], c["width"])
+    assert toks[10] == "-"
+    assert [float(t) for t in toks[11].split(",")] == c["tri"]
+
+
+def test_a_response_without_the_source_echo_is_refused() -> None:
+    """A channel that cannot say where its covariance came from has not run one:
+    a method response with no ``input_cov_source=`` echo is refused by name.
+    Mutation: tolerate a missing echo → no raise → red."""
+    parts = _SECOND_ORDER_LINE.split()[:-1]
+    r = _prop_row("second_order_detection_on")
+    with pytest.raises(ValueError, match="no input_cov_source echo"):
+        drive._build_prop_row(r, parts, "second_order_detection_on", "TS", "VER")
+
+
+def test_the_row_reports_the_source_the_binary_echoed() -> None:
+    """The row's ``input_cov_source`` is the binary's echo, not the inherited
+    input row's. Mutation: keep the inherited value → a row whose seed the binary
+    reports differently reads the input's source → red."""
+    r = _prop_row("second_order_detection_on")
+    r["input_cov_source"] = "sbdb:INHERITED"
+    row = drive._build_prop_row(
+        r, _SECOND_ORDER_LINE.split(), "second_order_detection_on", "TS", "VER"
+    )
+    assert row["input_cov_source"] == "sbdb:220"
+
+
+@pytest.mark.skipif(
+    _binary() is None or not _DATA_DIR.exists(),
+    reason="c runner or data dir unavailable",
+)
+def test_end_to_end_binary_refuses_a_covariance_line_without_a_seed() -> None:
+    """The binary refuses a covariance-bearing line that carries no seed, by
+    name, rather than running one made up for it. Mutation: default the seed in
+    ``handle_prop`` → an ``ok`` line → red."""
+    line = drive._prop_daemon_line(_prop_row("none_detection_on")).replace(
+        "none_detection_on", "first_order_detection_on"
+    )
+    out = _run_once(_binary(), line)
+    assert out.startswith("fail input_cov_seed_incomplete"), out
+
+
+@pytest.mark.skipif(
+    _binary() is None or not _DATA_DIR.exists(),
+    reason="c runner or data dir unavailable",
+)
+def test_end_to_end_binary_runs_the_seed_not_the_lines_cartesian_state() -> None:
+    """The row runs from the SBDB seed: moving the line's own Cartesian IC does
+    not move the answer of a covariance-bearing row (it is not the state the row
+    starts from), while it moves a `none` row. Mutation: build the orbit from the
+    line's IC in ``handle_prop`` → the first assertion goes red."""
+    base = _prop_row("first_order_detection_on")
+    moved = json.loads(json.dumps(base))
+    moved["ic_pos_au"] = [v + 0.01 for v in base["ic_pos_au"]]
+    a = _run_once(_binary(), drive._prop_daemon_line(base)).split()[1:4]
+    b = _run_once(_binary(), drive._prop_daemon_line(moved)).split()[1:4]
+    assert a == b, "a covariance-bearing row must run from the seed"
+    n0 = _prop_row("none_detection_on")
+    n1 = json.loads(json.dumps(n0))
+    n1["ic_pos_au"] = [v + 0.01 for v in n0["ic_pos_au"]]
+    c = _run_once(_binary(), drive._prop_daemon_line(n0)).split()[1:4]
+    d = _run_once(_binary(), drive._prop_daemon_line(n1)).split()[1:4]
+    assert c != d, "a none row runs from the line's Cartesian state"

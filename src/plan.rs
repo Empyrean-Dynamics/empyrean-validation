@@ -27,6 +27,14 @@
 //! - **Initial conditions** (`ic_*` — Cartesian state, A1/A2/A3, g(r) tuple,
 //!   non-grav time-delay)
 //! - **Reference values** (`ref_*` — Horizons truth at the target epoch)
+//! - **Input covariance** (`input_cov_source`, `input_cov`): every row that runs
+//!   an uncertainty method starts from the object's own JPL SBDB covariance in
+//!   the pinned snapshot, with the state of the same solution and epoch
+//!   ([`crate::seed`]); `input_cov_source` is `sbdb:<orbit_id>`. A `none` row
+//!   carries source `none` and no covariance. The suite never makes a
+//!   covariance up: an object whose SBDB record publishes none has its
+//!   uncertainty rows planned but not run, with the reason "no published
+//!   covariance"
 //! - `channel = "plan"`
 //! - All `emp_*` and channel-specific output fields nulled
 //!
@@ -51,12 +59,18 @@
 //! method — "not produced" at every method cell — until the run is
 //! regenerated. Re-run the plan and channels to refresh them.
 
+#[cfg(feature = "distribution")]
 use std::collections::HashMap;
 
+#[cfg(feature = "distribution")]
 use empyrean::EphemerisEntry;
 
-use crate::catalog::{DEFAULT_DT_DAYS, OBSERVER_CODES, ValidationObject, is_close_approach};
-use crate::schema::{ValidationPlan, ValidationResult, channels, test_types, uncertainty_modes};
+#[cfg(feature = "distribution")]
+use crate::catalog::{DEFAULT_DT_DAYS, OBSERVER_CODES};
+use crate::catalog::{ValidationObject, is_close_approach};
+#[cfg(feature = "distribution")]
+use crate::schema::{ValidationPlan, ValidationResult};
+use crate::schema::{channels, test_types, uncertainty_modes};
 
 /// Plan-generation configuration.
 #[derive(Debug, Clone)]
@@ -111,6 +125,10 @@ impl Default for PlanConfig {
 /// query that misses it fails the whole plan with a named error ([`Err`]),
 /// rather than skipping the object, so the plan is either the full catalog or
 /// an explicit failure naming the missing input.
+///
+/// Needs the `distribution` feature: the SBDB and Horizons query clients live in
+/// the `empyrean` wrapper.
+#[cfg(feature = "distribution")]
 pub fn build_plan(
     objects: &[&ValidationObject],
     config: &PlanConfig,
@@ -158,6 +176,12 @@ pub fn build_plan(
                 ));
             }
         };
+
+        // The object's own SBDB covariance (with the state it belongs to), or
+        // `None` when the record publishes none. Every uncertainty row starts
+        // from it; nothing is ever made up in its place.
+        let seed = crate::seed::load(obj.sbdb_query, sbdb_cache_dir)
+            .map_err(|e| format!("{}: SBDB covariance: {e}", obj.name))?;
 
         // 2. Horizons IC at SBDB epoch.
         let (ic_pos, ic_vel) = match empyrean::query_horizons_vectors(
@@ -310,7 +334,7 @@ pub fn build_plan(
                 };
                 for &method in &methods {
                     let tag = uncertainty_modes::compose(method, uncertainty_modes::DETECTION_ON);
-                    plan.push(propagation_plan_row(
+                    let mut row = propagation_plan_row(
                         obj,
                         epoch,
                         dt,
@@ -323,7 +347,9 @@ pub fn build_plan(
                         sun_vectors.get(&(dt as i64)).copied(),
                         Some(&tag),
                         &timestamp,
-                    ));
+                    );
+                    crate::seed::stamp(&mut row, method, seed.as_ref());
+                    plan.push(row);
                 }
             }
         }
@@ -338,7 +364,7 @@ pub fn build_plan(
                 };
                 for &method in &methods {
                     let tag = uncertainty_modes::compose(method, uncertainty_modes::DETECTION_ON);
-                    plan.push(ephemeris_plan_row(
+                    let mut row = ephemeris_plan_row(
                         obj,
                         epoch,
                         dt,
@@ -349,7 +375,9 @@ pub fn build_plan(
                         hor,
                         Some(&tag),
                         &timestamp,
-                    ));
+                    );
+                    crate::seed::stamp(&mut row, method, seed.as_ref());
+                    plan.push(row);
                 }
             }
         }
@@ -442,6 +470,7 @@ pub fn plan_methods_for_object(
 ///
 /// In benchmark mode (`uncertainty_axis == false`) only the legacy untagged fit
 /// row is emitted — the method axis is off, as it is for prop/eph.
+#[cfg(feature = "distribution")]
 fn od_plan_rows(
     obj: &ValidationObject,
     tier: &str,
@@ -478,6 +507,7 @@ fn od_plan_rows(
 }
 
 /// Build a single propagation plan row.
+#[cfg(feature = "distribution")]
 #[allow(clippy::too_many_arguments)]
 fn propagation_plan_row(
     obj: &ValidationObject,
@@ -527,6 +557,7 @@ fn propagation_plan_row(
 
 /// Build a single ephemeris plan row.
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "distribution")]
 fn ephemeris_plan_row(
     obj: &ValidationObject,
     epoch: f64,
@@ -584,6 +615,7 @@ fn ephemeris_plan_row(
 /// derives its target from the paired orbit, exactly as the orbit-vs-orbit
 /// transport leg does today). `uncertainty == None` is the legacy untagged OD
 /// fit row kept for byte-identity.
+#[cfg(feature = "distribution")]
 fn od_plan_row(
     obj: &ValidationObject,
     tier: &str,
@@ -618,6 +650,7 @@ fn od_plan_row(
 /// same configuration, differing only in the observation set they load, which
 /// is exactly the apples-to-apples optical-vs-radar comparison the report
 /// pairs.
+#[cfg(feature = "distribution")]
 fn od_radar_plan_row(obj: &ValidationObject, tier: &str, timestamp: &str) -> ValidationResult {
     let mut r = ValidationResult::empty();
     r.object = obj.name.to_string();
@@ -680,11 +713,21 @@ pub fn self_perturber_naif_ids(obj: &ValidationObject) -> Vec<i32> {
 // carry, with everything else POPPED. A field added to the rust runner
 // tomorrow cannot reach a pinned consumer, because reaching the plan now
 // requires being named here.
+//
+// One deliberate exception: `input_cov_source` and `input_cov` (the object's own
+// SBDB covariance every uncertainty row starts from) are carried, because every
+// replay channel has to start from the same bits and the plan is the only thing
+// it reads. The pinned consumer (`empyrean-core`'s `validate-core`) does not know
+// them and denies unknown fields, so it cannot read an uncertainty plan row until
+// it moves to a harness that does; its own copy of the suite's old made-up
+// covariance has to go in the same move. That is a loud failure of the core leg,
+// which is the point: the alternative was a core channel quietly running a
+// covariance of its own making beside rows that carry the real one.
 
 /// Plan-contract keys whose **values are carried through**: test identity,
-/// initial conditions, and the Horizons reference values every replay channel
-/// compares against.
-pub const PLAN_CARRIED_KEYS: [&str; 30] = [
+/// initial conditions, the input covariance every uncertainty row starts from,
+/// and the Horizons reference values every replay channel compares against.
+pub const PLAN_CARRIED_KEYS: [&str; 32] = [
     // Test identity
     "object",
     "population",
@@ -711,6 +754,11 @@ pub const PLAN_CARRIED_KEYS: [&str; 30] = [
     "ic_g_n",
     "ic_g_k",
     "ic_non_grav_dt",
+    // Input covariance: the object's own SBDB covariance and the state of the
+    // same solution every uncertainty row starts from (`seed`), and the source
+    // that names it. A replay channel runs the row from exactly these.
+    "input_cov_source",
+    "input_cov",
     // Horizons reference values
     "ref_pos_au",
     "ref_vel_au_d",
@@ -950,6 +998,8 @@ pub fn strip_to_plan(
 mod tests {
     use super::*;
     use crate::catalog;
+    use crate::catalog::{DEFAULT_DT_DAYS, OBSERVER_CODES};
+    use crate::schema::ValidationResult;
 
     #[test]
     fn default_ephemeris_grid_includes_the_epoch_and_is_5x17() {
@@ -995,6 +1045,7 @@ mod tests {
         assert!(cfg.uncertainty_axis);
     }
 
+    #[cfg(feature = "distribution")]
     #[test]
     fn propagation_plan_row_carries_test_identity_and_ic() {
         let obj = catalog::filter_by_name(&["Apophis"])[0];
@@ -1023,6 +1074,7 @@ mod tests {
         assert_eq!(r.propagation_uncertainty.as_deref(), Some("none"),);
     }
 
+    #[cfg(feature = "distribution")]
     #[test]
     fn od_plan_row_marks_self_perturbers() {
         let pallas = catalog::filter_by_name(&["Pallas"])[0];
@@ -1039,6 +1091,7 @@ mod tests {
         assert!(r.propagation_uncertainty.is_none());
     }
 
+    #[cfg(feature = "distribution")]
     #[test]
     fn od_radar_plan_row_is_the_radar_test_type() {
         // Apophis has a radar fixture; its radar plan row is a distinct test
@@ -1065,6 +1118,7 @@ mod tests {
     /// this, prop/eph rows carried an empty exclusion set, which left the
     /// engine's ephemeris-overlap short-circuit in play and made the row a
     /// resample of the body's own SPK rather than an integration.
+    #[cfg(feature = "distribution")]
     #[test]
     fn propagation_plan_row_marks_self_perturbers() {
         let pallas = catalog::filter_by_name(&["Pallas"])[0];
@@ -1085,6 +1139,7 @@ mod tests {
         assert_eq!(r.excluded_perturbers_naif, vec![2_000_002]);
     }
 
+    #[cfg(feature = "distribution")]
     #[test]
     fn ephemeris_plan_row_marks_self_perturbers() {
         let pallas = catalog::filter_by_name(&["Pallas"])[0];
@@ -1191,6 +1246,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "distribution")]
     #[test]
     fn od_rows_carry_both_kinds_under_every_method() {
         // Ruling 9: each object's OD seam carries the fit AND the post-fit
@@ -1260,6 +1316,7 @@ mod tests {
         assert!(rows[0].propagation_uncertainty.is_none());
     }
 
+    #[cfg(feature = "distribution")]
     #[test]
     fn first_order_and_f64_rows_carry_no_new_method_fields() {
         // Byte-identity of the existing rows: the per-method output fields are
@@ -1641,19 +1698,61 @@ mod tests {
         assert_eq!(drops.total(), 2);
     }
 
+    /// The plan-contract keys the pinned v0.7.0 consumer (`empyrean-core`'s
+    /// `validate-core`) does not know. They are the input covariance every
+    /// uncertainty row starts from; carrying it is the point of the contract
+    /// change, and it is a deliberate, named break of that consumer: it denies
+    /// unknown fields, so it cannot read a plan whose rows carry them until it
+    /// moves to a harness with them. Reading such a plan is a loud failure of
+    /// the core leg, never a quiet run on a covariance of its own making.
+    const KEYS_NEWER_THAN_THE_PINNED_CONSUMER: [&str; 2] = ["input_cov_source", "input_cov"];
+
     #[test]
     fn plan_contract_is_a_subset_of_the_pinned_schema() {
         // Belt and braces on the whitelist itself: a key added to
         // PLAN_CARRIED_KEYS that the pinned consumer does not know about
         // would reintroduce the original bug, and would only show up in the
-        // deserialization test if some row happened to populate it.
+        // deserialization test if some row happened to populate it. The one
+        // exception is named: KEYS_NEWER_THAN_THE_PINNED_CONSUMER.
         let mut row = serde_json::Map::new();
         for k in PLAN_CARRIED_KEYS.iter().chain(PLAN_CLEARED_KEYS.iter()) {
+            if KEYS_NEWER_THAN_THE_PINNED_CONSUMER.contains(k) {
+                continue;
+            }
             row.insert((*k).to_string(), serde_json::Value::Null);
         }
         let json = serde_json::to_string(&serde_json::Value::Object(row)).unwrap();
         serde_json::from_str::<PinnedV070Result>(&json).unwrap_or_else(|e| {
             panic!("a plan-contract key is unknown to the pinned v0.7.0 schema: {e}")
         });
+    }
+
+    /// The input covariance reaches the plan (every replay channel starts its
+    /// uncertainty rows from it), is rejected by the pinned v0.7.0 consumer (the
+    /// named break above), and is read by the current schema. Mutation: drop the
+    /// two keys from `PLAN_CARRIED_KEYS` → the seed is stripped from the plan
+    /// and every replay channel is left with nothing to start from → red.
+    #[test]
+    fn the_plan_carries_the_input_covariance_and_the_pinned_consumer_cannot_read_it() {
+        let mut row =
+            rust_row_with_unknown_fields(Some(uncertainty_modes::FIRST_ORDER_DETECTION_ON));
+        let seed = serde_json::json!({
+            "orbit_id": "220", "epoch_mjd_tdb": 59215.0,
+            "elements": [0.7, 0.19, 3.3, 204.0, 126.6, 59100.5],
+            "layout_present": 0, "width": 6, "tri": vec![1.0e-18; 21],
+        });
+        let obj = row.as_object_mut().unwrap();
+        obj.insert("input_cov_source".into(), serde_json::json!("sbdb:220"));
+        obj.insert("input_cov".into(), seed.clone());
+        let (plan, _) = strip_to_plan(&[row]).expect("strip");
+        assert_eq!(plan[0]["input_cov_source"], "sbdb:220");
+        assert_eq!(plan[0]["input_cov"], seed);
+        let json = serde_json::to_string(&plan[0]).unwrap();
+        assert!(
+            serde_json::from_str::<PinnedV070Result>(&json).is_err(),
+            "the pinned v0.7.0 consumer must reject an uncertainty plan row until it moves"
+        );
+        serde_json::from_str::<ValidationResult>(&json)
+            .unwrap_or_else(|e| panic!("the current schema must read it: {e}\n{json}"));
     }
 }

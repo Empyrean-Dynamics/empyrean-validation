@@ -602,6 +602,7 @@ walk-report: $(EMP_VAL_BIN)
 	    --results $(REPORT_INPUTS) \
 	    --output $(REPORT) \
 	    --summary $(SUMMARY) \
+	    --sbdb-dir $(CACHE_DIR)/sbdb \
 	    --predict-agg $(WALK_AGG)
 
 # ── Synthetic (perfect-model) lane of the covariance-realism family ──────
@@ -1559,6 +1560,7 @@ report: $(RUST) $(PYTHON) $(C_OUT) $(CLI_OUT) $(if $(WITH_CORE),$(CORE_MERGED),$
 	    --results $(REPORT_INPUTS) \
 	    --output $(REPORT) \
 	    --summary $(SUMMARY) \
+	    --sbdb-dir $(CACHE_DIR)/sbdb \
 	    $(if $(wildcard $(WALK_AGG)),--predict-agg $(WALK_AGG),)
 	@echo
 	@echo "Report: $(REPORT)"
@@ -1627,6 +1629,7 @@ reduce: build-empyrean-validation
 	    --results $(REPORT_INPUTS) \
 	    --output $(REPORT) \
 	    --summary $(SUMMARY) \
+	    --sbdb-dir $(CACHE_DIR)/sbdb \
 	    $(if $(wildcard $(WALK_AGG)),--predict-agg $(WALK_AGG),) \
 	    $(if $(ARCHIVE_TIMESTAMP),--archive-timestamp $(ARCHIVE_TIMESTAMP),)
 	@echo "Report: $(REPORT)"

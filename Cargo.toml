@@ -1,6 +1,6 @@
 [package]
 name = "empyrean-validation"
-version = "0.10.0"
+version = "0.11.0-rc.1"
 edition = "2024"
 publish = false
 rust-version = "1.90.0"
@@ -22,6 +22,9 @@ name = "empyrean_validation"
 [[bin]]
 name = "empyrean-validation"
 path = "src/bin/cli.rs"
+# The CLI drives the plan generator (JPL SBDB / Horizons query clients) and the
+# distribution channel, so it only builds with the `distribution` feature.
+required-features = ["distribution"]
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--html-in-header", "docs/katex-header.html"]
@@ -30,14 +33,17 @@ rustdoc-args = ["--html-in-header", "docs/katex-header.html"]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# `float_roundtrip`: a seed (the SBDB covariance every uncertainty row starts
+# from) travels as JSON between channels and must arrive as the same bits; the
+# default parser is off by one ulp on some doubles.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 # The harness consumes only PUBLIC crates: the published `empyrean`
-# wrapper supplies the SBDB / Horizons query clients (disk-cached via
+# wrapper (optional, behind the `distribution` feature) supplies the SBDB / Horizons query clients (disk-cached via
 # `cache_dir`) used by the plan generator, and `hyperjet` supplies the
 # linear-algebra kernels the covariance comparison uses. Both are pinned
 # exactly to the release generation this harness version validates, so a
 # checkout of a validation tag reproduces the validation-of-record.
-empyrean = "=0.11.0-rc.1"
+empyrean = { version = "=0.11.0-rc.1", optional = true }
 hyperjet = "=1.15.0"
 # EFCC2020 star-catalog debiasing (covariance-realism family): same
 # HEALPix crate the engine's own debiasing uses, so the harness and the
@@ -46,3 +52,14 @@ cdshealpix = "0.9"
 
 [dev-dependencies]
 tempfile = "3"
+
+[features]
+# On by default so a plain `cargo build` / `cargo test` behaves as before.
+# `distribution` pulls in the `empyrean` wrapper: the plan generator's SBDB and
+# Horizons query clients, the engine-orbit constructors in `seed`, and the CLI
+# binary. `--no-default-features` builds the library the empyrean-core `validate`
+# channel consumes (schema, catalog, metric helpers, plan strip, report
+# renderer) with no distribution crate in the graph; core is released before the
+# distribution, so depending on it would be a cycle.
+default = ["distribution"]
+distribution = ["dep:empyrean"]
