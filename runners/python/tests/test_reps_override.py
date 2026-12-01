@@ -14,6 +14,7 @@ import sys
 
 import pytest
 import run
+from golden import apophis_input_cov, with_seed
 
 
 def _row(test_type: str, dt: float, **kw) -> dict:
@@ -31,7 +32,7 @@ def _row(test_type: str, dt: float, **kw) -> dict:
         "t_mjd_tdb": 60000.0 + dt,
     }
     r.update(kw)
-    return r
+    return with_seed(r)
 
 
 def _entry(row: dict, reps) -> dict:
@@ -119,6 +120,34 @@ def test_a_python_row_with_override_one_calls_the_engine_once(monkeypatch):
                 ic_pos_au=[1.0, 0.0, 0.0], ic_vel_au_d=[0.0, 0.017, 0.0], ic_a1=0.0, ic_a2=0.0, ic_a3=0.0,
                 ic_g_alpha=0.0, ic_g_r0=0.0, ic_g_m=0.0, ic_g_n=0.0, ic_g_k=0.0, ic_non_grav_dt=None,
                 force_model="standard", method_tag="first_order_detection_on", n_timing_runs=n,
-                excluded_perturbers_naif=None,
+                excluded_perturbers_naif=None, input_cov=apophis_input_cov(),
             )
         assert len(calls) == n
+
+
+def test_the_row_values_are_attached_exactly_with_no_zero_guard(monkeypatch):
+    """A DT-only record (every A zero, DT non-zero) reaches the engine call with
+    its DT and its g(r) constants; a row that carries no g(r) passes none.
+    Mutation: reintroduce `has_g = any(v != 0.0 ...)` / skip DT when every A is
+    zero in `_propagate_one` → the DT or g assertions go red."""
+    seen = {}
+
+    def fake_propagate(**kw):
+        seen.update(kw)
+        return {"x": [1.0, 2.0, 3.0, 0.0, 0.0, 0.0]}
+
+    monkeypatch.setattr(run, "_propagate", fake_propagate)
+    monkeypatch.setattr(run, "_declined", lambda result: None)
+    base = dict(
+        object_id="X", population="NEO", epoch_mjd_tdb=60000.0, target_t_mjd_tdb=60010.0,
+        ic_pos_au=[1.0, 0.0, 0.0], ic_vel_au_d=[0.0, 0.017, 0.0], ic_a1=0.0, ic_a2=0.0, ic_a3=0.0,
+        force_model="standard", method_tag="none_detection_on", n_timing_runs=1,
+    )
+    with contextlib.suppress(Exception):
+        run._propagate_one(**base, ic_g_alpha=0.0, ic_g_r0=0.0, ic_g_m=0.0, ic_g_n=0.0, ic_g_k=0.0, ic_non_grav_dt=45.5)
+    assert list(seen["non_grav_dts"]) == [45.5]
+    assert list(seen["ng_alphas"]) == [0.0], "the row's g(r) constants, zeros included"
+    seen.clear()
+    with contextlib.suppress(Exception):
+        run._propagate_one(**base, ic_g_alpha=None, ic_g_r0=None, ic_g_m=None, ic_g_n=None, ic_g_k=None, ic_non_grav_dt=None)
+    assert seen["ng_alphas"] is None and seen["non_grav_dts"] is None

@@ -45,3 +45,7 @@ def _build_runner() -> None:
 
 
 _build_runner()
+
+
+# The golden seed the covariance-bearing test rows carry (runners/seed_golden).
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "seed_golden"))

@@ -33,6 +33,11 @@ jobs:
       - name: Build (harness)
         run: cargo build --verbose
 
+      - name: Build + test (library without the distribution feature)
+        run: |
+          cargo build --lib --no-default-features
+          cargo test --no-default-features --test core_facing_surface
+
       - name: Lint (harness)
         run: |
           cargo fmt -- --check

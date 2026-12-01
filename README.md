@@ -108,6 +108,20 @@ the axis on two row kinds, the fit and the post-fit transport of its
 covariance, under the same methods. The plan is the contract the channels
 consume; the external tools stay first-order comparators.
 
+**What an uncertainty row starts from**: the object's own JPL SBDB covariance
+from the pinned snapshot, never a covariance the suite made up. Every
+propagation and ephemeris row under a method other than `none` starts from the
+full SBDB joint (the state and, where SBDB fits them, the non-gravitational
+columns), paired with the state of the same solution at the covariance's own
+epoch (SBDB publishes the covariance at its fit epoch, usually not the epoch of
+the elements it lists). A row records where it came from in `input_cov_source`
+(`sbdb:<orbit_id>`, or `none` on a `none` row) and carries the seed itself in
+`input_cov`, so every replay channel starts from the same bits and reports the
+source it actually ran from. An object whose SBDB record publishes no
+covariance has its uncertainty rows planned but not run, with the reason "no
+published covariance". The `none` method attaches nothing and is the
+uncertainty-free timing, like for like with the external propagators.
+
 ## The gate
 
 `empyrean-validation ci-check` reads the summary the report writes and fails
@@ -119,6 +133,10 @@ the run, naming what failed, when:
   refused for its method, or a propagation or ephemeris the engine declined),
   and a pair the comparison cannot judge, are each named by object, axis,
   offset, observer and method.
+- an uncertainty row (propagation or ephemeris, any method but `none`) has a
+  missing `input_cov_source`, one that is not `sbdb:<orbit_id>` with the orbit
+  id of the pinned snapshot's record for that object, or no seed; and a pair of
+  channels whose two rows started from different sources. Each row is named.
 - a strict channel has no row for a reference row of an axis it produces.
   Each missing row is named the same way. The axes a channel does not produce
   at this pin (the per-method orbit-determination transport rows on python, c
@@ -254,7 +272,10 @@ wrapper supplies the SBDB and Horizons query clients the plan generator uses,
 and `hyperjet` supplies the linear-algebra kernels the covariance comparison
 uses. It has no private dependencies; the private repositories enter only as
 the optional `core` reference channel (built from a sibling `empyrean-core`
-checkout when present) and as the things being validated.
+checkout when present) and as the things being validated. The distribution
+crate sits behind the default `distribution` feature: the library also builds
+with `--no-default-features`, which is how empyrean-core's `validate` channel
+consumes it, because core is released before the distribution.
 
 ## Versioning and local development overrides
 

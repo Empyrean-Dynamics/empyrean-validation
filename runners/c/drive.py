@@ -38,15 +38,18 @@ replayed through the C ABI's uncertainty surface, parsing what the engine
 - **Propagation rows** send the tag as the trailing ``prop`` token (every
   tag, ``none`` included; only the untagged legacy row sends none). ``none``
   attaches no covariance, so its products carry only the per-orbit outcome.
-  For every other tag the binary attaches the synthetic input covariance,
-  runs the rung and
+  For every other tag the driver sends the row's ``input_cov`` (the object's own
+  SBDB covariance and the state of the same solution) after the tag, the binary
+  attaches it, runs the rung and
   appends 12 product tokens read off the delivered packed joint (``orbit_cov``),
-  the per-orbit outcome (``outcomes[0]``) and — for a mixture — ``mixture_tally``.
+  the per-orbit outcome (``outcomes[0]``) and — for a mixture — ``mixture_tally``,
+  then an ``input_cov_source=`` echo of what it ran from, which becomes the
+  row's ``input_cov_source`` (``sbdb:<orbit_id>``, or ``none``).
   A token-less response leaves all 12 fields null, byte-identical to the
   pre-widening row.
 - **Ephemeris rows** send the tag as the optional trailing ``eph`` token after
-  the observer, exactly like the prop line's 19th token. The binary attaches the
-  synthetic covariance, runs the rung and appends the same 12 product tokens read
+  the observer, exactly like the prop line's 19th token, followed by the same seed tokens. The binary attaches the
+  SBDB covariance, runs the rung and appends the same 12 product tokens read
   off the delivered ephemeris ENTRY's own packed joint (``entry.joint``), the
   per-orbit outcome (``outcomes[0]``) and the entry's PRE-RETENTION
   ``mixture_tally``. The bare ``resolved_method`` is composed with the row's arm.
@@ -256,6 +259,20 @@ def _parse_products(tokens: list[str]) -> dict:
     return out
 
 
+_INPUT_COV_KEY = "input_cov_source="
+
+
+def _split_input_cov_echo(tokens: list[str]) -> tuple[list[str], str]:
+    """Split the binary's trailing ``input_cov_source=<source>`` echo (what the
+    row actually ran from: ``sbdb:<orbit_id>`` of the seed it was handed, or
+    ``none``) off the product tokens. A response without it is refused by name:
+    a channel that cannot say where its covariance came from has not run one.
+    """
+    if not tokens or not tokens[-1].startswith(_INPUT_COV_KEY):
+        raise ValueError("the runner's response carries no input_cov_source echo")
+    return tokens[:-1], tokens[-1][len(_INPUT_COV_KEY):]
+
+
 def _driver_source_version() -> str:
     """Provenance string stamped on every c-channel row.
 
@@ -308,18 +325,62 @@ def _excl_token(r) -> str:
     return ",".join(str(int(n)) for n in excl) if excl else "-"
 
 
+def _is_covariance_free(tag: str | None) -> bool:
+    """Whether a composite tag names the ``none`` method (no covariance)."""
+    return tag is not None and _split_tag(tag)[0] == "none"
+
+
+def _seed_tokens(r) -> str:
+    """The seed tokens a covariance-bearing method line carries after its method
+    token: the object's own SBDB covariance and the state of the same solution,
+    read from the row's ``input_cov`` (ORBIT_ID EPOCH Q E I NODE PERI TP PRESENT
+    WIDTH SRP TRI; see ``parse_seed`` in runner.c). A covariance-bearing row with
+    no ``input_cov`` is refused here by name: the suite never makes a covariance
+    up, so there is nothing to send in its place. The orbit id must be a single
+    token. Mirrors the cli driver's ``_seed_tokens``.
+    """
+    c = r.get("input_cov")
+    if not c:
+        raise ValueError(
+            f"{r.get('object')} {r.get('propagation_uncertainty')}: a covariance-bearing "
+            "row carries no input_cov (the object's SBDB covariance); the channel never "
+            "runs one without it"
+        )
+    oid = str(c["orbit_id"])
+    if not oid or any(ch.isspace() for ch in oid):
+        raise ValueError(f"unusable SBDB orbit id {oid!r}")
+    el = " ".join(repr(float(v)) for v in c["elements"])
+    srp = repr(float(c["srp_amrat"])) if c.get("srp_amrat") is not None else "-"
+    tri = ",".join(repr(float(v)) for v in c["tri"])
+    return (
+        f"{oid} {repr(float(c['epoch_mjd_tdb']))} {el} "
+        f"{int(c['layout_present'])} {int(c['width'])} {srp} {tri}"
+    )
+
+
+def _method_tail(r) -> str:
+    """The method token plus, for a covariance-bearing method, its seed tokens;
+    empty for the untagged legacy row."""
+    method = _method_token(r)
+    if not method:
+        return ""
+    if _is_covariance_free(method):
+        return f" {method}"
+    return f" {method} {_seed_tokens(r)}"
+
+
 def _prop_daemon_line(r) -> str | None:
     """The runner ``prop`` line for a plan row: the 18 fixed fields, the EXCL
-    token, and the trailing method token (every tag, ``none`` included).
-    Returns ``None`` when the row has no usable IC (the caller skips it). The
-    untagged legacy row sends no method token, so its response stays the
-    8-field ``ok`` line. Mirrors the cli driver's ``_prop_daemon_line``.
+    token, and the trailing method token (every tag, ``none`` included) with the
+    seed tokens of a covariance-bearing method. Returns ``None`` when the row has
+    no usable IC (the caller skips it). The untagged legacy row sends no method
+    token, so its response stays the 8-field ``ok`` line. Mirrors the cli
+    driver's ``_prop_daemon_line``.
     """
     ic = _ic_line(r)
     if ic is None:
         return None
-    method = _method_token(r)
-    return f"prop {ic} {_excl_token(r)}" + (f" {method}" if method else "")
+    return f"prop {ic} {_excl_token(r)}" + _method_tail(r)
 
 
 def _eph_daemon_line(r) -> str | None:
@@ -332,8 +393,7 @@ def _eph_daemon_line(r) -> str | None:
     obs = r.get("observer")
     if ic is None or not obs:
         return None
-    method = _method_token(r)
-    return f"eph {ic} {obs} {_excl_token(r)}" + (f" {method}" if method else "")
+    return f"eph {ic} {obs} {_excl_token(r)}" + _method_tail(r)
 
 
 # The measured fields a prop / eph row carries. A refused row carries none of
@@ -399,7 +459,9 @@ def _build_prop_row(r, parts, method, timestamp, source_version) -> dict:
         d = math.sqrt(sum(([x, y, z][i] - ref[i]) ** 2 for i in range(3)))
         new["emp_vs_horizons_km"] = d * _AU_KM
     if method is not None:
-        for k, v in _parse_products(parts[8:]).items():
+        products, source = _split_input_cov_echo(parts[8:])
+        new["input_cov_source"] = source
+        for k, v in _parse_products(products).items():
             new[k] = v
         # The binary emits `resolved_method` as the delivered kind's bare method
         # name; compose it with this row's arm so it reads as a composite tag,
@@ -728,8 +790,8 @@ def main() -> int:
             continue
         if tt == "propagation":
             # The daemon line: 18 fixed fields + optional method token. Every
-            # covariance-bearing method sends its tag so the binary attaches the
-            # synthetic covariance and appends the 12 products; `none` / the
+            # covariance-bearing method sends its tag and seed so the binary attaches the
+            # SBDB covariance and appends the 12 products and the source echo; `none` / the
             # untagged legacy row send the bare line.
             line = _prop_daemon_line(r)
             if line is None:
@@ -749,9 +811,10 @@ def main() -> int:
                 )
                 continue
             parts = out_line.split()
-            # A method row carries the 12 product tokens after the 8 fixed
-            # fields; a token-less (untagged legacy) row is the 8-field line.
-            expected = 20 if method is not None else 8
+            # A method row carries the 12 product tokens and the
+            # input_cov_source echo after the 8 fixed fields; a token-less
+            # (untagged legacy) row is the 8-field line.
+            expected = 21 if method is not None else 8
             if len(parts) != expected or parts[0] != "ok":
                 print(f"  unexpected prop output: {out_line!r}", file=sys.stderr)
                 continue
@@ -767,7 +830,7 @@ def main() -> int:
         elif tt == "ephemeris":
             # The observer, the EXCL token, then the optional method token,
             # exactly like the prop line: every method but `none` attaches the
-            # synthetic covariance so the entry delivers a joint; `none` / the
+            # SBDB covariance so the entry delivers a joint; `none` / the
             # untagged row sends no method token.
             eph_line = _eph_daemon_line(r)
             if eph_line is None:
@@ -787,9 +850,10 @@ def main() -> int:
                 )
                 continue
             parts = out_line.split()
-            # A method row carries the 12 product tokens after the 5 fixed eph
-            # fields (ra dec rho lt ms); a token-less row is the 6-field line.
-            expected = 18 if method is not None else 6
+            # A method row carries the 12 product tokens and the input_cov_source
+            # echo after the 5 fixed eph fields (ra dec rho lt ms); a token-less
+            # row is the 6-field line.
+            expected = 19 if method is not None else 6
             if len(parts) != expected or parts[0] != "ok":
                 print(f"  unexpected eph output: {out_line!r}", file=sys.stderr)
                 continue
@@ -812,7 +876,9 @@ def main() -> int:
             _reset_per_method(new)
             new["emp_time_ms"] = ms
             if method is not None:
-                for k, v in _parse_products(parts[6:]).items():
+                products, source = _split_input_cov_echo(parts[6:])
+                new["input_cov_source"] = source
+                for k, v in _parse_products(products).items():
                     new[k] = v
                 # The binary emits `resolved_method` as the delivered kind's bare
                 # method name; compose it with this row's arm so it reads as a

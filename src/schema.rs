@@ -30,7 +30,10 @@
 //!    `resolved_method`, the packed-joint covariance (`cov_kind`,
 //!    `cov_joint_width`, `cov_tri`), the per-orbit outcome
 //!    (`orbit_delivered`, `orbit_status`), and the Gaussian-mixture tallies
-//!    (`mix_*`).
+//!    (`mix_*`). Beside them, `input_cov_source` / `input_cov` say what an
+//!    uncertainty row started from: always the object's own JPL SBDB covariance
+//!    (`sbdb:<orbit_id>`), never one the suite made up, or `none` on the
+//!    uncertainty-free `none` method.
 //! 7. **External-reference comparisons** — ASSIST and find_orb fields,
 //!    populated by the `merge-external` post-processing step.
 //! 8. **Metadata** — `timestamp`, `notes`.
@@ -265,6 +268,72 @@ pub const NOT_PRODUCED_AT_THIS_PIN: [(&str, &str); 3] = [
 /// pair in [`NOT_PRODUCED_AT_THIS_PIN`].
 pub fn channel_produces(channel: &str, test_type: &str) -> bool {
     !NOT_PRODUCED_AT_THIS_PIN.contains(&(channel, test_type))
+}
+
+/// The covariance an uncertainty row starts from: the object's own JPL SBDB
+/// solution, as one consistent pair.
+///
+/// SBDB publishes a covariance **at its own epoch**, which is usually not the
+/// epoch of the orbit elements it lists (Apophis: covariance at JD 2459215.5,
+/// elements at JD 2461200.5). A covariance belongs to the elements of the
+/// solution epoch, so the pair is read from the covariance's own block:
+/// `covariance.elements` at `covariance.epoch` when SBDB lists them, and the
+/// orbit elements when the two epochs are one. The engine's SBDB loader pairs
+/// the matrix with the orbit-epoch elements instead (bead empyrean-enfvd), so
+/// the suite does not take the pair from it.
+///
+/// The state is the engine's cometary representation (ecliptic J2000, Sun
+/// centered); the matrix is the engine's packed joint over that state and the
+/// solved non-gravitational axes, in the engine's own axis order.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct InputCovariance {
+    /// The SBDB orbit id this covariance and state belong to.
+    pub orbit_id: String,
+    /// Epoch of the covariance and of [`elements`](Self::elements), MJD TDB.
+    pub epoch_mjd_tdb: f64,
+    /// The solution's state at that epoch: cometary elements, ecliptic J2000,
+    /// `[q (au), e, i (deg), node (deg), arg. of perihelion (deg),
+    /// time of perihelion (MJD TDB)]`.
+    pub elements: [f64; 6],
+    /// The joint's axis-presence bitmask (which non-gravitational axes carry a
+    /// column), as the engine reports it for this record.
+    pub layout_present: u32,
+    /// Joint width: 6 plus the number of present axes.
+    pub width: u32,
+    /// Packed lower triangle of the joint, \\(N(N+1)/2\\) doubles, in the
+    /// units of the cometary state (au, deg, days) and the axes' own units.
+    pub tri: Vec<f64>,
+    /// SBDB's area-to-mass ratio AMRAT (m²/kg) when its solution fits one
+    /// (Bennu), which the dynamics need beside the covariance's AMRAT axis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub srp_amrat: Option<f64>,
+}
+
+/// The values of [`ValidationResult::input_cov_source`].
+///
+/// A source is the object's own SBDB covariance (`sbdb:<orbit_id>`) or the
+/// absence of one (`none`). There is deliberately no third kind: a made-up
+/// covariance has no name here, so a row cannot carry one honestly.
+pub mod input_cov_source {
+    /// Nothing attached (a `none` row, and an object with no SBDB covariance).
+    pub const NONE: &str = "none";
+    /// The prefix of an SBDB source: `sbdb:<orbit_id>`.
+    pub const SBDB_PREFIX: &str = "sbdb:";
+    /// Why an uncertainty row of an object without a published covariance is
+    /// not run (the dropped-row reason; the row is never run with a made-up
+    /// covariance).
+    pub const NOT_RUN_NO_COVARIANCE: &str = "no published covariance";
+
+    /// The source string of an SBDB record's covariance.
+    pub fn sbdb(orbit_id: &str) -> String {
+        format!("{SBDB_PREFIX}{orbit_id}")
+    }
+
+    /// The SBDB orbit id a source names, `None` for any other source.
+    pub fn sbdb_orbit_id(source: &str) -> Option<&str> {
+        source.strip_prefix(SBDB_PREFIX).filter(|id| !id.is_empty())
+    }
 }
 
 /// The [`ValidationResult::orbit_status`] vocabulary every channel writes, read
@@ -546,9 +615,10 @@ pub struct ValidationResult {
     /// the propagation offset as a Mahalanobis distance
     /// \\(d = \sqrt{\Delta r^\top C^{-1} \Delta r}\\) instead of raw km.
     /// Populated only on `first_order` propagation rows (Empyrean is
-    /// the only tool that propagates a covariance). NOTE: the validation
-    /// attaches a synthetic typical-NEO input covariance, so `d` is measured
-    /// against that propagated envelope, not the object's real OD covariance.
+    /// the only tool that propagates a covariance). The input covariance is the
+    /// object's own SBDB covariance ([`input_cov_source`](Self::input_cov_source)),
+    /// so `d` is measured against the propagated envelope of the published
+    /// solution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emp_pos_cov_au2: Option<[[f64; 3]; 3]>,
     /// Empyrean's first-order 6×6 state transition matrix \\(\Phi(t, t_0)\\),
@@ -577,8 +647,8 @@ pub struct ValidationResult {
     /// \\(C_\text{radec} = J\,C_\text{in}\,J^\top\\) (RA row/col scaled by
     /// cosδ to match `d_ra_arcsec`). Lets the report show the sky-plane offset
     /// as a Mahalanobis distance instead of raw mas. Populated only on
-    /// `first_order` ephemeris rows; same synthetic-input caveat as
-    /// [`emp_pos_cov_au2`](Self::emp_pos_cov_au2).
+    /// `first_order` ephemeris rows; the input covariance is the object's own SBDB
+    /// covariance, as for [`emp_pos_cov_au2`](Self::emp_pos_cov_au2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emp_radec_cov_arcsec2: Option<[[f64; 2]; 2]>,
     /// Range diff vs Horizons (km). Ephemeris rows.
@@ -883,6 +953,27 @@ pub struct ValidationResult {
     /// the report labels it legacy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub propagation_uncertainty: Option<String>,
+
+    // ── Input covariance (what an uncertainty row starts from) ──────
+    //
+    /// Where this row's INPUT covariance came from: `sbdb:<orbit_id>` (the
+    /// object's own JPL SBDB covariance, orbit id from the pinned snapshot's
+    /// record) on every propagation and ephemeris row that runs an uncertainty
+    /// method, `none` on a `none` row (nothing attached). Nothing else is a
+    /// valid value: the suite never makes a covariance up
+    /// ([`input_cov_source`](crate::schema::input_cov_source)). `ci-check` fails
+    /// an uncertainty row whose source is missing, synthetic, or not the
+    /// snapshot's orbit id, and the cross-channel compare fails a pair whose
+    /// two sources differ. `None` on OD rows (their covariance is the fit's own)
+    /// and on rows of an older run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_cov_source: Option<String>,
+    /// The seed itself, so a replay channel starts from the same bits the rust
+    /// channel did: the SBDB solution's covariance and the state it belongs to.
+    /// Present exactly when [`input_cov_source`](Self::input_cov_source) is
+    /// `sbdb:<orbit_id>`. See [`InputCovariance`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_cov: Option<InputCovariance>,
 
     // ── Per-method uncertainty output (0.10 engine line) ────────────
     //
@@ -1629,6 +1720,8 @@ impl ValidationResult {
             od_warnings: Vec::new(),
             od_joint_covariance_width: None,
             propagation_uncertainty: None,
+            input_cov_source: None,
+            input_cov: None,
             resolved_method: None,
             cov_kind: None,
             cov_joint_width: None,

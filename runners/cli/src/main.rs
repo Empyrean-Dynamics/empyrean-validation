@@ -28,9 +28,13 @@
 //! `gaussian_mixture`); Monte Carlo carries the suite-wide
 //! `MONTE_CARLO_SAMPLE_COUNT` / `MONTE_CARLO_SEED`, and an unrecognized tag is
 //! refused by name (`fail unknown_uncertainty_method:<tag>`), never
-//! substituted. Every tag but `none` attaches the same synthetic
-//! covariance the rust channel uses, which is what makes the propagator
-//! dispatch to Jet1 / STM integration.
+//! substituted. Every tag but `none` is followed by its seed tokens (the object's
+//! own SBDB covariance and the state of the same solution, the row's
+//! `input_cov`, in the wire of `empyrean_validation::seed::to_wire`) and attaches
+//! that covariance, which is what makes the propagator dispatch to Jet1 / STM
+//! integration; a covariance-bearing tag without its seed is refused by name,
+//! never run with a made-up covariance. The line ends with an
+//! `input_cov_source=` echo of what it ran from (`sbdb:<orbit_id>`, or `none`).
 //!
 //! When a method is requested the prop output line carries the delivered 0.11
 //! products after `time_ms`, as whitespace-free `key=value` tokens:
@@ -60,8 +64,8 @@
 //!
 //! The ephemeris LINE carries the same per-method products as the prop line:
 //! an **optional** method token after the observer in daemon mode (`eph … OBS
-//! METHOD`), or `--uncertainty-method <tag>` in one-shot mode, attaches the
-//! same synthetic covariance and requests that rung, so the delivered
+//! METHOD [SEED…]`), or `--uncertainty-method <tag> --input-cov <seed>` in
+//! one-shot mode, attaches the SBDB covariance and requests that rung, so the delivered
 //! `EphemerisEntry` carries a packed joint. When a method is requested the line
 //! appends the 12 product tokens after `… time_ms` — `resolved_method`,
 //! `cov_kind`, `cov_joint_width`, `cov_tri`, `orbit_delivered` / `orbit_status`
@@ -157,14 +161,20 @@ struct Cli {
     /// plan tag — `none`, `first_order`,
     /// `second_order`, `auto`, `sigma_point`,
     /// `monte_carlo`, or `gaussian_mixture`. When set,
-    /// the synthetic covariance is attached (all tags except `none`),
-    /// the named rung is requested (MonteCarlo at the suite-wide N and seed),
+    /// the named rung is requested (every tag but `none` also needs `--input-cov`) (MonteCarlo at the suite-wide N and seed),
     /// and the delivered 0.11 per-method products are appended to the prop
     /// output line. An unrecognized tag is refused by name — never silently
     /// substituted. Omitted → the covariance-free first-order path, with the
     /// output byte-identical to before.
     #[arg(long)]
     uncertainty_method: Option<String>,
+    /// The seed a covariance-bearing `--uncertainty-method` starts from: the
+    /// object's own SBDB covariance and the state of the same solution, as one
+    /// quoted string in the daemon wire (`ORBIT_ID EPOCH Q E I NODE PERI TP
+    /// PRESENT WIDTH SRP TRI`, `empyrean_validation::seed::to_wire`). Required
+    /// for every method but `none`; there is no default and no fallback.
+    #[arg(long)]
+    input_cov: Option<String>,
     /// The plan row's `excluded_perturbers_naif` (prop / eph): NAIF ids,
     /// comma-separated, removed from the force model exactly as the core
     /// channel removes them (the daemon lines' EXCL token). Omitted → none.
@@ -241,31 +251,14 @@ fn parse_quintuple(s: &str) -> Result<[f64; 5], String> {
 // come from `empyrean_validation::schema` so this channel requests the same
 // surfaces and records the same strings the rust and core channels do.
 
-/// The suite's synthetic 6×6 Cartesian covariance — 1 km position σ, 1 mm/s
-/// velocity σ, uncorrelated — byte-identical to the rust channel's
-/// `build_uncertainty_axes` covariance, so a same-method cross-channel compare
-/// sees the same input uncertainty. Units are AU and AU/day.
-fn synthetic_covariance() -> [[f64; 6]; 6] {
-    let pos_var_au = (1.0 / 149_597_870.700_f64).powi(2);
-    let vel_var_au_d = (1e-6 / 149_597_870.700_f64 * 86_400.0).powi(2);
-    let mut c = [[0.0_f64; 6]; 6];
-    c[0][0] = pos_var_au;
-    c[1][1] = pos_var_au;
-    c[2][2] = pos_var_au;
-    c[3][3] = vel_var_au_d;
-    c[4][4] = vel_var_au_d;
-    c[5][5] = vel_var_au_d;
-    c
-}
-
 /// Map a plan `propagation_uncertainty` composite tag to
-/// `(attach_covariance, method)`.
+/// `(attach, method)`.
 ///
 /// The engine method is the tag's method **prefix** ([`um::method_of`]) — the
 /// detection/timing arm is irrelevant to which rung the engine runs, so the
 /// cli channel keys the rung on the prefix alone. `none` is the covariance-free
 /// path — first order, no covariance attached. Every other method attaches the
-/// synthetic covariance and runs its named rung. `monte_carlo` carries the
+/// object's own SBDB covariance (the row's seed) and runs its named rung. `monte_carlo` carries the
 /// suite-wide sample count and seed from the schema — never the engine's
 /// per-call convenience seed — so a seeded Monte-Carlo row is a cross-channel
 /// bit check. A tag outside the vocabulary yields `None` so the caller refuses
@@ -790,26 +783,69 @@ fn refusal_line(outcome: Option<&OrbitOutcome>) -> Option<String> {
     }
 }
 
-#[allow(clippy::type_complexity)]
-fn parse_prop_args(
-    rest: &str,
-) -> Result<
-    (
-        Orbit,
-        ForceModelTier,
-        Epoch,
-        Option<(bool, UncertaintyMethod)>,
-        Vec<Origin>,
-    ),
-    String,
-> {
+/// The orbit of a daemon line, from the line's Cartesian IC when no covariance
+/// is attached, or from the object's SBDB covariance seed (state at the
+/// covariance's epoch, cometary, with its packed joint) when a covariance-bearing
+/// method was requested. The line's non-gravitational model rides either way.
+/// Returns the orbit and the `input_cov_source` it actually runs from.
+#[allow(clippy::too_many_arguments)]
+fn line_orbit(
+    epoch_mjd: f64,
+    pos: [f64; 3],
+    vel: [f64; 3],
+    ng: [f64; 3],
+    g: [f64; 5],
+    non_grav_dt: f64,
+    seed: Option<&empyrean_validation::schema::InputCovariance>,
+) -> (Orbit, String) {
+    let (orbit, source) = match seed {
+        Some(seed) => (
+            empyrean_validation::seed::engine_orbit(seed),
+            empyrean_validation::schema::input_cov_source::sbdb(&seed.orbit_id),
+        ),
+        None => (
+            Orbit::new(CoordinateState {
+                epoch: Epoch::from_mjd_tdb(epoch_mjd),
+                elements: [pos[0], pos[1], pos[2], vel[0], vel[1], vel[2]],
+                covariance: None,
+                representation: Representation::Cartesian,
+                frame: Frame::ICRF,
+                origin: Origin::SSB,
+            }),
+            empyrean_validation::schema::input_cov_source::NONE.to_string(),
+        ),
+    };
+    let mut orbit = orbit.with_nongrav(ng[0], ng[1], ng[2]);
+    // Exactly the line's values, no guard: the g(r) constants always, and DT
+    // whenever the line carries one (NaN is the wire's "absent").
+    orbit = orbit.with_g_function(g[0], g[1], g[2], g[3], g[4]);
+    if non_grav_dt.is_finite() {
+        orbit = orbit.with_non_grav_dt(Some(non_grav_dt));
+    }
+    (orbit, source)
+}
+
+/// What a daemon `prop` line parses to.
+struct PropLine {
+    orbit: Orbit,
+    force: ForceModelTier,
+    target: Epoch,
+    method: Option<(bool, UncertaintyMethod)>,
+    excluded: Vec<Origin>,
+    /// The `input_cov_source` the line runs from.
+    source: String,
+}
+
+fn parse_prop_args(rest: &str) -> Result<PropLine, String> {
     // Layout (matches runner.c handle_prop): epoch x y z vx vy vz
     // a1 a2 a3 g0 g1 g2 g3 g4 force_model target non_grav_dt  (18 fields),
     // then the EXCL token (always sent; `-` for none), then an OPTIONAL
     // `propagation_uncertainty` method tag. Without a tag the run is
-    // covariance-free first order; a tag requests that method and attaches
-    // the synthetic covariance (all tags but `none`); an unrecognized tag is
-    // refused by name.
+    // covariance-free first order; a tag requests that method, and every tag but
+    // `none` is followed by the seed tokens (the object's own SBDB covariance and
+    // the state of the same solution, `empyrean_validation::seed::to_wire`); an
+    // unrecognized tag, or a covariance-bearing tag without its seed, is refused
+    // by name.
     let mut tokens = rest.split_whitespace();
     let mut f: Vec<f64> = Vec::with_capacity(18);
     for _ in 0..18 {
@@ -829,44 +865,34 @@ fn parse_prop_args(
         }
         None => None,
     };
+    let attach_cov = method.as_ref().map(|(a, _)| *a).unwrap_or(false);
+    let seed = if attach_cov {
+        Some(empyrean_validation::seed::from_wire(&mut tokens)?)
+    } else {
+        None
+    };
     // Any further token is a malformed line — fail loudly, never ignore.
     if tokens.next().is_some() {
         return Err("prop_parse_extra_fields".to_string());
     }
-    let attach_cov = method.as_ref().map(|(a, _)| *a).unwrap_or(false);
 
-    let pos = [f[1], f[2], f[3]];
-    let vel = [f[4], f[5], f[6]];
-    let a1 = f[7];
-    let a2 = f[8];
-    let a3 = f[9];
-    let g = [f[10], f[11], f[12], f[13], f[14]];
-    let force_model = f[15] as i32;
-    let target = Epoch::from_mjd_tdb(f[16]);
-    let non_grav_dt = f[17];
-
-    let state = CoordinateState {
-        epoch: Epoch::from_mjd_tdb(f[0]),
-        elements: [pos[0], pos[1], pos[2], vel[0], vel[1], vel[2]],
-        // Attached only when a covariance-bearing method was requested; the
-        // 18-field (no method) line keeps `None`, byte-identical to before.
-        covariance: if attach_cov {
-            Some(synthetic_covariance())
-        } else {
-            None
-        },
-        representation: Representation::Cartesian,
-        frame: Frame::ICRF,
-        origin: Origin::SSB,
-    };
-    let mut orbit = Orbit::new(state).with_nongrav(a1, a2, a3);
-    if g.iter().any(|v| *v != 0.0) {
-        orbit = orbit.with_g_function(g[0], g[1], g[2], g[3], g[4]);
-    }
-    if non_grav_dt.is_finite() {
-        orbit = orbit.with_non_grav_dt(Some(non_grav_dt));
-    }
-    Ok((orbit, tier_from_int(force_model), target, method, excluded))
+    let (orbit, source) = line_orbit(
+        f[0],
+        [f[1], f[2], f[3]],
+        [f[4], f[5], f[6]],
+        [f[7], f[8], f[9]],
+        [f[10], f[11], f[12], f[13], f[14]],
+        f[17],
+        seed.as_ref(),
+    );
+    Ok(PropLine {
+        orbit,
+        force: tier_from_int(f[15] as i32),
+        target: Epoch::from_mjd_tdb(f[16]),
+        method,
+        excluded,
+        source,
+    })
 }
 
 fn daemon_prop(
@@ -875,7 +901,14 @@ fn daemon_prop(
     warmed_up: &mut bool,
     n_reps: usize,
 ) -> Result<String, String> {
-    let (orbit, force, target, method, excluded) = parse_prop_args(rest)?;
+    let PropLine {
+        orbit,
+        force,
+        target,
+        method,
+        excluded,
+        source,
+    } = parse_prop_args(rest)?;
     let (attach_cov, umethod) = match &method {
         Some((a, m)) => (*a, m.clone()),
         None => (false, UncertaintyMethod::FirstOrder),
@@ -944,7 +977,7 @@ fn daemon_prop(
                 .map(|r| Products::from_result(r, attach_cov).render())
                 .unwrap_or_default();
             Ok(format!(
-                "ok {:.18e} {:.18e} {:.18e} {:.18e} {:.18e} {:.18e} {:.6} {}",
+                "ok {:.18e} {:.18e} {:.18e} {:.18e} {:.18e} {:.18e} {:.6} {} input_cov_source={}",
                 last_pos[0],
                 last_pos[1],
                 last_pos[2],
@@ -953,6 +986,7 @@ fn daemon_prop(
                 last_vel[2],
                 best_ms,
                 products,
+                source,
             ))
         }
     }
@@ -979,8 +1013,9 @@ fn daemon_eph(ctx: &Context, rest: &str, n_reps: usize) -> Result<String, String
             .ok_or_else(|| "eph_parse_missing_excluded".to_string())?,
     )?;
     // Optional method token after EXCL (exactly like `parse_prop_args`):
-    // a composite uncertainty tag → attach the synthetic covariance and request
-    // that rung, so the entry carries a delivered joint; absent → the
+    // a composite uncertainty tag → request that rung; every tag but `none` is
+    // followed by the seed tokens (the object's own SBDB covariance), which
+    // attach so the entry carries a delivered joint; absent → the
     // covariance-free line, byte-identical to before.
     let method = match tokens.next() {
         Some(tag) => {
@@ -988,40 +1023,30 @@ fn daemon_eph(ctx: &Context, rest: &str, n_reps: usize) -> Result<String, String
         }
         None => None,
     };
+    let attach_cov = method.as_ref().map(|(a, _)| *a).unwrap_or(false);
+    let seed = if attach_cov {
+        Some(empyrean_validation::seed::from_wire(&mut tokens)?)
+    } else {
+        None
+    };
     if tokens.next().is_some() {
         return Err("eph_parse_extra_fields".to_string());
     }
-    let (attach_cov, umethod) = match &method {
+    let (_, umethod) = match &method {
         Some((a, m)) => (*a, m.clone()),
         None => (false, UncertaintyMethod::FirstOrder),
     };
-    let pos = [floats[1], floats[2], floats[3]];
-    let vel = [floats[4], floats[5], floats[6]];
-    let g = [floats[10], floats[11], floats[12], floats[13], floats[14]];
-    let force = tier_from_int(floats[15] as i32);
     let target = Epoch::from_mjd_tdb(floats[16]);
-    let non_grav_dt = floats[17];
-    let state = CoordinateState {
-        epoch: Epoch::from_mjd_tdb(floats[0]),
-        elements: [pos[0], pos[1], pos[2], vel[0], vel[1], vel[2]],
-        // Attached only when a covariance-bearing method was requested; the
-        // 18-field (no method) line keeps `None`, byte-identical to before.
-        covariance: if attach_cov {
-            Some(synthetic_covariance())
-        } else {
-            None
-        },
-        representation: Representation::Cartesian,
-        frame: Frame::ICRF,
-        origin: Origin::SSB,
-    };
-    let mut orbit = Orbit::new(state).with_nongrav(floats[7], floats[8], floats[9]);
-    if g.iter().any(|v| *v != 0.0) {
-        orbit = orbit.with_g_function(g[0], g[1], g[2], g[3], g[4]);
-    }
-    if non_grav_dt.is_finite() {
-        orbit = orbit.with_non_grav_dt(Some(non_grav_dt));
-    }
+    let force = tier_from_int(floats[15] as i32);
+    let (orbit, source) = line_orbit(
+        floats[0],
+        [floats[1], floats[2], floats[3]],
+        [floats[4], floats[5], floats[6]],
+        [floats[7], floats[8], floats[9]],
+        [floats[10], floats[11], floats[12], floats[13], floats[14]],
+        floats[17],
+        seed.as_ref(),
+    );
     let observers = ctx
         // (ICRF, SSB) is the construction basis: observers come back
         // exactly as built, which is what ephemeris generation requires.
@@ -1085,8 +1110,8 @@ fn daemon_eph(ctx: &Context, rest: &str, n_reps: usize) -> Result<String, String
                 })
                 .unwrap_or_default();
             Ok(format!(
-                "ok {:.18e} {:.18e} {:.18e} {:.18e} {:.6} {}",
-                last_ra, last_dec, last_rho, last_lt, best_ms, products,
+                "ok {:.18e} {:.18e} {:.18e} {:.18e} {:.6} {} input_cov_source={}",
+                last_ra, last_dec, last_rho, last_lt, best_ms, products, source,
             ))
         }
     }
@@ -1317,30 +1342,33 @@ fn daemon_od(ctx: &Context, rest: &str) -> Result<String, String> {
     ))
 }
 
-fn build_orbit(cli: &Cli, attach_cov: bool) -> Orbit {
+fn build_orbit(cli: &Cli, attach_cov: bool) -> Result<Orbit, String> {
     let pos = cli.pos.expect("--pos required for prop/eph");
     let vel = cli.vel.expect("--vel required for prop/eph");
-    let state = CoordinateState {
-        epoch: Epoch::from_mjd_tdb(cli.epoch.expect("--epoch required for prop/eph")),
-        elements: [pos[0], pos[1], pos[2], vel[0], vel[1], vel[2]],
-        // The synthetic covariance is attached only when a covariance-bearing
-        // uncertainty method was requested; it is what makes the propagator
-        // dispatch to Jet1 / STM integration (empyrean is uncertainty-first).
-        // `None` leaves the covariance-free f64 path, byte-identical to before.
-        covariance: if attach_cov {
-            Some(synthetic_covariance())
-        } else {
-            None
-        },
-        representation: Representation::Cartesian,
-        frame: Frame::ICRF,
-        origin: Origin::SSB,
+    // A covariance-bearing method starts from the object's own SBDB covariance
+    // (`--input-cov`); without one there is nothing to attach and the run is
+    // refused by name. `None` leaves the covariance-free f64 path.
+    let seed = if attach_cov {
+        let wire = cli
+            .input_cov
+            .as_deref()
+            .ok_or("input_cov_required: a covariance-bearing method needs --input-cov")?;
+        Some(empyrean_validation::seed::from_wire(
+            &mut wire.split_whitespace(),
+        )?)
+    } else {
+        None
     };
-    let mut orbit = Orbit::new(state).with_nongrav(cli.a1, cli.a2, cli.a3);
-    if cli.g.iter().any(|v| *v != 0.0) {
-        orbit = orbit.with_g_function(cli.g[0], cli.g[1], cli.g[2], cli.g[3], cli.g[4]);
-    }
-    orbit
+    let (orbit, _source) = line_orbit(
+        cli.epoch.expect("--epoch required for prop/eph"),
+        pos,
+        vel,
+        [cli.a1, cli.a2, cli.a3],
+        cli.g,
+        f64::NAN,
+        seed.as_ref(),
+    );
+    Ok(orbit)
 }
 
 fn run_prop(
@@ -1359,7 +1387,7 @@ fn run_prop(
             method_for_tag(tag).ok_or_else(|| format!("unknown_uncertainty_method:{tag}"))?
         }
     };
-    let orbit = build_orbit(cli, attach_cov);
+    let orbit = build_orbit(cli, attach_cov)?;
     let cfg = one_shot_prop_config(cli, force, method)?;
 
     // Warm-up: first propagation pays one-time costs (lazy SPK segment
@@ -1449,7 +1477,7 @@ fn run_eph(
                     .1
             }
         };
-        let orbit = build_orbit(cli, true);
+        let orbit = build_orbit(cli, true)?;
         let target = Epoch::from_mjd_tdb(cli.target.expect("--target required for eph"));
         let obs_code = cli
             .observer
@@ -1469,7 +1497,7 @@ fn run_eph(
 
     // The one-shot ephemeris LINE carries the delivered per-method products too
     // (the same `EphemerisEntry` the daemon line reads): `--uncertainty-method`
-    // attaches the synthetic covariance and requests that rung, so the entry
+    // attaches the SBDB covariance (`--input-cov`) and requests that rung, so the entry
     // delivers a joint; absent (or `none`) → covariance-free, output unchanged.
     let method = match cli.uncertainty_method.as_deref() {
         None => None,
@@ -1478,7 +1506,7 @@ fn run_eph(
         }
     };
     let attach_cov = method.as_ref().map(|(a, _)| *a).unwrap_or(false);
-    let orbit = build_orbit(cli, attach_cov);
+    let orbit = build_orbit(cli, attach_cov)?;
     let target = Epoch::from_mjd_tdb(cli.target.expect("--target required for eph"));
     let obs_code = cli
         .observer
@@ -1699,29 +1727,64 @@ mod tests {
         assert!(method_for_tag("not_a_method").is_none());
     }
 
-    // The synthetic covariance must match the rust channel's
-    // `build_uncertainty_axes` covariance bit-for-bit (1 km position σ, 1 mm/s
-    // velocity σ, uncorrelated), or a same-method cross-channel compare sees a
-    // different input. Mutation: any scale change turns this red.
+    // A covariance-bearing line carries the object's own SBDB covariance: the
+    // orbit it builds starts at the seed's epoch, in its cometary state, with its
+    // joint, and reports `input_cov_source=sbdb:<orbit_id>`. Mutation: build the
+    // orbit from the line's Cartesian IC instead → the epoch / representation /
+    // joint assertions go red.
     #[test]
-    fn synthetic_covariance_matches_the_rust_channel() {
-        let c = synthetic_covariance();
-        let pos_var_au = (1.0 / 149_597_870.700_f64).powi(2);
-        let vel_var_au_d = (1e-6 / 149_597_870.700_f64 * 86_400.0).powi(2);
-        assert_eq!(c[0][0], pos_var_au);
-        assert_eq!(c[1][1], pos_var_au);
-        assert_eq!(c[2][2], pos_var_au);
-        assert_eq!(c[3][3], vel_var_au_d);
-        assert_eq!(c[4][4], vel_var_au_d);
-        assert_eq!(c[5][5], vel_var_au_d);
-        // Uncorrelated: every off-diagonal is exactly zero.
-        for (i, row) in c.iter().enumerate() {
-            for (j, &v) in row.iter().enumerate() {
-                if i != j {
-                    assert_eq!(v, 0.0, "off-diagonal ({i},{j}) must be zero");
-                }
-            }
-        }
+    fn a_covariance_bearing_line_runs_from_the_sbdb_seed() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sbdb");
+        let seed = empyrean_validation::seed::load("Apophis", &dir)
+            .expect("snapshot record")
+            .expect("Apophis publishes a covariance");
+        let line = format!(
+            "59000.0 1 2 3 0.1 0.2 0.3 0 0 0 0 0 0 0 0 2 59100.0 nan - first_order_detection_on {}",
+            empyrean_validation::seed::to_wire(&seed)
+        );
+        let p = parse_prop_args(&line).expect("a well-formed line");
+        assert_eq!(p.source, "sbdb:220");
+        assert_eq!(p.orbit.state.epoch.mjd_tdb().unwrap(), seed.epoch_mjd_tdb);
+        assert_eq!(p.orbit.state.representation, Representation::Cometary);
+        assert_eq!(p.orbit.state.elements, seed.elements);
+        let joint = p.orbit.covariance.expect("the seed's joint is attached");
+        assert_eq!(joint.tri, seed.tri);
+        assert_eq!(joint.layout.present, seed.layout_present);
+    }
+
+    // A DT-only line (every A zero, DT finite) attaches its DT and its g(r)
+    // constants: no guard on the A terms. Mutation: guard the non-grav block on
+    // `ng.iter().any(|a| *a != 0.0)` → DT dropped → red.
+    #[test]
+    fn a_dt_only_line_attaches_its_dt() {
+        let line = "59000.0 1 2 3 0.1 0.2 0.3 0 0 0 1 1 2 0 0 2 59100.0 45.5 - none_detection_on";
+        let p = parse_prop_args(line).expect("a well-formed line");
+        assert_eq!(p.orbit.non_grav_dt, Some(45.5));
+        assert_eq!(
+            (p.orbit.ng_alpha, p.orbit.ng_r0, p.orbit.ng_m),
+            (1.0, 1.0, 2.0)
+        );
+    }
+
+    // The covariance-free `none` line attaches nothing and says so.
+    #[test]
+    fn a_none_line_attaches_no_covariance() {
+        let line = "59000.0 1 2 3 0.1 0.2 0.3 0 0 0 0 0 0 0 0 2 59100.0 nan - none_detection_on";
+        let p = parse_prop_args(line).expect("a well-formed line");
+        assert_eq!(p.source, "none");
+        assert!(p.orbit.covariance.is_none());
+        assert!(p.orbit.state.covariance.is_none());
+        assert_eq!(p.orbit.state.representation, Representation::Cartesian);
+    }
+
+    // A covariance-bearing tag with no seed is refused by name, never run with
+    // anything else. Mutation: default the missing seed → the error goes away.
+    #[test]
+    fn a_covariance_bearing_line_without_a_seed_is_refused() {
+        let line =
+            "59000.0 1 2 3 0.1 0.2 0.3 0 0 0 0 0 0 0 0 2 59100.0 nan - first_order_detection_on";
+        let e = parse_prop_args(line).err().expect("must be refused");
+        assert!(e.contains("input_cov_seed_incomplete"), "{e}");
     }
 
     // The restated wire covariance-kind map must match the
@@ -1826,15 +1889,11 @@ mod tests {
                 return;
             }
         };
-        let state = CoordinateState {
-            epoch: Epoch::from_mjd_tdb(59000.0),
-            elements: [1.0, 0.1, 0.05, -0.002, 0.017, 0.001],
-            covariance: Some(synthetic_covariance()),
-            representation: Representation::Cartesian,
-            frame: Frame::ICRF,
-            origin: Origin::SSB,
-        };
-        let orbit = Orbit::new(state);
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sbdb");
+        let seed = empyrean_validation::seed::load("Apophis", &dir)
+            .expect("snapshot record")
+            .expect("Apophis publishes a covariance");
+        let orbit = empyrean_validation::seed::engine_orbit(&seed);
         let target = Epoch::from_mjd_tdb(59_030.0);
         for (tag, want_wire) in [
             (
@@ -1858,11 +1917,18 @@ mod tests {
                 .expect("propagation under the requested method");
             let p = Products::from_result(&result, attach);
             assert_eq!(p.cov_kind, Some(want_wire), "{tag}: delivered kind");
-            assert_eq!(p.cov_joint_width, Some(6), "{tag}: state-only joint width");
+            // Sigma-point keeps the seed's solved axes (Apophis, width 9); the
+            // Monte-Carlo sample covariance is the state block (6).
+            let w = if tag == um::SIGMA_POINT_DETECTION_ON {
+                9
+            } else {
+                6
+            };
+            assert_eq!(p.cov_joint_width, Some(w), "{tag}: delivered joint width");
             assert_eq!(
                 p.cov_tri.as_ref().map(Vec::len),
-                Some(21),
-                "{tag}: packed 6×6 lower triangle"
+                Some((w * (w + 1) / 2) as usize),
+                "{tag}: the packed lower triangle of the joint"
             );
             assert!(p.orbit_delivered, "{tag}: the orbit delivered its state");
             assert_eq!(

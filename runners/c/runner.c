@@ -16,17 +16,23 @@
  *       its own force model; without it the engine serves the body's SPK
  *       instead of integrating, a different request than the reference's.
  *       The optional 20th METHOD token is the plan row's
- *       `<method>_<arm>` uncertainty tag (every covariance-bearing method;
- *       `none` / the untagged legacy row send the bare 18-field line). With a
- *       token, the synthetic input covariance is attached, the rung set, and
- *       the delivered 0.11 products appended as 12 `key=value` tokens:
+ *       `<method>_<arm>` uncertainty tag (the untagged legacy row sends the
+ *       bare 18-field line). A covariance-bearing method (every method but
+ *       `none`) is followed by the seed tokens (ORBIT_ID EPOCH Q E I NODE PERI
+ *       TP PRESENT WIDTH SRP TRI, see `parse_seed`): the object's own SBDB
+ *       covariance and the state of the same solution, which replace the line's
+ *       Cartesian state; a method line without them is refused, never run with a
+ *       made-up covariance. With a token, the rung is set and the delivered 0.11
+ *       products appended as 12 `key=value` tokens:
  *         → ok x y z vx vy vz time_ms resolved_method=… cov_kind=… \
  *              cov_joint_width=… orbit_delivered=… orbit_status=… \
  *              mix_n_components_total=… … mix_n_sky_linearization_refused=… \
  *              cov_tri=c0,c1,…
  *       read off the delivered packed joint (`orbit_cov`), the per-orbit
  *       outcome (`outcomes[0]`), and — for a mixture — `mixture_tally`. An
- *       absent scalar / triangle renders as the literal `na`.
+ *       absent scalar / triangle renders as the literal `na`. A final
+ *       `input_cov_source=` token echoes what the row actually ran from:
+ *       `sbdb:<orbit_id>` of the seed it was handed, `none` for a `none` row.
  *
  *   eph EPOCH IC[6] A1 A2 A3 G[5] FORCE TARGET DT OBS_CODE EXCL [METHOD]
  *     → ok ra_deg dec_deg rho_au lt_d time_ms
@@ -34,8 +40,9 @@
  *       the prop line, bound to the embedded propagation config.
  *       The optional 21st METHOD token (after EXCL) carries the plan
  *       row's `<method>_<arm>` uncertainty tag, exactly like the prop line's
- *       19th token: with a token the synthetic covariance is attached, the rung
- *       set, and the same 12 `key=value` product tokens appended after
+ *       19th token, followed by the same seed tokens for a covariance-bearing
+ *       method: the SBDB covariance is attached, the rung set, and the same
+ *       12 `key=value` product tokens (and the `input_cov_source=` echo) appended after
  *       `… time_ms` — read off the delivered ephemeris ENTRY's own packed joint
  *       (`entry.joint`), the per-orbit outcome (`outcomes[0]`), and the entry's
  *       PRE-RETENTION `mixture_tally`. Without a token the line stays the
@@ -160,49 +167,130 @@ static void build_orbit(struct EmpyreanOrbit *orbit,
 #define EMPYREAN_VALIDATION_MC_SAMPLES 100u
 #define EMPYREAN_VALIDATION_MC_SEED 0x454D50595245414EULL
 
-/* The suite's synthetic 6×6 Cartesian covariance — 1 km position σ, 1 mm/s
- * velocity σ, uncorrelated — as the 21-double packed LOWER triangle, index
- * (i,j) → i·(i+1)/2 + j for j ≤ i. Byte-identical to the cli binary's
- * `synthetic_covariance` (and the rust channel's `build_uncertainty_axes`), so
- * a same-method cross-channel compare sees the same input uncertainty. Units
- * are AU and AU/day; the diagonal entries land at i·(i+1)/2 + i. */
-static void synthetic_cov_tri(double tri[21]) {
-    const double pos_sigma_au = 1.0 / 149597870.700;
-    const double vel_sigma_au_d = 1e-6 / 149597870.700 * 86400.0;
-    const double pos_var = pos_sigma_au * pos_sigma_au;
-    const double vel_var = vel_sigma_au_d * vel_sigma_au_d;
-    for (int k = 0; k < 21; k++) {
-        tri[k] = 0.0;
+/* The input covariance every covariance-bearing row starts from: the object's
+ * own JPL SBDB covariance and the state of the same solution, carried on the
+ * line by the driver from the rust channel's row (`input_cov`). The suite never
+ * makes a covariance up: a covariance-bearing method line with no seed is
+ * refused by name, never run.
+ *
+ * Wire (after the METHOD token): ORBIT_ID EPOCH Q E I NODE PERI TP PRESENT WIDTH
+ * SRP TRI where the state is the engine's cometary representation (ecliptic
+ * J2000, Sun centered; au, deg, MJD TDB), EPOCH is MJD TDB, PRESENT the joint's
+ * axis-presence bitmask, WIDTH the joint width, SRP the area-to-mass ratio AMRAT
+ * or `-`, and TRI the packed lower triangle as comma-separated `%.18e`. */
+#define MAX_TRI 210
+struct Seed {
+    char orbit_id[64];
+    double epoch;
+    double el[6];
+    unsigned present;
+    unsigned width;
+    int has_srp;
+    double srp_amrat;
+    double tri[MAX_TRI];
+    unsigned tri_len;
+};
+
+/* Parse the seed tokens in `text`. Returns 1 on success, 0 with `*err` naming
+ * what is wrong. */
+static int parse_seed(const char* text, struct Seed* s, const char** err) {
+    static char tri_tok[MAX_TRI * 28 + 8];
+    char srp_tok[64] = {0};
+    memset(s, 0, sizeof(*s));
+    int n = sscanf(text, "%63s %lf %lf %lf %lf %lf %lf %lf %u %u %63s %5871s", s->orbit_id,
+                   &s->epoch, &s->el[0], &s->el[1], &s->el[2], &s->el[3], &s->el[4],
+                   &s->el[5], &s->present, &s->width, srp_tok, tri_tok);
+    if (n != 12) {
+        *err = "input_cov_seed_incomplete";
+        return 0;
     }
-    tri[0] = pos_var;  /* (0,0) */
-    tri[2] = pos_var;  /* (1,1) */
-    tri[5] = pos_var;  /* (2,2) */
-    tri[9] = vel_var;  /* (3,3) */
-    tri[14] = vel_var; /* (4,4) */
-    tri[20] = vel_var; /* (5,5) */
+    if (s->width < 6 || s->width > 20) {
+        *err = "input_cov_seed_width";
+        return 0;
+    }
+    if (strcmp(srp_tok, "-") == 0) {
+        s->has_srp = 0;
+    } else {
+        char* end = NULL;
+        s->srp_amrat = strtod(srp_tok, &end);
+        if (end == srp_tok || *end != '\0' || !(s->srp_amrat > 0.0)) {
+            *err = "input_cov_seed_srp";
+            return 0;
+        }
+        s->has_srp = 1;
+    }
+    unsigned want = s->width * (s->width + 1) / 2;
+    const char* p = tri_tok;
+    unsigned k = 0;
+    while (*p) {
+        char* end = NULL;
+        double v = strtod(p, &end);
+        if (end == p || k >= want) {
+            *err = "input_cov_seed_triangle";
+            return 0;
+        }
+        s->tri[k++] = v;
+        if (*end == '\0') {
+            break;
+        }
+        if (*end != ',') {
+            *err = "input_cov_seed_triangle";
+            return 0;
+        }
+        p = end + 1;
+    }
+    if (k != want) {
+        *err = "input_cov_seed_triangle_length";
+        return 0;
+    }
+    s->tri_len = k;
+    return 1;
 }
 
-/* Attach the synthetic state-only covariance to an orbit as the single packed
- * joint — layout_present = 0 (no parameter axes), width 6, tri_len 21. The
- * `tri` is caller-owned and borrowed for the call; the engine re-derives kind /
- * quality on ingestion, so the tagged side columns here are the not-asserted
- * defaults. Mirrors the wrapper building the joint from a 6×6. */
-static void attach_synthetic_joint(struct EmpyreanOrbit* orbit, double tri[21]) {
-    synthetic_cov_tri(tri);
-    orbit->covariance.layout_present = 0;
+/* Replace the orbit's state with the seed's (cometary, at the covariance's own
+ * epoch) and attach the seed's covariance as the single packed joint, tagged as
+ * SBDB-asserted exactly as the engine's SBDB reader tags its own. The `tri` is
+ * the seed's buffer, borrowed for the call; the engine re-derives kind / quality
+ * on ingestion. */
+static void attach_seed(struct EmpyreanOrbit* orbit, struct Seed* s) {
+    orbit->state.epoch_mjd_tdb = s->epoch;
+    for (int i = 0; i < 6; i++) {
+        orbit->state.elements[i] = s->el[i];
+    }
+    orbit->state.has_covariance = 0;
+    orbit->state.representation = 2; /* Cometary */
+    orbit->state.frame = 1;          /* EclipticJ2000 */
+    orbit->state.origin = 10;        /* Sun */
+    if (s->has_srp) {
+        orbit->has_srp = 1;
+        orbit->srp_amrat = s->srp_amrat;
+        orbit->srp_cr = 1.0;
+    }
+    orbit->covariance.layout_present = s->present;
     orbit->covariance.layout_considered = 0;
     orbit->covariance.layout_marginalized = 0;
-    orbit->covariance.width = 6;
-    orbit->covariance.tri = tri;
-    orbit->covariance.tri_len = 21;
+    orbit->covariance.width = (uint8_t)s->width;
+    orbit->covariance.tri = s->tri;
+    orbit->covariance.tri_len = s->tri_len;
     orbit->covariance.kind = 0;    /* re-derived on ingestion */
     orbit->covariance.quality = 0; /* re-derived on ingestion */
     orbit->covariance.cov_rank = 0;
     orbit->covariance.cov_null_axes = 0;
     orbit->covariance.cov_min_eig_corr = NAN;
     orbit->covariance.functional = EMPYREAN_JOINT_FUNCTIONAL_STATE;
-    orbit->covariance.provenance = EMPYREAN_JOINT_PROVENANCE_DERIVED;
-    orbit->covariance.asserted_source = EMPYREAN_JOINT_ASSERTED_SOURCE_NONE;
+    orbit->covariance.provenance = EMPYREAN_JOINT_PROVENANCE_ASSERTED;
+    orbit->covariance.asserted_source = EMPYREAN_JOINT_ASSERTED_SOURCE_SBDB;
+}
+
+/* Print the `input_cov_source=` echo token: what this channel actually ran the
+ * row from, `sbdb:<orbit_id>` for the seed it was handed, `none` when it
+ * attached nothing. */
+static void render_input_cov_source(const struct Seed* s, int attach) {
+    if (attach) {
+        printf(" input_cov_source=sbdb:%s", s->orbit_id);
+    } else {
+        printf(" input_cov_source=none");
+    }
 }
 
 /* The method vocabulary, a LITERAL mirror of
@@ -220,8 +308,8 @@ static const char* const UNCERTAINTY_METHODS[] = {
 /* Map a composite tag's method PREFIX to `(attach, flat UncertaintyMethod)`,
  * mirroring the cli binary's `method_for_tag` + the wrapper's
  * `UncertaintyMethod::to_ffi`. `none` is the covariance-free first-order path
- * (no covariance attached); every other method attaches the synthetic
- * covariance and runs its named rung. Returns 1 on success (fills `*attach` and
+ * (no covariance attached); every other method attaches the SBDB
+ * covariance seed and runs its named rung. Returns 1 on success (fills `*attach` and
  * `*out`), 0 for a tag whose prefix is outside the vocabulary — the caller then
  * refuses it by name rather than silently substituting a method. */
 static int method_for_tag(const char* tag, int* attach,
@@ -644,17 +732,19 @@ static int handle_prop(EmpyreanContext* ctx, const char* rest, int* warmed_up) {
     double target;
     double non_grav_dt;
     /* The 19th token is the row's exclusions (EXCL, always sent); the optional
-     * 20th is the plan row's `propagation_uncertainty` composite tag (every
-     * covariance-bearing method; `none` / the untagged legacy row send no
-     * tag). `%63s` sets `parsed == 20` only when a tag is present. */
+     * 20th is the plan row's `propagation_uncertainty` composite tag (the
+     * untagged legacy row sends no tag), followed by the seed tokens for a
+     * covariance-bearing method. `%63s` sets `parsed == 20` only when a tag is
+     * present; `consumed` is where the seed tokens start. */
     char excl_tok[128] = {0};
     char method[64] = {0};
+    int consumed = -1;
     int parsed = sscanf(
         rest,
-        "%lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %d %lf %lf %127s %63s",
+        "%lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %d %lf %lf %127s %63s%n",
         &epoch, &x, &y, &z, &vx, &vy, &vz,
         &a1, &a2, &a3, &g[0], &g[1], &g[2], &g[3], &g[4],
-        &force_model, &target, &non_grav_dt, excl_tok, method);
+        &force_model, &target, &non_grav_dt, excl_tok, method, &consumed);
     if (parsed != 19 && parsed != 20) {
         printf("fail prop_parse_%d_fields\n", parsed);
         return 0;
@@ -679,10 +769,12 @@ static int handle_prop(EmpyreanContext* ctx, const char* rest, int* warmed_up) {
     cfg.excluded_perturbers_naif = n_excluded > 0 ? excluded : NULL;
 
     /* Per-method path: bind `uncertainty_method` and, for a covariance-bearing
-     * method, attach the synthetic input covariance as the single packed joint.
-     * `cov_tri_buf` must outlive the propagate call (the joint borrows it). */
+     * method, attach the object's SBDB covariance seed as the single packed
+     * joint. `seed` must outlive the propagate call (the joint borrows its
+     * triangle). A seedless covariance-bearing line is refused by name. */
     int attach = 0;
-    double cov_tri_buf[21];
+    struct Seed seed;
+    memset(&seed, 0, sizeof(seed));
     if (has_method) {
         struct EmpyreanUncertaintyMethod um;
         if (!method_for_tag(method, &attach, &um)) {
@@ -690,8 +782,18 @@ static int handle_prop(EmpyreanContext* ctx, const char* rest, int* warmed_up) {
             return 0;
         }
         cfg.uncertainty_method = um;
+        const char* tail = rest + (consumed > 0 ? consumed : (int)strlen(rest));
+        while (*tail == ' ') tail++;
         if (attach) {
-            attach_synthetic_joint(&orbit, cov_tri_buf);
+            const char* err = NULL;
+            if (!parse_seed(tail, &seed, &err)) {
+                printf("fail %s\n", err);
+                return 0;
+            }
+            attach_seed(&orbit, &seed);
+        } else if (*tail != '\0' && *tail != '\n' && *tail != '\r') {
+            printf("fail input_cov_seed_on_a_covariance_free_row\n");
+            return 0;
         }
     }
 
@@ -772,6 +874,7 @@ static int handle_prop(EmpyreanContext* ctx, const char* rest, int* warmed_up) {
            last_state.x, last_state.y, last_state.z,
            last_state.vx, last_state.vy, last_state.vz, best_ms);
     render_products(&prod);
+    render_input_cov_source(&seed, attach);
     printf("\n");
     return 0;
 }
@@ -785,17 +888,18 @@ static int handle_eph(EmpyreanContext* ctx, const char* rest) {
     double non_grav_dt;
     char obs_code[16] = {0};
     /* After the observer: the row's exclusions (EXCL, always sent), then the
-     * optional `propagation_uncertainty` composite tag. `%63s` sets
-     * `parsed == 21` only when a tag is present; without one the line stays
-     * covariance-free. */
+     * optional `propagation_uncertainty` composite tag, then (for a
+     * covariance-bearing method) the seed tokens. `%63s` sets `parsed == 21`
+     * only when a tag is present; without one the line stays covariance-free. */
     char excl_tok[128] = {0};
     char method[64] = {0};
+    int consumed = -1;
     int parsed = sscanf(
         rest,
-        "%lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %d %lf %lf %15s %127s %63s",
+        "%lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %d %lf %lf %15s %127s %63s%n",
         &epoch, &x, &y, &z, &vx, &vy, &vz,
         &a1, &a2, &a3, &g[0], &g[1], &g[2], &g[3], &g[4],
-        &force_model, &target, &non_grav_dt, obs_code, excl_tok, method);
+        &force_model, &target, &non_grav_dt, obs_code, excl_tok, method, &consumed);
     if (parsed != 20 && parsed != 21) {
         printf("fail eph_parse_%d_fields\n", parsed);
         return 0;
@@ -827,10 +931,12 @@ static int handle_eph(EmpyreanContext* ctx, const char* rest) {
     cfg.propagation.excluded_perturbers_naif = n_excluded > 0 ? excluded : NULL;
 
     /* Per-method path: bind `uncertainty_method` and, for a covariance-bearing
-     * method, attach the synthetic input covariance as the single packed joint.
-     * `cov_tri_buf` must outlive the generate call (the joint borrows it). */
+     * method, attach the object's SBDB covariance seed as the single packed
+     * joint. `seed` must outlive the generate call (the joint borrows its
+     * triangle). A seedless covariance-bearing line is refused by name. */
     int attach = 0;
-    double cov_tri_buf[21];
+    struct Seed seed;
+    memset(&seed, 0, sizeof(seed));
     if (has_method) {
         struct EmpyreanUncertaintyMethod um;
         if (!method_for_tag(method, &attach, &um)) {
@@ -838,8 +944,18 @@ static int handle_eph(EmpyreanContext* ctx, const char* rest) {
             return 0;
         }
         cfg.propagation.uncertainty_method = um;
+        const char* tail = rest + (consumed > 0 ? consumed : (int)strlen(rest));
+        while (*tail == ' ') tail++;
         if (attach) {
-            attach_synthetic_joint(&orbit, cov_tri_buf);
+            const char* err = NULL;
+            if (!parse_seed(tail, &seed, &err)) {
+                printf("fail %s\n", err);
+                return 0;
+            }
+            attach_seed(&orbit, &seed);
+        } else if (*tail != '\0' && *tail != '\n' && *tail != '\r') {
+            printf("fail input_cov_seed_on_a_covariance_free_row\n");
+            return 0;
         }
     }
 
@@ -932,6 +1048,7 @@ static int handle_eph(EmpyreanContext* ctx, const char* rest) {
     printf("ok %.18e %.18e %.18e %.18e %.6f ",
            last_ra, last_dec, last_rho, last_lt, best_ms);
     render_products(&prod);
+    render_input_cov_source(&seed, attach);
     printf("\n");
     return 0;
 }
