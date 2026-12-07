@@ -940,8 +940,22 @@ fn plan_exclusion(row: &serde_json::Map<String, serde_json::Value>) -> Option<Pl
     None
 }
 
+/// The catalog's own note for the object a result row names (empty when the
+/// row names no object or the catalog does not hold it).
+fn catalog_note_for(row: &serde_json::Map<String, serde_json::Value>) -> &'static str {
+    row.get("object")
+        .and_then(|o| o.as_str())
+        .and_then(|name| {
+            crate::catalog::filter_by_name(&[name])
+                .first()
+                .map(|o| o.notes)
+        })
+        .unwrap_or("")
+}
+
 /// Reduce one channel-result row to the plan contract: carried keys keep their
-/// values, cleared keys become `null`, everything else is popped.
+/// values (except `notes`, which is the catalog's own note), cleared keys
+/// become `null`, everything else is popped.
 fn strip_row_to_plan_contract(
     row: &serde_json::Map<String, serde_json::Value>,
 ) -> serde_json::Value {
@@ -958,6 +972,16 @@ fn strip_row_to_plan_contract(
     for key in PLAN_CLEARED_KEYS {
         out.insert(key.to_string(), serde_json::Value::Null);
     }
+    // The plan row's `notes` is the catalog's own note for the object, never the
+    // rust channel's outcome text. The rust runner appends what the engine did
+    // ("uncertainty method second_order refused by the engine", "radar
+    // determine FAIL: ...") to the note, and every channel that echoes the plan's
+    // notes would then show the rust outcome as its own. An object the catalog
+    // does not hold has no note: the empty string, not rust's text.
+    out.insert(
+        "notes".to_string(),
+        serde_json::Value::String(catalog_note_for(row).to_string()),
+    );
     out.insert(
         "channel".to_string(),
         serde_json::Value::String(channels::PLAN.to_string()),
@@ -1571,6 +1595,51 @@ mod tests {
         assert_eq!(obj["object"], serde_json::json!("Apophis"));
         assert_eq!(obj["ic_pos_au"], serde_json::json!([1.0, 2.0, 3.0]));
         assert_eq!(obj["channel"], serde_json::json!(channels::PLAN));
+    }
+
+    /// A rust-channel row for `object` whose notes are `notes`, through the strip.
+    fn stripped_note(object: &str, notes: &str) -> String {
+        let mut row = rust_row_with_unknown_fields(None);
+        let m = row.as_object_mut().unwrap();
+        m.insert("object".into(), serde_json::json!(object));
+        m.insert("notes".into(), serde_json::json!(notes));
+        let (plan, _) = strip_to_plan(&[row]).unwrap();
+        plan[0]["notes"].as_str().unwrap().to_string()
+    }
+
+    /// The plan's notes are the catalog's own, whatever the rust runner wrote.
+    /// Mutation: restore `notes` as a plain carried key (no override) -> red.
+    #[test]
+    fn plan_notes_drop_a_refused_method_outcome_for_the_catalog_note() {
+        let catalog_note = catalog::filter_by_name(&["Apophis"])[0].notes;
+        assert!(!catalog_note.is_empty());
+        let got = stripped_note(
+            "Apophis",
+            &format!("{catalog_note}; uncertainty method second_order refused by the engine"),
+        );
+        assert_eq!(got, catalog_note);
+    }
+
+    #[test]
+    fn plan_notes_drop_a_radar_failure_for_the_catalog_note() {
+        let catalog_note = catalog::filter_by_name(&["Apophis"])[0].notes;
+        let got = stripped_note("Apophis", "radar determine FAIL: damping exhausted");
+        assert_eq!(got, catalog_note);
+    }
+
+    #[test]
+    fn plan_notes_are_empty_for_an_object_without_a_catalog_note() {
+        assert_eq!(
+            stripped_note("Not In The Catalog", "determine FAIL: boom"),
+            ""
+        );
+        // A catalog object whose own note is empty gets the empty note too.
+        if let Some(o) = catalog::all_objects()
+            .into_iter()
+            .find(|o| o.notes.is_empty())
+        {
+            assert_eq!(stripped_note(o.name, "refused by the engine"), "");
+        }
     }
 
     #[test]

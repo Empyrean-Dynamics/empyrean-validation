@@ -4054,7 +4054,7 @@ mod tests {
             "ci-check: rust: NOTE the Apophis / orbit_determination_radar fit did not converge \
              and is excused from the converged floor by name on the rc1 engine \
              [empyrean-core 0.11.1 villeneuve 1.26.5+72dc426 scott 1.19.5+f6d217a nolan 1.15.0]: \
-             the optical+radar fit exhausts damping on the rc.1 engine on every platform \
+             the optical+radar fit exhausts damping on the 0.11.0 engine (identical to rc.1) on every platform \
              (beads a7f5f, slpum, wka0f)"
         );
     }

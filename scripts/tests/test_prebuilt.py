@@ -18,7 +18,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import prebuilt as pb  # noqa: E402
 
-PINNED = "0.11.0-rc.1"
+PINNED = "0.11.0"
 
 
 def make_workspace(base, built=True):
@@ -92,7 +92,7 @@ def test_verify_names_a_missing_an_altered_a_non_executable_binary_and_a_version
     cli = dst / "runners/cli/target/release/empyrean-cli-runner"
     cli.chmod(cli.stat().st_mode & ~(stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
     assert any("not executable" in p for p in pb.verify(man, ["cli-runner"], None, root=dst))
-    assert any("built against empyrean 0.11.0-rc.1" in p for p in pb.verify(man, ["harness"], "0.99.0", root=dst))
+    assert any("built against empyrean 0.11.0" in p for p in pb.verify(man, ["harness"], "0.99.0", root=dst))
     assert any("not in" in p for p in pb.verify(man, ["nonesuch"], None, root=dst))
 
 
@@ -148,7 +148,7 @@ def run_make(leg, *targets, extra=()):
 def test_make_prebuilt_mode_accepts_the_unpacked_binaries_and_never_compiles(leg):
     r = run_make(leg, "build-reference", "build-c", "build-cli", "build-core", "build-empyrean-validation")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "engine version OK: 0.11.0-rc.1" in r.stdout
+    assert "engine version OK: 0.11.0" in r.stdout
     assert "verified rust-runner" in r.stdout and "verified harness" in r.stdout and "verified core-runner" in r.stdout
     assert "Building" not in r.stdout
     assert not leg[2].exists(), "cargo was invoked in PREBUILT_BIN=1 mode"
@@ -186,7 +186,7 @@ def test_make_prebuilt_mode_refuses_binaries_built_against_another_engine(leg):
     cargo.write_text('[dependencies]\nempyrean = "=0.12.0"\n')
     r = run_make(leg, "build-reference")
     assert r.returncode != 0
-    assert "built against empyrean 0.11.0-rc.1" in r.stderr and "pin 0.12.0" in r.stderr
+    assert "built against empyrean 0.11.0" in r.stderr and "pin 0.12.0" in r.stderr
 
 
 def test_make_without_the_artifact_names_the_missing_manifest(leg):

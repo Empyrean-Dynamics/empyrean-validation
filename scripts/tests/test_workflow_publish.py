@@ -127,15 +127,35 @@ def test_the_content_type_check_follows_the_copies_and_gates_on_publishing():
     _, text = step("Check the published report is served as HTML")
     assert "if: steps.publish-gate.outputs.publish == 'true'" in text
     assert "https://validation.empyrean-dynamics.com/latest/validation_report.html" in text
-    assert "0b94c" in text, "the intended failure must be explained (bead 0b94c)"
+    assert "/releases/v${version}/validation_report.html" in text, "the release page is checked too"
 
 
-def run_check(tmp_path, content_type):
-    headers = "HTTP/2 200\\r\\n" + (f"Content-Type: {content_type}\\r\\n" if content_type else "") + "\\r\\n"
-    bindir = fake_bin(tmp_path, "curl", f'printf "{headers}"\n')
+def run_check(tmp_path, content_type, status="200", urls=None):
+    """Run the post-publish check against a fake curl that answers every URL with
+    `status` and `content_type`; `urls` (a list) collects the URLs asked for."""
+    headers = f"HTTP/2 {status}\\r\\n" + (f"Content-Type: {content_type}\\r\\n" if content_type else "") + "\\r\\n"
+    asked = tmp_path / "curl-urls.log"
+    asked.write_text("")
+    bindir = fake_bin(tmp_path, "curl", f'echo "${{@: -1}}" >> "{asked}"\nprintf "{headers}"\n')
+    ws = tmp_path / "ws"
+    (ws / "empyrean-validation" / "runners" / "rust").mkdir(parents=True, exist_ok=True)
+    (ws / "empyrean-validation" / "runners" / "rust" / "Cargo.toml").write_text('[dependencies]\nempyrean = "=0.11.0"\n')
     _, text = step("Check the published report is served as HTML")
     env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"}
-    return subprocess.run(["bash", "-e", "-c", run_block(text)], env=env, capture_output=True, text=True)
+    r = subprocess.run(["bash", "-e", "-c", run_block(text)], cwd=ws, env=env, capture_output=True, text=True)
+    if urls is not None:
+        urls.extend(asked.read_text().split())
+    return r
+
+
+def test_the_check_fetches_the_release_page_and_the_latest_page(tmp_path):
+    urls = []
+    good = run_check(tmp_path, "text/html; charset=utf-8", urls=urls)
+    assert good.returncode == 0, good.stdout + good.stderr
+    assert urls == [
+        "https://validation.empyrean-dynamics.com/releases/v0.11.0/validation_report.html",
+        "https://validation.empyrean-dynamics.com/latest/validation_report.html",
+    ]
 
 
 def test_the_check_fails_by_name_unless_the_report_is_html(tmp_path):
@@ -149,3 +169,91 @@ def test_the_check_fails_by_name_unless_the_report_is_html(tmp_path):
     assert good.returncode == 0, good.stdout + good.stderr
     upper = run_check(tmp_path, "TEXT/HTML")
     assert upper.returncode == 0, "the media type is case-insensitive"
+
+
+def test_the_check_fails_on_a_non_200_even_when_the_type_is_html(tmp_path):
+    for status in ("404", "403", "500"):
+        r = run_check(tmp_path, "text/html", status=status)
+        assert r.returncode != 0, f"status {status} with an HTML body must fail the job"
+        assert "::error title=Published report is not served as HTML" in r.stdout
+
+
+# ── The write-once per-release report ───────────────────────────────────────
+
+
+def run_release(tmp_path, existing, predict=True, ls_error=None):
+    """Run the per-release step against a fake gcloud whose bucket already holds
+    the objects in `existing` (a set of gs:// URLs). Returns (result, copies)."""
+    ws = tmp_path / "ws"
+    (ws / "runners" / "rust").mkdir(parents=True, exist_ok=True)
+    (ws / "runners" / "rust" / "Cargo.toml").write_text('[dependencies]\nempyrean = "=0.11.0"\n')
+    results = ws / "results"
+    results.mkdir(exist_ok=True)
+    for f in ("validation_report.html", "validation_report.data.json"):
+        (results / f).write_text("x")
+    if predict:
+        (results / "validation_report.predict.json").write_text("x")
+    log = tmp_path / "gcloud.log"
+    log.write_text("")
+    held = " ".join(sorted(existing))
+    ls_fail = (
+        f'echo "{ls_error}" >&2; exit 1' if ls_error else 'echo "ERROR: One or more URLs matched no objects." >&2; exit 1'
+    )
+    body = f"""
+echo "$@" >> "{log}"
+if [ "$1 $2" = "storage ls" ]; then
+  for h in {held}; do [ "$h" = "$3" ] && {{ echo "$3"; exit 0; }}; done
+  {ls_fail}
+fi
+exit 0
+"""
+    bindir = fake_bin(tmp_path, "gcloud", body)
+    _, text = step("Publish the per-release report")
+    script = run_block(text).replace("${{ env.GCS_BUCKET }}", BUCKET)
+    env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"}
+    r = subprocess.run(["bash", "-e", "-c", script], cwd=ws, env=env, capture_output=True, text=True)
+    copies = [ln for ln in log.read_text().splitlines() if ln.startswith("storage cp ")]
+    return r, copies
+
+
+REL = f"{BUCKET}/releases/v0.11.0"
+
+
+def test_the_release_report_is_published_once_with_its_sidecars(tmp_path):
+    r, copies = run_release(tmp_path, existing=set())
+    assert r.returncode == 0, r.stdout + r.stderr
+    dests = [c.split()[-1] for c in copies]
+    assert sorted(dests) == sorted(
+        [f"{REL}/validation_report.html", f"{REL}/validation_report.data.json", f"{REL}/validation_report.predict.json"]
+    )
+    assert all("--no-clobber" in c for c in copies), "no copy may replace an object"
+    assert dests[-1] == f"{REL}/validation_report.html", "the page is copied last: it is the existence marker"
+
+
+def test_the_release_report_skips_the_whole_set_when_it_exists(tmp_path):
+    r, copies = run_release(tmp_path, existing={f"{REL}/validation_report.html"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert copies == [], "an existing release report must never be touched"
+    assert "::notice" in r.stdout and "write-once" in r.stdout
+
+
+def test_the_release_report_without_a_predict_sidecar_copies_the_other_two(tmp_path):
+    r, copies = run_release(tmp_path, existing=set(), predict=False)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert len(copies) == 2 and not any("predict" in c for c in copies)
+
+
+def test_the_release_report_fails_when_the_bucket_cannot_be_asked(tmp_path):
+    r, copies = run_release(tmp_path, existing=set(), ls_error="ERROR: 403 permission denied")
+    assert r.returncode != 0 and copies == [], "an unreadable bucket is a stop, not a guess that the page is absent"
+
+
+def test_the_release_report_follows_the_copies_and_leaves_latest_and_archive_alone():
+    names = [n for n, _ in steps(reduce_job())]
+    up = next(i for i, n in enumerate(names) if n.startswith("Upload to GCS"))
+    rel = next(i for i, n in enumerate(names) if n.startswith("Publish the per-release report"))
+    chk = next(i for i, n in enumerate(names) if n.startswith("Check the published report is served as HTML"))
+    assert up < rel < chk, "the release copy sits between the dashboard copies and the served-as-HTML check"
+    _, text = step("Publish the per-release report")
+    assert "if: steps.publish-gate.outputs.publish == 'true'" in text, "the existing publish gate (main, full catalog, not act)"
+    assert "latest/" not in run_block(text) and "archive/" not in run_block(text)

@@ -5,7 +5,7 @@ Cross-channel and external-reference validation for the empyrean astrodynamics s
 
 <a href="https://github.com/Empyrean-Dynamics/empyrean-validation/actions/workflows/rust.yml"><img src="https://github.com/Empyrean-Dynamics/empyrean-validation/actions/workflows/rust.yml/badge.svg" alt="CI"></a>
 <a href="https://github.com/Empyrean-Dynamics/empyrean-validation/actions/workflows/validation.yml"><img src="https://github.com/Empyrean-Dynamics/empyrean-validation/actions/workflows/validation.yml/badge.svg" alt="Validation Suite"></a>
-<a href="https://github.com/Empyrean-Dynamics/empyrean/releases/tag/v0.11.0-rc.1"><img src="https://img.shields.io/badge/validates-empyrean%200.11.0--rc.1-1a1a2e?style=flat-square" alt="validates empyrean 0.11.0-rc.1"></a>
+<a href="https://github.com/Empyrean-Dynamics/empyrean/releases/tag/v0.11.0"><img src="https://img.shields.io/badge/validates-empyrean%200.11.0-1a1a2e?style=flat-square" alt="validates empyrean 0.11.0"></a>
 <br>
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-BSD--3--Clause-blue.svg?style=flat-square" alt="License"></a>
 <a href="https://doi.org/10.5281/zenodo.21315119"><img src="https://zenodo.org/badge/1225313390.svg" alt="DOI"></a>
@@ -288,7 +288,7 @@ published, tagged artifacts: the runners consume `empyrean` from crates.io
 (whose `empyrean-sys` downloads the checksum-pinned engine of that release),
 and the plan generator's JPL query clients come from the same published
 crate. The core reference channel (`validate-core`) builds from the
-`empyrean-core` tag of that generation.
+`empyrean-core` ref the manifest names as `reference-core-ref`.
 
 Validating unreleased work is a deliberate, **uncommitted** local override;
 never commit these:
@@ -308,7 +308,7 @@ committing.
 
 ### What the current pins validate
 
-The committed manifests pin **empyrean `0.11.0-rc.1`** (crates.io and PyPI)
+The committed manifests pin **empyrean `0.11.0`** (crates.io and PyPI)
 and **hyperjet `1.15.0`**, against the **empyrean-core `0.11.1`** reference
 channel (villeneuve 1.26.5, scott 1.19.5). Four properties of that
 generation shape how a run is set up:
@@ -322,10 +322,19 @@ generation shape how a run is set up:
   walk's output epoch) and read `mjd_tdb()` back, so the rows and the result
   files stay MJD TDB. The Python channel's low-level entry points take and
   return MJD TDB arrays.
-- **The reference channel is the engine the distribution binds.** The
-  workflow reads the `empyrean-core` tag from the pinned distribution's C ABI
-  manifest and checks the reference out at that tag, and every channel's
-  recorded `source_version` names the engine releases it ran.
+- **The reference channel is the engine the distribution binds, plus a
+  test-only runner.** The suite names its reference `empyrean-core` ref in one
+  place, `reference-core-ref` under `[package.metadata.empyrean-validation]`
+  in `Cargo.toml` (`pin/v0.11.1-validate`: the `v0.11.1` the distribution binds,
+  with a `validate-core` that reads this suite's plan). The workflow checks the
+  reference out at that ref, and a guard
+  (`scripts/check-reference-core.sh`) fails the job unless the ref differs from
+  the `empyrean-core` tag in the pinned distribution's C ABI manifest only in
+  `Cargo.toml` and `src/bin/`, printing the `Cargo.toml` diff to the log. To
+  run the same reference locally, check the ref out in the sibling checkout
+  (`git -C ../empyrean-core fetch --tags && git -C ../empyrean-core checkout pin/v0.11.1-validate`)
+  and `make build WITH_CORE=1`. Every channel's recorded `source_version`
+  names the engine releases it ran.
 - **The C ABI handshake is an equality check.** `EMPYREAN_ABI_VERSION` is
   `1100`; the C-channel runner asserts it at startup against the loaded
   `libempyrean` and refuses to run on a mismatch, because the version encodes

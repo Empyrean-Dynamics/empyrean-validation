@@ -1715,7 +1715,7 @@ jobs:
       # radar arm, move the floor back.
       #
       # The rust radar floor excuses exactly one fit, by name: the Apophis
-      # optical+radar fit, which exhausts damping under empyrean 0.11.0-rc.1
+      # optical+radar fit, which exhausts damping under empyrean 0.11.0 (rc.1 alike)
       # on every platform (empyrean-a7f5f). The excuse is keyed to the rc1
       # engine stack in the rust row's source_version (the FLOOR_EXCEPTIONS
       # table in src/report.rs). ci-check prints it as a NOTE; on any other
@@ -1841,6 +1841,47 @@ jobs:
           gcloud storage cp results/validation_summary.json    ${{ env.GCS_BUCKET }}/archive/${TIMESTAMP}/validation_summary.json
           copy_channels "${{ env.GCS_BUCKET }}/archive/${TIMESTAMP}/channels"
 
+      # ── Write-once per-release report ───────────────────────────────────
+      # The report of record for a release lives at releases/v<version>/, beside
+      # latest/ (moves every run) and archive/<ts>/ (one per run). The version is
+      # the distribution release the committed manifests pin, read from the same
+      # file engine-setup reads. WRITE ONCE: if releases/v<version>/ already holds
+      # the page, the whole set is skipped with a notice and nothing is
+      # overwritten, so a later re-run on the same pin (a pipeline fix, a manual
+      # dispatch) can never rewrite a release's report. The html is copied LAST,
+      # so a copy that died part-way leaves no page and the next run completes
+      # the set; every copy is also --no-clobber, so no object is ever replaced.
+      # The page loads its dataset sidecars relatively (src/report.rs
+      # dataset_path_for / predict_path_for), so they travel with it.
+      - name: Publish the per-release report (write once)
+        if: steps.publish-gate.outputs.publish == 'true'
+        working-directory: empyrean-validation
+        run: |
+          version="$(sed -n 's/^empyrean = "=\(.*\)"/\1/p' runners/rust/Cargo.toml)"
+          if [ -z "$version" ]; then
+            echo "::error title=Per-release report::could not read the pinned empyrean version from runners/rust/Cargo.toml."
+            exit 1
+          fi
+          dest="${{ env.GCS_BUCKET }}/releases/v${version}"
+          page="${dest}/validation_report.html"
+          if out="$(gcloud storage ls "$page" 2>&1)"; then
+            echo "::notice title=Per-release report exists::${page} is already published; releases/v${version}/ is write-once, so nothing was copied."
+            exit 0
+          fi
+          case "$out" in
+            *"matched no objects"*) ;;
+            *)
+              echo "::error title=Per-release report::could not tell whether ${page} exists: ${out}"
+              exit 1
+              ;;
+          esac
+          gcloud storage cp --no-clobber results/validation_report.data.json "${dest}/validation_report.data.json"
+          if [ -f results/validation_report.predict.json ]; then
+            gcloud storage cp --no-clobber results/validation_report.predict.json "${dest}/validation_report.predict.json"
+          fi
+          gcloud storage cp --no-clobber results/validation_report.html "$page"
+          echo "Published the release report to ${page}"
+
       - name: Upload report artifact
         uses: actions/upload-artifact@v4
         with:
@@ -1886,31 +1927,39 @@ jobs:
             echo "Report NOT published to GCS (event \`${{ github.event_name }}\`, ref \`${{ github.ref }}\`, OBJECTS \`${OBJECTS:-<full catalog>}\`) — see the \`validation-report\` CI artifact on this run." >> $GITHUB_STEP_SUMMARY
           fi
 
-      # ── Post-publish check: the public page is served as a web page ─────
-      # Fetches the report from the public hostname and fails the job, by name,
-      # unless its content-type starts with text/html. A browser given an object
-      # served as application/json shows its source instead of the report, and
-      # nothing else in this workflow can see that: the bucket copy succeeds
-      # either way (the first rc.1 publish went out that way). Fetching our own
-      # hostname is not an upstream fetch; the no-JPL/NAIF/MPC rule does not cover it.
-      #
-      # This step is EXPECTED TO FAIL until the Cloudflare rule that sets the
-      # content-type for validation.empyrean-dynamics.com is fixed (bead 0b94c, an
-      # owner-held setting): the public hostname currently serves the report as
-      # application/json. The failure is the intended signal, not a defect here.
-      # It runs last so the report artifact and the step summary are already
-      # recorded when it fails.
+      # ── Post-publish check: the public pages are served as web pages ────
+      # Fetches the release report and the latest report from the public hostname
+      # and fails the job, by name, unless each answers 200 with a content-type
+      # that starts with text/html. A browser given an object served as
+      # application/json shows its source instead of the report, and nothing else
+      # in this workflow can see that: the bucket copy succeeds either way (the
+      # first rc.1 publish went out that way). The hostname is a Cloudflare Worker
+      # that passes the bucket object's type through. Fetching our own hostname is
+      # not an upstream fetch; scripts/seal-upstream.sh seals only the JPL, NAIF
+      # and MPC hosts. It runs last so the report artifact and the step summary
+      # are already recorded when it fails.
       - name: Check the published report is served as HTML
         if: steps.publish-gate.outputs.publish == 'true'
         run: |
-          url="https://validation.empyrean-dynamics.com/latest/validation_report.html"
-          headers="$(curl --silent --show-error --location --head --retry 3 --retry-delay 10 "$url")"
-          ctype="$(printf '%s\n' "$headers" | tr -d '\r' | grep -i '^content-type:' | tail -1 | cut -d: -f2- | sed 's/^ *//' | tr 'A-Z' 'a-z')"
-          echo "content-type of ${url}: ${ctype:-<none>}"
-          case "$ctype" in
-            text/html*) echo "Served as HTML." ;;
-            *)
-              echo "::error title=Published report is not served as HTML::${url} is served with content-type '${ctype:-none}', not text/html, so a browser shows its source instead of the report. Fix the content-type for the public hostname (bead 0b94c)."
-              exit 1
-              ;;
-          esac
+          version="$(sed -n 's/^empyrean = "=\(.*\)"/\1/p' empyrean-validation/runners/rust/Cargo.toml)"
+          if [ -z "$version" ]; then
+            echo "::error title=Published report is not served as HTML::could not read the pinned empyrean version from runners/rust/Cargo.toml."
+            exit 1
+          fi
+          fail=0
+          for url in \
+            "https://validation.empyrean-dynamics.com/releases/v${version}/validation_report.html" \
+            "https://validation.empyrean-dynamics.com/latest/validation_report.html"; do
+            headers="$(curl --silent --show-error --location --head --retry 3 --retry-delay 10 "$url" | tr -d '\r' || true)"
+            status="$(printf '%s\n' "$headers" | grep -i '^HTTP/' | tail -1 | awk '{print $2}' || true)"
+            ctype="$(printf '%s\n' "$headers" | grep -i '^content-type:' | tail -1 | cut -d: -f2- | sed 's/^ *//' | tr 'A-Z' 'a-z' || true)"
+            echo "${url}: status ${status:-<none>}, content-type ${ctype:-<none>}"
+            case "${status}:${ctype}" in
+              200:text/html*) echo "Served as HTML." ;;
+              *)
+                echo "::error title=Published report is not served as HTML::${url} answered status '${status:-none}' with content-type '${ctype:-none}', not 200 text/html, so a browser shows an error or the page's source instead of the report."
+                fail=1
+                ;;
+            esac
+          done
+          exit "$fail"

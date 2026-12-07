@@ -1,6 +1,6 @@
 [package]
 name = "empyrean-validation"
-version = "0.11.0-rc.1"
+version = "0.11.0"
 edition = "2024"
 publish = false
 rust-version = "1.90.0"
@@ -29,6 +29,15 @@ required-features = ["distribution"]
 [package.metadata.docs.rs]
 rustdoc-args = ["--html-in-header", "docs/katex-header.html"]
 
+# The one committed place the suite names its reference core. The core channel's
+# `validate-core` is built from this empyrean-core ref (CI: .github/actions/
+# engine-setup; locally: check the ref out in ../empyrean-core, see the README).
+# It is the tag the pinned distribution binds plus a test-only runner that reads
+# this suite's plan: scripts/check-reference-core.sh fails the job unless the
+# ref differs from the distribution's core tag only in Cargo.toml and src/bin/.
+[package.metadata.empyrean-validation]
+reference-core-ref = "pin/v0.11.1-validate"
+
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive"] }
@@ -43,7 +52,7 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 # linear-algebra kernels the covariance comparison uses. Both are pinned
 # exactly to the release generation this harness version validates, so a
 # checkout of a validation tag reproduces the validation-of-record.
-empyrean = { version = "=0.11.0-rc.1", optional = true }
+empyrean = { version = "=0.11.0", optional = true }
 hyperjet = "=1.15.0"
 # EFCC2020 star-catalog debiasing (covariance-realism family): same
 # HEALPix crate the engine's own debiasing uses, so the harness and the
