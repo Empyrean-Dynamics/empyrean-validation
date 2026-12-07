@@ -2212,10 +2212,7 @@ mod tests {
             cite.contains(&url),
             "the cite block carries the archive link"
         );
-        assert!(
-            cite.contains("empyrean 0.11.0-rc.1"),
-            "the empyrean version"
-        );
+        assert!(cite.contains("empyrean 0.11.0"), "the empyrean version");
         assert!(cite.contains("empyrean-core 0.11.1") && cite.contains("hyperjet 1.15.0"));
         assert!(cite.contains("vr-cite-copy"), "a copy button");
         assert!(

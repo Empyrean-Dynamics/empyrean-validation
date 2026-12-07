@@ -25,7 +25,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import engine_lib as el  # noqa: E402
 
-VERSION = "0.11.0-rc.1"
+VERSION = "0.11.0"
 STEM = "libempyrean-linux-x86_64"
 TOKEN = "test-token"
 REPO = "Empyrean-Dynamics/empyrean"
@@ -149,7 +149,7 @@ def test_fetch_downloads_once_through_the_authenticated_api_and_verifies(world, 
     assert all(path.startswith(("/repos/", "/cdn/")) for path, _ in api.requests)
     rec = json.loads((tmp_path / "lib" / el.RECORD).read_text())
     assert rec["sha256"] == w[2] and rec["source"] == "api" and rec["version"] == VERSION
-    assert len(lines) == 1 and lines[0].startswith("engine-lib: v0.11.0-rc.1 libempyrean-linux-x86_64 sha256=")
+    assert len(lines) == 1 and lines[0].startswith("engine-lib: v0.11.0 libempyrean-linux-x86_64 sha256=")
     assert "source=api" in lines[0] and "public release URL is not used" in lines[0]
 
 
@@ -299,7 +299,7 @@ def test_cli_fetch_then_restore_and_error_exit(world, tmp_path, capsys):
     dest = tmp_path / "lib"
     assert el.main(["fetch", "--version", VERSION, "--dest", str(dest), "--stem", STEM, "--checksums", str(w[3]), *api]) == 0
     assert el.main(["restore", "--version", VERSION, "--dest", str(dest), "--stem", STEM]) == 0
-    assert capsys.readouterr().out.count("engine-lib: v0.11.0-rc.1") == 2
+    assert capsys.readouterr().out.count("engine-lib: v0.11.0") == 2
     w[3].write_text(f"{STEM} {'0' * 64}\n")
     shutil_dest = tmp_path / "lib-bad"
     assert el.main(["fetch", "--version", VERSION, "--dest", str(shutil_dest), "--stem", STEM, "--checksums", str(w[3]), *api]) == 1

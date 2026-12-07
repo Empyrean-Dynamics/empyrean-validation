@@ -108,9 +108,13 @@ runs:
         # default branch.
         ref: v${{ steps.pinned-engine.outputs.version }}
     # The reference channel is the engine the distribution under test binds,
-    # not whatever empyrean-core's default branch holds today: read the tag the
-    # pinned distribution's C ABI crate names and check empyrean-core out at
-    # it. A manifest without that pin is a stop, not a fall-through to main.
+    # plus a test-only runner. Read the tag the pinned distribution's C ABI
+    # crate names (the engine the release binds) and the reference ref the suite
+    # names in its own Cargo.toml: the `validate-core` at the distribution's tag
+    # predates the suite's plan contract (it denies the seeded `input_cov`), so
+    # the reference is checked out at the suite's ref and the guard below proves
+    # that ref is that tag plus src/bin/ and Cargo.toml only. A manifest without
+    # either pin is a stop, not a fall-through to main.
     - name: Resolve the engine the distribution binds
       id: pinned-core
       if: inputs.skip-build != 'true'
@@ -122,8 +126,16 @@ runs:
           echo "       of the pinned distribution v${{ steps.pinned-engine.outputs.version }}." >&2
           exit 1
         fi
+        ref="$(sed -n 's/^reference-core-ref = "\([^"]*\)".*/\1/p' empyrean-validation/Cargo.toml)"
+        if [ -z "$ref" ]; then
+          echo "ERROR: could not read reference-core-ref from empyrean-validation/Cargo.toml" >&2
+          echo "       ([package.metadata.empyrean-validation])." >&2
+          exit 1
+        fi
         echo "tag=$tag" >> "$GITHUB_OUTPUT"
-        echo "Reference engine: empyrean-core $tag"
+        echo "ref=$ref" >> "$GITHUB_OUTPUT"
+        echo "Distribution engine: empyrean-core $tag"
+        echo "Reference engine:    empyrean-core $ref"
     - name: Checkout empyrean-core (sibling)
       if: inputs.skip-build != 'true'
       uses: actions/checkout@v4
@@ -131,7 +143,18 @@ runs:
         repository: Empyrean-Dynamics/empyrean-core
         path: empyrean-core
         token: ${{ inputs.gh-pat }}
-        ref: ${{ steps.pinned-core.outputs.tag }}
+        ref: ${{ steps.pinned-core.outputs.ref }}
+        # Both refs must be present for the guard's diff: all history and tags.
+        fetch-depth: 0
+        fetch-tags: true
+    - name: Guard the reference core against the distribution's core
+      if: inputs.skip-build != 'true'
+      shell: bash
+      run: |
+        bash empyrean-validation/scripts/check-reference-core.sh \
+          empyrean-core \
+          "${{ steps.pinned-core.outputs.tag }}" \
+          "${{ steps.pinned-core.outputs.ref }}"
     - name: Checkout core dep (transitive)
       if: inputs.skip-build != 'true'
       uses: actions/checkout@v4

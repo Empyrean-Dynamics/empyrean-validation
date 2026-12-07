@@ -25,7 +25,7 @@ pub const FIDELITY_THRESHOLD: f64 = 1e-10;
 
 /// The empyrean distribution version under test, defined once: the appendix's
 /// run summary, the branded-export attribution and the cite block all read it.
-const EMPYREAN_VERSION: &str = "0.11.0-rc.1";
+const EMPYREAN_VERSION: &str = "0.11.0";
 /// The engine component versions the run summary and the cite block state.
 const VERSION_HYPERJET: &str = "1.15.0";
 const VERSION_EMPYREAN_CORE: &str = "0.11.1";
@@ -873,7 +873,7 @@ pub const FLOOR_EXCEPTIONS: &[FloorException] = &[FloorException {
     object: "Apophis",
     test_type: crate::schema::test_types::ORBIT_DETERMINATION_RADAR,
     engine: "empyrean-core 0.11.1 villeneuve 1.26.5+72dc426 scott 1.19.5+f6d217a nolan 1.15.0",
-    reason: "the optical+radar fit exhausts damping on the rc.1 engine on every platform \
+    reason: "the optical+radar fit exhausts damping on the 0.11.0 engine (identical to rc.1) on every platform \
              (beads a7f5f, slpum, wka0f)",
 }];
 
