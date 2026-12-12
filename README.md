@@ -227,7 +227,9 @@ make run-core PLAN_PREBUILT=1 LEG=03                 # the core channel over leg
 - `scripts/`: the inputs snapshot tool (`inputs.py`), the leg scheduler
   (`schedule.py`), the leg select and reassemble tool (`channel-chunks.py`),
   the reference leg tools (`reference-legs.py`, `assemble-reference.py`), the
-  timing replica merge (`replicas.py`) and the network seal (`seal-upstream.sh`).
+  timing replica merge (`replicas.py`), the network seal (`seal-upstream.sh`),
+  the reference-core guard (`check-reference-core.sh`) and the pre-tag
+  citation check (`check-citation.sh`).
 - `fixtures/`: the pin of the inputs snapshot (`manifest.json`; the data
   itself is fetched, see [fixtures/README.md](fixtures/README.md)).
 - `Makefile`: the orchestrator every local run and every CI job goes through.
@@ -289,6 +291,15 @@ published, tagged artifacts: the runners consume `empyrean` from crates.io
 and the plan generator's JPL query clients come from the same published
 crate. The core reference channel (`validate-core`) builds from the
 `empyrean-core` ref the manifest names as `reference-core-ref`.
+
+The citation names the same release. `CITATION.cff` `version:` changes in the
+version bump commit, and `tests/citation.rs` fails the build when it differs
+from the crate version. Its `date-released:` is the day the release is tagged.
+Before tagging, run `scripts/check-citation.sh vX.Y.Z` on the commit to be
+tagged: it fails unless the tag, the crate version and the citation version
+agree and the date is today in UTC. A push that changes only `CITATION.cff`
+does not start a validation run, so a date fix after the report of record
+publishes lands without rerunning it.
 
 Validating unreleased work is a deliberate, **uncommitted** local override;
 never commit these:
