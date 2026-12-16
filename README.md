@@ -270,8 +270,9 @@ self-contained (read the plan JSON, emit rows in the shared schema), and the
 eight existing ones are working templates.
 
 The harness itself consumes only **public crates**: the published `empyrean`
-wrapper supplies the SBDB and Horizons query clients the plan generator uses,
-and `hyperjet` supplies the linear-algebra kernels the covariance comparison
+wrapper supplies the SBDB query client the plan generator uses (the sealed
+Horizons references are read by the suite's own reader, `src/horizons_ref.rs`,
+never through the engine), and `hyperjet` supplies the linear-algebra kernels the covariance comparison
 uses. It has no private dependencies; the private repositories enter only as
 the optional `core` reference channel (built from a sibling `empyrean-core`
 checkout when present) and as the things being validated. The distribution
@@ -288,7 +289,7 @@ badge above moves with the same pin bump, so it always states the published
 release the committed manifests point at. The committed manifests pin only
 published, tagged artifacts: the runners consume `empyrean` from crates.io
 (whose `empyrean-sys` downloads the checksum-pinned engine of that release),
-and the plan generator's JPL query clients come from the same published
+and the plan generator's SBDB client comes from the same published
 crate. The core reference channel (`validate-core`) builds from the
 `empyrean-core` ref the manifest names as `reference-core-ref`.
 

@@ -1,18 +1,20 @@
 //! Canonical-plan generator.
 //!
 //! [`build_plan`] reads the [`crate::catalog`], queries JPL SBDB for
-//! initial conditions and non-gravitational parameters, queries JPL
-//! Horizons for reference state vectors and reference ephemerides at
-//! every `(object, dt)`, and emits a [`ValidationPlan`] (`Vec<ValidationResult>`
+//! initial conditions and non-gravitational parameters, reads the sealed
+//! Horizons references (state vectors and observer tables at every
+//! `(object, dt)`) with the suite's own reader ([`crate::horizons_ref`], never
+//! the engine's Horizons client), and emits a [`ValidationPlan`] (`Vec<ValidationResult>`
 //! with `channel = "plan"`) that every replay channel consumes.
 //!
 //! # Inputs come from the pinned snapshot, never the network
 //!
-//! Both SBDB and Horizons queries go through the published `empyrean`
-//! crate's disk-cached JPL clients (`cache_dir`-keyed), but the suite points
-//! `cache_dir` at the pinned inputs snapshot on disk (`fixtures/sbdb`,
-//! `fixtures/horizons`) and seals the JPL and MPC hosts, so the clients read
-//! the snapshot and never reach the network. A query that misses the snapshot
+//! SBDB goes through the published `empyrean` crate's disk-cached client
+//! (`cache_dir`-keyed); the Horizons references are read by
+//! [`crate::horizons_ref`] from the snapshot's files directly. The suite points
+//! both at the pinned inputs snapshot on disk (`fixtures/sbdb`,
+//! `fixtures/horizons`) and seals the JPL and MPC hosts, so nothing reaches the
+//! network. A reference that misses the snapshot
 //! is a gap in the pinned inputs, not a transient outage: [`build_plan`] fails
 //! the whole plan naming the object, the product and the lookup key (see
 //! [`crate::inputs`]) rather than dropping the object, so a short reference can
@@ -63,7 +65,7 @@
 use std::collections::HashMap;
 
 #[cfg(feature = "distribution")]
-use empyrean::EphemerisEntry;
+use crate::horizons_ref::ObserverRef;
 
 #[cfg(feature = "distribution")]
 use crate::catalog::{DEFAULT_DT_DAYS, OBSERVER_CODES};
@@ -126,7 +128,7 @@ impl Default for PlanConfig {
 /// rather than skipping the object, so the plan is either the full catalog or
 /// an explicit failure naming the missing input.
 ///
-/// Needs the `distribution` feature: the SBDB and Horizons query clients live in
+/// Needs the `distribution` feature: the SBDB query client lives in
 /// the `empyrean` wrapper.
 #[cfg(feature = "distribution")]
 pub fn fetch_sbdb_only(
@@ -171,8 +173,10 @@ pub fn build_plan(
     config: &PlanConfig,
     sbdb_cache_dir: &std::path::Path,
     horizons_cache_dir: &std::path::Path,
+    engine: &dyn crate::adapter::Engine,
 ) -> Result<ValidationPlan, String> {
-    use crate::inputs::{InputProduct, ephemeris_key, missing_input, vectors_key};
+    use crate::horizons_ref::{read_observer, read_vectors};
+    use crate::inputs::{InputProduct, missing_input};
     let timestamp = chrono::Utc::now().to_rfc3339();
     let mut plan: ValidationPlan = Vec::new();
 
@@ -218,22 +222,10 @@ pub fn build_plan(
             }
         };
 
-        // 2. Horizons IC at SBDB epoch.
-        let (ic_pos, ic_vel) = match empyrean::query_horizons_vectors(
-            obj.horizons_command,
-            empyrean::Epoch::from_mjd_tdb(epoch),
-            Some(horizons_cache_dir),
-        ) {
-            Ok(h) => h,
-            Err(e) => {
-                return Err(missing_input(
-                    obj.name,
-                    InputProduct::HorizonsVectors,
-                    &vectors_key(obj.horizons_command, epoch),
-                    horizons_cache_dir,
-                    &e.to_string(),
-                ));
-            }
+        // 2. Horizons IC at SBDB epoch, read by the suite's own reader.
+        let (ic_pos, ic_vel) = match read_vectors(horizons_cache_dir, obj.horizons_command, epoch) {
+            Ok(h) => (h.pos_au, h.vel_au_d),
+            Err(e) => return Err(e.for_object(obj.name, InputProduct::HorizonsVectors)),
         };
 
         // Marsden non-grav from SBDB. SBDB defaults to inverse_square for
@@ -275,41 +267,17 @@ pub fn build_plan(
         let mut sun_vectors: HashMap<i64, ([f64; 3], [f64; 3])> = HashMap::new();
         for &dt in dt_list {
             let target = epoch + dt;
-            match empyrean::query_horizons_vectors(
-                obj.horizons_command,
-                empyrean::Epoch::from_mjd_tdb(target),
-                Some(horizons_cache_dir),
-            ) {
+            match read_vectors(horizons_cache_dir, obj.horizons_command, target) {
                 Ok(h) => {
-                    horizons_vectors.insert(dt as i64, h);
+                    horizons_vectors.insert(dt as i64, (h.pos_au, h.vel_au_d));
                 }
-                Err(e) => {
-                    return Err(missing_input(
-                        obj.name,
-                        InputProduct::HorizonsVectors,
-                        &vectors_key(obj.horizons_command, target),
-                        horizons_cache_dir,
-                        &e.to_string(),
-                    ));
-                }
+                Err(e) => return Err(e.for_object(obj.name, InputProduct::HorizonsVectors)),
             }
-            match empyrean::query_horizons_vectors(
-                "10",
-                empyrean::Epoch::from_mjd_tdb(target),
-                Some(horizons_cache_dir),
-            ) {
+            match read_vectors(horizons_cache_dir, "10", target) {
                 Ok(h) => {
-                    sun_vectors.insert(dt as i64, h);
+                    sun_vectors.insert(dt as i64, (h.pos_au, h.vel_au_d));
                 }
-                Err(e) => {
-                    return Err(missing_input(
-                        obj.name,
-                        InputProduct::HorizonsVectors,
-                        &vectors_key("10", target),
-                        horizons_cache_dir,
-                        &e.to_string(),
-                    ));
-                }
+                Err(e) => return Err(e.for_object(obj.name, InputProduct::HorizonsVectors)),
             }
         }
 
@@ -318,40 +286,24 @@ pub fn build_plan(
         // report averages the pairwise sky-plane separation over the sites.
         // (Propagation state vectors above are observer-independent — one
         // per (object, dt) — so they are not looped over observers.)
-        let mut horizons_ephemeris: HashMap<(&str, i64), EphemerisEntry> = HashMap::new();
+        let mut horizons_ephemeris: HashMap<(&str, i64), ObserverRef> = HashMap::new();
         for &obs in OBSERVER_CODES {
             // The whole dt grid, epoch included: the rust runner queries and
             // validates the ephemeris at dt = 0 too, so the from-scratch plan
             // must carry every (observer, dt) to match the stripped reference.
             for &dt in dt_list {
                 let target = epoch + dt;
-                match empyrean::query_horizons(
-                    &[obj.horizons_command],
+                match read_observer(
+                    engine,
+                    horizons_cache_dir,
+                    obj.horizons_command,
                     obs,
-                    &[empyrean::Epoch::from_mjd_tdb(target)],
-                    Some(horizons_cache_dir),
+                    target,
                 ) {
-                    Ok(r) if !r.is_empty() => {
-                        horizons_ephemeris.insert((obs, dt as i64), r.into_iter().next().unwrap());
+                    Ok(r) => {
+                        horizons_ephemeris.insert((obs, dt as i64), r);
                     }
-                    Ok(_) => {
-                        return Err(missing_input(
-                            obj.name,
-                            InputProduct::HorizonsEphemeris,
-                            &ephemeris_key(obj.horizons_command, obs, target),
-                            horizons_cache_dir,
-                            "ephemeris query returned no records",
-                        ));
-                    }
-                    Err(e) => {
-                        return Err(missing_input(
-                            obj.name,
-                            InputProduct::HorizonsEphemeris,
-                            &ephemeris_key(obj.horizons_command, obs, target),
-                            horizons_cache_dir,
-                            &e.to_string(),
-                        ));
-                    }
+                    Err(e) => return Err(e.for_object(obj.name, InputProduct::HorizonsEphemeris)),
                 }
             }
         }
@@ -601,7 +553,7 @@ fn ephemeris_plan_row(
     ic_pos: [f64; 3],
     ic_vel: [f64; 3],
     nongrav: (f64, f64, f64, f64, f64, f64, f64, f64, Option<f64>),
-    hor: &EphemerisEntry,
+    hor: &ObserverRef,
     uncertainty: Option<&str>,
     timestamp: &str,
 ) -> ValidationResult {
@@ -1202,39 +1154,12 @@ mod tests {
     #[test]
     fn ephemeris_plan_row_marks_self_perturbers() {
         let pallas = catalog::filter_by_name(&["Pallas"])[0];
-        // `EphemerisEntry` has no `Default`; the plan row only reads
-        // ra/dec/rho/light-time, the rest is filler.
-        let hor = EphemerisEntry {
-            orbit_id: "Pallas".to_string(),
-            epoch: empyrean::Epoch::from_mjd_tdb(61030.0),
+        let hor = ObserverRef {
             ra_deg: 10.0,
             dec_deg: -5.0,
             rho_au: 1.5,
-            vrho_au_day: 0.0,
-            vra_deg_day: 0.0,
-            vdec_deg_day: 0.0,
             light_time_days: 0.01,
-            phase_angle_deg: 0.0,
-            elongation_deg: 0.0,
-            heliocentric_distance_au: 2.5,
-            mag: 9.0,
-            mag_sigma: 0.0,
-            zenith_angle_deg: 0.0,
-            azimuth_deg: 0.0,
-            hour_angle_deg: 0.0,
-            lunar_elongation_deg: 0.0,
-            position_angle_deg: 0.0,
-            sky_rate_deg_day: 0.0,
-            obs_code: "W84".to_string(),
-            covariance: None,
-            aberrated_state: [0.0; 6],
-            aberrated_covariance: None,
-            // 0.11.0 carriers: the row's own kind + packed joint + mixture
-            // tally. This filler row carries no covariance, so the joint and
-            // tally are absent and the kind is the first-order default.
-            cov_kind: empyrean::CovarianceKind::Linear,
-            joint: None,
-            mixture_tally: None,
+            epoch_offset_us: 0.0,
         };
         let r = ephemeris_plan_row(
             pallas,

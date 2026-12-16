@@ -713,12 +713,20 @@ fn plan(args: PlanArgs) -> Result<(), Box<dyn std::error::Error>> {
         uncertainty_axis: args.uncertainty_axis,
     };
 
-    let mut plan = build_plan(&selected, &config, &sbdb_cache_dir, &horizons_cache_dir)?;
+    // The engine converts time (the TT instant an observer table was requested at, contract
+    // rule 2) and the catalog state; it reads no Horizons reference.
+    let ctx = offline_context()?;
+    let mut plan = build_plan(
+        &selected,
+        &config,
+        &sbdb_cache_dir,
+        &horizons_cache_dir,
+        &empyrean_validation::adapter::ContextEngine(&ctx),
+    )?;
 
     // Every row starts from the catalog: JPL's SBDB state at the epoch it publishes
     // it with its covariance, converted by the engine. Horizons is the reference at
     // each horizon, not the start.
-    let ctx = offline_context()?;
     let started =
         empyrean_validation::jpl_fit::apply_catalog_state(&ctx, &mut plan, &sbdb_cache_dir)?;
     eprintln!(
@@ -9632,12 +9640,13 @@ mod tests {
             let done = jpl_fit::apply_catalog_state(&ctx, &mut plan, &sbdb_dir()).unwrap();
             assert_eq!(done.rows_set, 1);
             assert_eq!(done.objects[name], seed.epoch_mjd_tdb);
-            let (h, _) = empyrean::query_horizons_vectors(
+            let h = empyrean_validation::horizons_ref::read_vectors(
+                &horizons,
                 obj.horizons_command,
-                empyrean::Epoch::from_mjd_tdb(seed.epoch_mjd_tdb),
-                Some(&horizons),
+                seed.epoch_mjd_tdb,
             )
-            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .pos_au;
             let ic = plan[0].ic_pos_au.unwrap();
             let km = ((ic[0] - h[0]).powi(2) + (ic[1] - h[1]).powi(2) + (ic[2] - h[2]).powi(2))
                 .sqrt()

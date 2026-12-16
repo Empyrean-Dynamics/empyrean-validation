@@ -35,6 +35,7 @@ pub mod comparators;
 pub mod compare;
 pub mod convert;
 pub mod debias;
+pub mod horizons_ref;
 pub mod inputs;
 pub mod invariants;
 pub mod jpl_fit;

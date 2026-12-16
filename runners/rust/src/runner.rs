@@ -116,6 +116,7 @@ use empyrean::{
 use empyrean_validation::catalog::{
     DEFAULT_DT_DAYS, FORCE_MODEL_TIERS, ValidationObject, is_close_approach,
 };
+use empyrean_validation::horizons_ref::ObserverRef;
 use empyrean_validation::orbit_compare::compare_orbits;
 use empyrean_validation::schema::{
     CapturedOrbit, OrbitComparison, ValidationResult, orbit_sources,
@@ -813,7 +814,7 @@ struct ObjData {
     seed: Option<empyrean_validation::schema::InputCovariance>,
     dt_list: &'static [f64],
     horizons_vectors: HashMap<i64, ([f64; 3], [f64; 3])>,
-    horizons_ephemeris: HashMap<(&'static str, i64), EphemerisEntry>,
+    horizons_ephemeris: HashMap<(&'static str, i64), ObserverRef>,
 }
 
 /// Read one object's sweep inputs from the pinned snapshot: its SBDB orbit, the
@@ -847,7 +848,8 @@ fn load_object_data(
     horizons_cache_dir: &std::path::Path,
     sbdb_cache_dir: &std::path::Path,
 ) -> Result<ObjData, String> {
-    use empyrean_validation::inputs::{InputProduct, ephemeris_key, missing_input, vectors_key};
+    use empyrean_validation::horizons_ref::{read_observer, read_vectors};
+    use empyrean_validation::inputs::{InputProduct, missing_input};
 
     let obs_codes = empyrean_validation::catalog::OBSERVER_CODES;
     let sbdb = match empyrean::query_sbdb(&[obj.sbdb_query], Some(sbdb_cache_dir)) {
@@ -888,21 +890,11 @@ fn load_object_data(
         }
     };
 
-    let (hor_pos, hor_vel) = match empyrean::query_horizons_vectors(
-        obj.horizons_command,
-        Epoch::from_mjd_tdb(epoch),
-        Some(horizons_cache_dir),
-    ) {
-        Ok(h) => h,
-        Err(e) => {
-            return Err(missing_input(
-                obj.name,
-                InputProduct::HorizonsVectors,
-                &vectors_key(obj.horizons_command, epoch),
-                horizons_cache_dir,
-                &e.to_string(),
-            ));
-        }
+    // The references are read by the suite's own reader from the sealed snapshot, never by the
+    // engine's Horizons client (validation contract rule 4).
+    let (hor_pos, hor_vel) = match read_vectors(horizons_cache_dir, obj.horizons_command, epoch) {
+        Ok(h) => (h.pos_au, h.vel_au_d),
+        Err(e) => return Err(e.for_object(obj.name, InputProduct::HorizonsVectors)),
     };
 
     // Extract Marsden non-grav from SBDB and pass through with the
@@ -957,59 +949,32 @@ fn load_object_data(
     let mut horizons_vectors: HashMap<i64, ([f64; 3], [f64; 3])> = HashMap::new();
     for &dt in dt_list {
         let target = epoch + dt;
-        match empyrean::query_horizons_vectors(
-            obj.horizons_command,
-            Epoch::from_mjd_tdb(target),
-            Some(horizons_cache_dir),
-        ) {
+        match read_vectors(horizons_cache_dir, obj.horizons_command, target) {
             Ok(h) => {
-                horizons_vectors.insert(dt as i64, h);
+                horizons_vectors.insert(dt as i64, (h.pos_au, h.vel_au_d));
             }
-            Err(e) => {
-                return Err(missing_input(
-                    obj.name,
-                    InputProduct::HorizonsVectors,
-                    &vectors_key(obj.horizons_command, target),
-                    horizons_cache_dir,
-                    &e.to_string(),
-                ));
-            }
+            Err(e) => return Err(e.for_object(obj.name, InputProduct::HorizonsVectors)),
         }
     }
 
     // Ephemeris (RA/Dec) is observer-dependent — fetch from every site so
     // the report can average the sky-plane separation over the sites.
-    let mut horizons_ephemeris: HashMap<(&'static str, i64), EphemerisEntry> = HashMap::new();
+    let mut horizons_ephemeris: HashMap<(&'static str, i64), ObserverRef> = HashMap::new();
+    let time_engine = empyrean_validation::adapter::ContextEngine(ctx);
     for &obs_code in obs_codes {
         for &dt in dt_list {
             let target = epoch + dt;
-            match empyrean::query_horizons(
-                &[obj.horizons_command],
+            match read_observer(
+                &time_engine,
+                horizons_cache_dir,
+                obj.horizons_command,
                 obs_code,
-                &[Epoch::from_mjd_tdb(target)],
-                Some(horizons_cache_dir),
+                target,
             ) {
-                Ok(r) if !r.is_empty() => {
-                    horizons_ephemeris.insert((obs_code, dt as i64), r.into_iter().next().unwrap());
+                Ok(r) => {
+                    horizons_ephemeris.insert((obs_code, dt as i64), r);
                 }
-                Ok(_) => {
-                    return Err(missing_input(
-                        obj.name,
-                        InputProduct::HorizonsEphemeris,
-                        &ephemeris_key(obj.horizons_command, obs_code, target),
-                        horizons_cache_dir,
-                        "ephemeris query returned no records",
-                    ));
-                }
-                Err(e) => {
-                    return Err(missing_input(
-                        obj.name,
-                        InputProduct::HorizonsEphemeris,
-                        &ephemeris_key(obj.horizons_command, obs_code, target),
-                        horizons_cache_dir,
-                        &e.to_string(),
-                    ));
-                }
+                Err(e) => return Err(e.for_object(obj.name, InputProduct::HorizonsEphemeris)),
             }
         }
     }
