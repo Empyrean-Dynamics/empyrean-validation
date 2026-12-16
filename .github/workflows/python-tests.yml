@@ -1,0 +1,43 @@
+name: Python tests
+
+# The suite's Python tests, which no other workflow ran: scripts/tests (the plan, schedule,
+# workflow-graph and Makefile tests) and every runner suite that needs no tool installed. The
+# tool-dependent suites run in the external legs, with the tool installed (`make test-runner`),
+# where a skip fails the leg. Cost: about 2 minutes on one runner, in parallel with Build & Lint.
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+jobs:
+  python:
+    name: Python tests (no tool installed)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the test dependencies
+        run: python3 -m pip install pytest numpy -r scripts/requirements-mint.txt
+      - name: scripts/tests
+        run: |
+          mkdir -p "$EMPYREAN_DATA_DIR"
+          python3 -m pytest -q scripts/tests
+        env:
+          EMPYREAN_OFFLINE: "1"
+          EMPYREAN_DATA_DIR: ${{ github.workspace }}/data
+      # CONTRACT.md rule 2: runners convert nothing and compare nothing. Fails the build on any finding.
+      - name: Runner conversion lint
+        run: python3 scripts/lint_runner_conversions.py
+      - name: Runner suites that need no installed tool
+        run: |
+          set -e
+          for t in toolinputs orbfit oorb findorb sigmafill layup kete jorbit assist; do
+            echo "== runners/$t"
+            python3 -m pytest -q -rs "runners/$t/tests"
+          done

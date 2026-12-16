@@ -8,6 +8,12 @@
 //! (e.g., a third-party tool comparison) computes residuals via the
 //! same code path.
 
+/// A distance in au as kilometres: the harness's one distance conversion, for callers that must
+/// not hold the factor themselves.
+pub fn au_to_km(au: f64) -> f64 {
+    au * AU_KM
+}
+
 /// Astronomical Unit in km. Matches IAU 2012 nominal value.
 pub const AU_KM: f64 = 149_597_870.700;
 

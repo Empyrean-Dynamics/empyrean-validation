@@ -373,19 +373,12 @@ def run_orbfit(orbfit, monkeypatch, world, *flags, fail=True):
             d.update(orbfit_rms_arcsec=0.5, orbfit_n_obs_used=10, orbfit_n_obs_rejected=0, orbfit_is_nongrav=False)
         return d
 
-    class FakeSun:  # the runner seeds from the registered DE440 Sun; no SPK needed here
-        def __init__(self, path):
-            self.path = path
-
-        def sha256(self):
-            return "0" * 64
-
     monkeypatch.setattr(orbfit, "process_od_row", fake)
     monkeypatch.setattr(orbfit, "orbfit_source_version", lambda image: "orbfit test")
-    monkeypatch.setattr(orbfit, "SunEphemeris", FakeSun)
     out = world["dir"] / "orbfit.json"
+    (world["dir"] / "tool_inputs.json").write_text("[]")
     monkeypatch.setattr(sys, "argv", ["run_orbfit.py", "--plan", str(world["pp"]), "--output", str(out), "--psv-dir", str(world["dir"]),
-                                      "--de440", str(world["dir"] / "de440.bsp"), *flags])
+                                      "--tool-inputs", str(world["dir"] / "tool_inputs.json"), *flags])
     return orbfit.main(), out
 
 
@@ -468,6 +461,8 @@ def test_make_run_adam_core_replays_only_its_legs_objects_under_the_cap(sc, worl
     results = world["dir"] / "results"
     results.mkdir()
     (results / "validation_plan.json").write_text(world["pp"].read_text())
+    # The prebuilt plan artifact carries the tool-inputs sidecar strip-plan writes beside it.
+    (results / "validation_tool_inputs.json").write_text("[]")
     s["plan_sha256"] = sc.file_sha256(results / "validation_plan.json")
     sp.write_text(json.dumps(s))
     stub = world["dir"] / f"{tool}-runner"

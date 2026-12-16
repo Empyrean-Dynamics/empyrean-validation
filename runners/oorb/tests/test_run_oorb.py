@@ -108,14 +108,13 @@ def test_a_self_perturber_is_a_named_unsupported_row_never_run(runner, tmp_path,
     fx.mkdir()
     (fx / "Eros.psv").write_text("permID|provID|stn\n433|     |500\n")
     (fx / "Apophis.psv").write_text("permID|provID|stn\n99942|     |500\n")
-    monkeypatch.setattr(runner, "SunEphemeris", lambda path: object())
     ran = []
 
     def fake(kind):
-        def run(row, oorb_bin, env, sun):
+        def run(row, oorb_bin, env):
             ran.append((row["object"], kind))
             assert "perturber.asteroids: T" in pathlib.Path(env["OORB_CONF"]).read_text()
-            return {"oorb_pos_au": [1.0, 2.0, 3.0]} if kind == "p" else {"oorb_separation_arcsec": 0.1}
+            return {"oorb_native": {}} if kind == "p" else {"oorb_native_sky": {}}
         return run
 
     monkeypatch.setattr(runner, "_propagate", fake("p"))
@@ -124,8 +123,10 @@ def test_a_self_perturber_is_a_named_unsupported_row_never_run(runner, tmp_path,
              "propagation_uncertainty": "none_detection_on"}
             for o in ("Apophis", "Eros") for t in ("propagation", "ephemeris")]
     (tmp_path / "plan.json").write_text(json.dumps(plan))
+    (tmp_path / "inputs.json").write_text("[]")
     out = tmp_path / "o.json"
     monkeypatch.setattr(sys, "argv", ["run_oorb.py", "--input", str(tmp_path / "plan.json"),
+                                      "--tool-inputs", str(tmp_path / "inputs.json"),
                                       "--output", str(out), "--prefix", str(prefix), "--data-dir",
                                       str(data), "--fixtures-dir", str(fx), "--jobs", "1"])
     assert runner.main() == 0
@@ -136,21 +137,32 @@ def test_a_self_perturber_is_a_named_unsupported_row_never_run(runner, tmp_path,
         assert r["oorb_settings"]["self_perturbers"].startswith("Eros: named unsupported")
         if r["object"] == "Eros":
             assert r["oorb_unsupported"] == runner.SELF_PERTURBER_UNSUPPORTED
-            assert "oorb_pos_au" not in r and "oorb_separation_arcsec" not in r
+            assert "oorb_native" not in r and "oorb_native_sky" not in r
         else:
             assert "oorb_unsupported" not in r
 
 
-def test_the_heliocentric_ic_subtracts_the_suns_state(runner):
-    class Sun:
-        def state(self, jd):
-            assert jd == 60000.0 + 2_400_000.5
-            return [0.001, 0.002, 0.003], [1e-6, 2e-6, 3e-6]
+def _prepared(**over):
+    inp = {"frame": "icrf", "origin": "sun", "time_scale": "tt", "distance_unit": "au",
+           "epoch_mjd": 59999.9992, "target_mjd": 60029.9992, "target_mjd_utc": 60029.9988,
+           "pos": [0.999, -0.002, -0.003], "vel": [-1e-6, 0.015, -3e-6]}
+    inp.update(over)
+    return {"tool_inputs": {"oorb": inp}}
 
-    row = {"epoch_mjd_tdb": 60000.0, "ic_pos_au": [1.0, 0.0, 0.0], "ic_vel_au_d": [0.0, 0.017, 0.0]}
-    pos, vel = runner._heliocentric_ic(row, Sun())
-    assert pos == [1.0 - 0.001, -0.002, -0.003]
-    assert vel == [-1e-6, 0.017 - 2e-6, -3e-6]
+
+def test_the_runner_passes_the_prepared_input_through_and_converts_nothing(runner):
+    inp = runner._oorb_input(_prepared())
+    assert inp["pos"] == [0.999, -0.002, -0.003] and inp["epoch_mjd"] == 59999.9992
+    # No plan input: nothing to run, and nothing is made up from the SSB state.
+    assert runner._oorb_input({"ic_pos_au": [1.0, 0.0, 0.0]}) is None
+    for bad in ({"origin": "ssb"}, {"frame": "ecliptic_j2000"}, {"time_scale": "tdb"}):
+        with pytest.raises(ValueError, match="not heliocentric equatorial"):
+            runner._oorb_input(_prepared(**bad))
+
+
+def test_the_runner_no_longer_carries_a_sun_state_a_rotation_or_a_leap_table(runner):
+    for gone in ("_heliocentric_ic", "_ecl_to_eq", "_tt_minus_utc_s", "SunEphemeris"):
+        assert not hasattr(runner, gone), gone
 
 
 @pytest.mark.skipif(not (DATA and FIXTURES and BIN.exists()),
@@ -167,14 +179,50 @@ def test_main_propagates_with_the_registered_data(runner, tmp_path, monkeypatch)
 
     plan = tmp_path / "plan.json"
     plan.write_text(json.dumps([prop("Apophis"), prop("Eros")]))
+    inputs = tmp_path / "inputs.json"
+    inputs.write_text(json.dumps([
+        {"object": o, "test_type": "propagation", "dt_days": 30.0, "observer": None,
+         "tool_inputs": _prepared(pos=[2.5, 0.3, 0.1], vel=[-0.002, 0.011, 0.001])["tool_inputs"]}
+        for o in ("Apophis", "Eros")]))
     out = tmp_path / "o.json"
-    monkeypatch.setattr(sys, "argv", ["run_oorb.py", "--input", str(plan), "--output", str(out),
+    monkeypatch.setattr(sys, "argv", ["run_oorb.py", "--input", str(plan), "--tool-inputs", str(inputs),
+                                      "--output", str(out),
                                       "--data-dir", DATA, "--fixtures-dir", FIXTURES])
     assert runner.main() == 0
     rows = json.loads(out.read_text())
-    assert len(rows[0]["oorb_pos_au"]) == 3 and "oorb_unsupported" not in rows[0]
+    assert len(rows[0]["oorb_native"]["pos"]) == 3 and "oorb_unsupported" not in rows[0]
     assert rows[1]["oorb_unsupported"] == runner.SELF_PERTURBER_UNSUPPORTED
-    assert "oorb_pos_au" not in rows[1]
+    assert "oorb_native" not in rows[1]
     assert "Eros" in rows[0]["oorb_settings"]["self_perturbers"]
     assert all(r["oorb_version"] == r["source_version"] for r in rows)
-    assert rows[0]["oorb_settings"]["commit"] == "02278424f6c13a5c653a5e3ab021aa4ccc537966"
+    assert rows[0]["oorb_settings"]["commit"] == "2334c5c0a351ff11d13502ee6436abebd0b138bc"
+
+
+def test_the_native_epoch_is_the_one_oorb_wrote_not_the_one_asked_for(runner, tmp_path):
+    out = tmp_path / "out.des"
+    out.write_text("# header\n1 1.0 2.0 3.0 0.1 0.2 0.3 60030.0012345678 20.0 0.15\n")
+    *_, epoch = runner._parse_propagated_state(out)
+    assert epoch == 60030.0012345678
+    # A row with no epoch column is not given the requested one: nan reaches the harness, which refuses it.
+    out.write_text("1 1.0 2.0 3.0 0.1 0.2 0.3\n")
+    assert runner._parse_propagated_state(out)[-1] != runner._parse_propagated_state(out)[-1]
+
+
+def test_openorbs_printed_epoch_has_the_declared_eight_decimals():
+    """The harness declares OpenOrb's epoch resolution as 1e-8 d (src/adapter.rs); the output
+    OpenOrb printed on the measured call carries exactly eight decimals."""
+    from pathlib import Path
+
+    fx = Path(__file__).resolve().parents[3] / "fixtures" / "known-answers" / "oorb_printed_output.txt"
+    lines = [ln for ln in fx.read_text().splitlines() if ln.strip()]
+    assert len(lines) >= 6
+    assert all(len(ln.split()[7].split(".")[1]) == 8 for ln in lines)
+
+
+def test_the_sky_epoch_is_the_one_oorb_printed_not_the_one_asked_for(runner, tmp_path):
+    """The ephemeris epoch comes from column 3 of oorb's printed row (MJD UTC, 10 decimals)."""
+    row = ("Bennu            W84   50086.9992802775       1.9317308754     311.3705902301     "
+           "-19.9446391037      -0.0015207776")
+    parsed = runner._parse_eph_basic("#Designation Code MJD_UTC/UT1 Delta RA Dec\n" + row + "\n")
+    assert parsed["mjd_utc"] == 50086.9992802775
+    assert parsed["ra_deg"] == 311.3705902301 and parsed["rho_au"] == 1.9317308754

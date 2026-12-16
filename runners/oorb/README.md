@@ -6,8 +6,8 @@ CLI in a subprocess. OpenOrb is GPL-3.0 and is never linked into empyrean.
 
 ## Build
 
-`setup.sh` clones OpenOrb, checks out the pinned commit `02278424` (master of
-2026-08-20) and builds the binary with gfortran (`./configure gfortran opt`,
+`setup.sh` clones OpenOrb, checks out the pinned commit `2334c5c0` (master of
+2026-11-26) and builds the binary with gfortran (`./configure gfortran opt`,
 `make`). It builds nothing else: `make ephem`, which downloads JPL's ASCII
 ephemeris, is never run. A failed build fails the script. The commit is
 written to `install/COMMIT` and stamped on every row.
@@ -21,9 +21,8 @@ set (`--data-dir`, the Makefile's `OORB_DATA_DIR`), linked into a private
 | File | What it is |
 |---|---|
 | `de440.dat` | DE440 in OpenOrb's binary form (built by OpenOrb's own `make ephem` from JPL's ASCII DE440) |
-| `OBSCODE.dat`, `ET-UT.dat`, `TAI-UTC.dat` | observatory codes and time tables, as shipped in the OpenOrb repository at `02278424` |
+| `OBSCODE.dat`, `ET-UT.dat`, `TAI-UTC.dat` | observatory codes and time tables, as shipped in the OpenOrb repository at `2334c5c0` |
 | `asteroid_indices.txt`, `asteroid_ephemeris.txt`, `asteroid_masses.txt` | the BC430 asteroid perturbers, read when `perturber.asteroids: T` |
-| `de440.bsp` | the Sun's barycentric state for the frame conversion (`runners/sunstate`) |
 
 ## Model
 
@@ -44,9 +43,10 @@ are seven, Eros, Lutetia, Nysa, Iris, Vesta, Pallas and Hygiea, and
 `oorb_settings.self_perturbers` names them. OpenOrb models no
 non-gravitational acceleration, so rows whose plan carries A1/A2/A3 say so in
 `oorb_model_note` (Apophis drifts to 1.2e5 km after its 2029 encounter).
-OpenOrb works in heliocentric coordinates: the plan's barycentric states are
-converted with the Sun's state from the folder's `de440.bsp` at the initial
-and target epochs, never from the plan. Every row carries `oorb_version` and
+OpenOrb works in heliocentric coordinates and epochs in TT: empyrean prepares
+the catalog state heliocentric, with the epochs in TT and UTC, into the plan's
+tool-inputs sidecar (`--tool-inputs`), and OpenOrb's result is converted back by
+empyrean; the runner converts nothing. Every row carries `oorb_version` and
 `oorb_settings`.
 
 ## Credit

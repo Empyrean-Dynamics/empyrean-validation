@@ -27,13 +27,16 @@ driven by the fixture directory.
 
 Fields emitted (all `None` when not computed — never 0, never a copied input):
 
-    grss_pos_au                propagated / fitted position (AU, ICRF, SSB)
-    grss_vel_au_d              ditto velocity (AU/day)
-    grss_vs_horizons_km        |grss - Horizons|            propagation rows
-    grss_separation_arcsec     angular sep vs Horizons       ephemeris rows
-    grss_d_ra_arcsec           dRA·cos(Dec) vs Horizons      ephemeris rows
-    grss_d_dec_arcsec          dDec vs Horizons              ephemeris rows
-    grss_d_rho_km              range diff vs Horizons        ephemeris rows
+    grss_native                propagated position as GRSS returned it, labelled
+                               (frame, origin, time scale, unit, epoch); propagation
+                               rows. The harness converts it and derives every
+                               difference with Horizons.
+    grss_native_sky            GRSS's RA/Dec (arcsec, ICRF) and one-way light time
+                               (days); ephemeris rows
+    grss_pos_au                fitted position (AU, ICRF, SSB)               OD rows
+    grss_vel_au_d              velocity (AU/day)
+    grss_cov                   the fit's 6x6 state covariance, same frame, epoch
+                               and units (OD rows)
     grss_time_ms               wall clock for this row
     grss_epoch_mjd_tdb         fit epoch (MJD TDB)                  OD rows
     grss_rms_ra_arcsec         post-fit RA·cos(Dec) residual RMS    OD rows
@@ -151,8 +154,30 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-_AU_KM = 149_597_870.700
-_C_AU_PER_DAY = 173.144632674240
+# The observation times the harness prepared with the engine (`empyrean-validation obs-times`):
+# `obsTime` without its trailing Z -> {mjd_utc, mjd_tdb}. This runner converts no time.
+_OBS_TIMES: dict[str, dict[str, float]] | None = None
+
+
+def _load_obs_times(path: Path) -> None:
+    global _OBS_TIMES
+    try:
+        _OBS_TIMES = json.loads(path.read_text())
+    except OSError as e:
+        raise FileNotFoundError(
+            f"observation times {path}: {e}. `empyrean-validation obs-times` writes it."
+        ) from e
+
+
+def _prepared_time(obs_time: str) -> dict[str, float]:
+    """The harness's UTC and TDB MJD of one `obsTime`, or a refusal naming it."""
+    if _OBS_TIMES is None:
+        raise RuntimeError("no --obs-times file was given: the harness prepares every observation time")
+    key = str(obs_time).strip().rstrip("Z")
+    try:
+        return _OBS_TIMES[key]
+    except KeyError:
+        raise KeyError(f"obsTime {key!r} is not in the harness's prepared observation times") from None
 
 # Test types this runner replays from the plan. The narrower recovery axes
 # (non_grav_recovery / dt_recovery / photometry_recovery / thrust_recovery) are
@@ -344,18 +369,6 @@ def grss_settings(ctx: dict) -> dict:
     }
 
 
-def _angular_sep_arcsec(ra1: float, dec1: float, ra2: float, dec2: float) -> float:
-    """Vincenty great-circle separation of two (RA, Dec) in radians → arcsec."""
-    cd1, cd2 = math.cos(dec1), math.cos(dec2)
-    sd1, sd2 = math.sin(dec1), math.sin(dec2)
-    dra = ra2 - ra1
-    n1 = cd2 * math.sin(dra)
-    n2 = cd1 * sd2 - sd1 * cd2 * math.cos(dra)
-    num = math.sqrt(n1 * n1 + n2 * n2)
-    den = sd1 * sd2 + cd1 * cd2 * math.cos(dra)
-    return math.degrees(math.atan2(num, den)) * 3600.0
-
-
 # ── force model ─────────────────────────────────────────────
 
 
@@ -537,7 +550,6 @@ def build_obs_df(
     raises on an unknown observation mode, and `RAD` is unknown to it —
     radar weights come from the fixture's `rmsDelay` / `rmsDoppler`.
     """
-    from astropy.time import Time
     from grss.fit.fit_ades import ades_catalog_map, ades_column_types, special_codes
     from grss.fit.fit_optical import (
         _ades_ast_cat_check,
@@ -572,9 +584,9 @@ def build_obs_df(
             df[col] = np.nan
     df = df[list(ades_column_types.keys())]
 
-    times = Time(df["obsTime"].to_list(), format="isot", scale="utc")
-    df["obsTimeMJD"] = times.utc.mjd
-    df["obsTimeMJDTDB"] = times.tdb.mjd
+    prepared = [_prepared_time(t) for t in df["obsTime"].to_list()]
+    df["obsTimeMJD"] = [p["mjd_utc"] for p in prepared]
+    df["obsTimeMJDTDB"] = [p["mjd_tdb"] for p in prepared]
     _ades_mode_check(df)
     df = _ades_ast_cat_check(df)
 
@@ -654,11 +666,9 @@ def build_obs_df(
         radar = _psv_frame(tables[1])
         perm_id = df.iloc[-1]["permID"]
         prov_id = df.iloc[-1]["provID"]
-        # The fixture's radar obsTime carries a trailing 'Z'; strip it for the
-        # isot parser, which is what GRSS's JPL-API path feeds it too.
-        r_times = Time(
-            [str(s).rstrip("Z") for s in radar["obsTime"]], format="isot", scale="utc"
-        )
+        # The fixture's radar obsTime carries a trailing 'Z'; the harness's prepared times are
+        # keyed without it.
+        r_times = [_prepared_time(str(s)) for s in radar["obsTime"]]
         for i, row in radar.iterrows():
 
             def _f(key, _row=row):
@@ -668,9 +678,9 @@ def build_obs_df(
             j = len(df)
             df.loc[j, "permID"] = perm_id
             df.loc[j, "provID"] = prov_id
-            df.loc[j, "obsTime"] = f"{r_times[i].utc.isot}Z"
-            df.loc[j, "obsTimeMJD"] = r_times[i].utc.mjd
-            df.loc[j, "obsTimeMJDTDB"] = r_times[i].tdb.mjd
+            df.loc[j, "obsTime"] = f"{str(row['obsTime']).strip().rstrip('Z')}Z"
+            df.loc[j, "obsTimeMJD"] = r_times[i]["mjd_utc"]
+            df.loc[j, "obsTimeMJDTDB"] = r_times[i]["mjd_tdb"]
             df.loc[j, "mode"] = "RAD"
             df.loc[j, "trx"] = str(row["trx"])
             df.loc[j, "rcv"] = str(row["rcv"])
@@ -735,15 +745,21 @@ def propagate_row(ctx, row: dict) -> dict:
     if not all(math.isfinite(v) for v in state):
         return {"grss_error": "GRSS integration produced a non-finite state"}
     ctx["removed"].update(removed)
-    out = {
-        "grss_pos_au": state[:3],
+    # GRSS integrates barycentric, equatorial (ICRF), au and au/day, in TDB.
+    return {
+        "grss_native": {
+            "frame": "icrf",
+            "origin": "ssb",
+            "time_scale": "tdb",
+            "distance_unit": "au",
+            # The epoch GRSS reports: its simulation clock after the integration (MJD TDB), not
+            # the epoch the plan asked for.
+            "epoch_mjd": float(sim.t),
+            "pos": state[:3],
+        },
         "grss_vel_au_d": state[3:6],
         "grss_time_ms": ms,
     }
-    ref = row.get("ref_pos_au")
-    if ref is not None:
-        out["grss_vs_horizons_km"] = math.dist(state[:3], list(ref)) * _AU_KM
-    return out
 
 
 def ephemeris_row(ctx, row: dict) -> dict:
@@ -819,22 +835,36 @@ def ephemeris_row(ctx, row: dict) -> dict:
     obs = sim.opticalObs[0]
     corr = sim.opticalObsCorr[0] if sim.opticalObsCorr else (0.0, 0.0)
     dec_arcsec = obs[1] + corr[1]
-    dec_rad = math.radians(dec_arcsec / 3600.0)
-    cos_dec = math.cos(dec_rad)
-    ra_rad = math.radians((obs[0] + corr[0] / cos_dec) / 3600.0)
+    cos_dec = math.cos(math.radians(dec_arcsec / 3600.0))
+    ra_arcsec = obs[0] + corr[0] / cos_dec
+    # GRSS's own RA/Dec in arcsec and its one-way light time in days; the harness takes
+    # the astrometric range as light time times c and derives every difference.
+    # The geometric range: |apparent target state - observer state| at the evaluation time,
+    # both barycentric. GRSS's own light time includes the relativistic (Shapiro) delay, which
+    # Horizons' Newtonian light time does not, so the harness derives range from this geometry and
+    # compares light time only for what it is (labelled).
+    try:
+        xt, xo = sim.xIntegEval[0], sim.xObserver[0]
+        range_au = math.dist([float(v) for v in xt[:3]], [float(v) for v in xo[:3]])
+    except Exception as e:  # noqa: BLE001
+        return {"grss_error": f"GRSS gave no apparent target / observer state for the range: {e}"}
     light_time_d = sim.lightTimeEval[0][0]
-    rho_au = light_time_d * _C_AU_PER_DAY
-    out = {"grss_time_ms": ms}
-    ref_ra, ref_dec = row.get("ref_ra_rad"), row.get("ref_dec_rad")
-    if ref_ra is not None and ref_dec is not None:
-        out["grss_separation_arcsec"] = _angular_sep_arcsec(
-            ra_rad, dec_rad, ref_ra, ref_dec
-        )
-        out["grss_d_ra_arcsec"] = math.degrees((ra_rad - ref_ra) * cos_dec) * 3600.0
-        out["grss_d_dec_arcsec"] = math.degrees(dec_rad - ref_dec) * 3600.0
-    if row.get("ref_rho_au") is not None:
-        out["grss_d_rho_km"] = (rho_au - row["ref_rho_au"]) * _AU_KM
-    return out
+    # The harness checks the geometric range against this light time (the Shapiro delay apart)
+    # and refuses the row by name if they disagree.
+    return {
+        "grss_time_ms": ms,
+        "grss_native_sky": {
+            "frame": "icrf",
+            "angle_unit": "arcsec",
+            "ra": ra_arcsec,
+            "dec": dec_arcsec,
+            "range": range_au,
+            "range_unit": "au",
+            # GRSS's own one-way light time, with the relativistic delay (labelled for the harness).
+            "light_time_d": light_time_d,
+            "light_time_includes": "relativistic_delay",
+        },
+    }
 
 
 def _seed_state(ctx, ic_row: dict, t_fit: float) -> list[float]:
@@ -889,6 +919,21 @@ def _fit_sim_class(ctx, remove: list[str]):
             return sim
 
     return _TrimmedFitSimulation
+
+
+def _state_covariance(cov) -> list | None:
+    """The leading 6x6 block of GRSS's fit covariance: the state's own covariance, in
+    the frame, origin and units of `grss_pos_au` / `grss_vel_au_d` (SSB ICRF, au and
+    au/day), ordered x, y, z, vx, vy, vz. Any further rows and columns (fitted
+    non-gravitational parameters) are not part of it. `None` unless the matrix is at
+    least 6x6 and every value of the block is finite."""
+    a = np.asarray(cov, dtype=float)
+    if a.ndim != 2 or a.shape[0] < 6 or a.shape[1] < 6:
+        return None
+    block = a[:6, :6]
+    if not np.all(np.isfinite(block)):
+        return None
+    return [[float(v) for v in row] for row in block]
 
 
 def _residual_rms(iteration, key: str) -> tuple[int, float | None]:
@@ -963,6 +1008,8 @@ def fit_object(ctx, obj: str, psv_path: Path, ic_row: dict, t_fit: float) -> dic
     state = [it.x_nom[k] for k in ("x", "y", "z", "vx", "vy", "vz")]
     out: dict = {
         "grss_pos_au": [float(v) for v in state[:3]],
+        # The frame and origin GRSS's fitted state is in (barycentric equatorial), labelled.
+        "grss_state_frame": "icrf/ssb",
         "grss_vel_au_d": [float(v) for v in state[3:6]],
         "grss_epoch_mjd_tdb": t_fit,
         "grss_time_ms": ms,
@@ -991,9 +1038,12 @@ def fit_object(ctx, obj: str, psv_path: Path, ic_row: dict, t_fit: float) -> dic
         "grss_n_delay_used": int(n_del) if n_radar else None,
         "grss_n_doppler_used": int(n_dop) if n_radar else None,
     }
+    state_cov = _state_covariance(it.covariance)
+    if state_cov is not None:
+        out["grss_cov"] = state_cov
     diag = np.diag(np.asarray(it.covariance, dtype=float))
     if np.all(np.isfinite(diag[:3])) and np.all(diag[:3] >= 0):
-        out["grss_sigma_pos_km"] = float(math.sqrt(diag[:3].sum()) * _AU_KM)
+        out["grss_sigma_pos_au"] = float(math.sqrt(diag[:3].sum()))
     if note:
         out["grss_model_note"] = note
     if not fs.converged:
@@ -1007,33 +1057,18 @@ def fit_object(ctx, obj: str, psv_path: Path, ic_row: dict, t_fit: float) -> dic
 # ── plan-driven pass ────────────────────────────────────────
 
 
-# Smallest MJD this suite could legitimately fit at (MJD 10000 = 1892-09-16).
-# `empyrean-validation plan` writes `t_mjd_tdb: 0.0` on its OD rows — a
-# placeholder the rust runner replaces with the arc-weighted fit epoch it
-# chooses. Reading that 0.0 as an epoch would fit every object at MJD 0
-# (1858-11-17) and produce a converged, entirely meaningless orbit, so a row
-# below this floor is treated as carrying no epoch at all.
-_MJD_FLOOR = 10_000.0
-
-
 def _fit_epoch(od_row: dict | None, ic_row: dict) -> tuple[float, str]:
-    """The epoch to solve at, and where it came from.
+    """The epoch to solve at, and where it came from: the catalog epoch.
 
-    Prefers the plan OD row's own `t_mjd_tdb` so GRSS's solution lands on the
-    same epoch as empyrean's; falls back to the object's IC epoch when the plan
-    carries only the placeholder. Both are reported — the value on the row as
-    `grss_epoch_mjd_tdb`, the provenance on stderr — because which one was used
-    changes what `grss_pos_au` means.
+    GRSS fits the state it is handed at that state's own epoch (`x_init["t"]`), so the
+    comparison asks it for its solution at the catalog epoch, the plan's IC epoch, where
+    JPL publishes its own, and needs no carry. The plan's OD row carries only a
+    placeholder epoch the rust runner replaces with the arc-weighted fit epoch; the
+    runner never reads it. The value is reported on the row as `grss_epoch_mjd_tdb`.
     """
-    t = (od_row or {}).get("t_mjd_tdb")
-    if t is not None and float(t) >= _MJD_FLOOR:
-        return float(t), "plan OD row t_mjd_tdb"
     return (
         float(ic_row["epoch_mjd_tdb"]),
-        (
-            "plan IC epoch (the plan's OD row carries no usable t_mjd_tdb — "
-            "`empyrean-validation plan` writes 0.0 there and the rust runner fills it in)"
-        ),
+        "catalog epoch (the plan's IC epoch): requested of GRSS, which fits at its initial epoch",
     )
 
 
@@ -1082,6 +1117,12 @@ def run_plan_pass(ctx, plan: list[dict], fixtures_dir: Path) -> list[dict]:
         # (OD rows) and every arm of `none` are covariance-free; skip the rest.
         _u = row.get("propagation_uncertainty")
         if _u is not None and not (_u == "none" or _u.startswith("none_")):
+            continue
+        # The plan carries each object's optical-OD row twice for GRSS (the plain row and the
+        # `none_detection_on` method row). They differ only in that tag and GRSS's fit does not
+        # depend on it, so it is fitted once, on the plain row, and the other row has no GRSS record
+        # (a second fit would be a second, slightly different record for one fit).
+        if tt == "orbit_determination" and _u is not None:
             continue
         out = dict(row)
         out["channel"] = "grss"
@@ -1315,32 +1356,17 @@ def executive_summary(ctx, rows: list[dict]) -> str:
     n_err = sum(1 for r in rows if r.get("grss_error"))
     lines.append(f"  Rows carrying grss_error: {n_err}")
 
-    prop = have("propagation", "grss_vs_horizons_km")
-    lines.append(f"  Propagation rows compared: {len(prop)}")
+    prop = have("propagation", "grss_native")
+    lines.append(f"  Propagation rows run: {len(prop)} (compared with Horizons by the harness)")
     if prop:
-        lines.append(
-            f"    |GRSS - Horizons|   p50={_fmt_km(_pct(prop, 0.5))}"
-            f"   p95={_fmt_km(_pct(prop, 0.95))}   max={_fmt_km(_pct(prop, 1.0))}"
-        )
         t = have("propagation", "grss_time_ms")
         if t:
             lines.append(
                 f"    Wall clock          p50={statistics.median(t):.1f} ms   max={max(t):.0f} ms"
             )
 
-    eph = have("ephemeris", "grss_separation_arcsec")
-    lines.append(f"  Ephemeris rows compared: {len(eph)}")
-    if eph:
-        lines.append(
-            f"    Angular separation  p50={_fmt_asec(_pct(eph, 0.5))}"
-            f"   p95={_fmt_asec(_pct(eph, 0.95))}   max={_fmt_asec(_pct(eph, 1.0))}"
-        )
-        rho = [abs(v) for v in have("ephemeris", "grss_d_rho_km")]
-        if rho:
-            lines.append(
-                f"    |d range|           p50={_fmt_km(_pct(rho, 0.5))}"
-                f"   max={_fmt_km(_pct(rho, 1.0))}"
-            )
+    eph = have("ephemeris", "grss_native_sky")
+    lines.append(f"  Ephemeris rows run: {len(eph)} (compared with Horizons by the harness)")
 
     for tt, label in (
         ("orbit_determination", "OD (optical)"),
@@ -1455,6 +1481,13 @@ def main() -> int:
         "441 = DE441 + long-span SB441-N16 (~4.4 GB, needs "
         "GRSS_DE_KERNEL=441 at setup).",
     )
+    p.add_argument(
+        "--obs-times",
+        type=Path,
+        default=None,
+        help="The observation times the harness prepared with the engine "
+        "(`empyrean-validation obs-times`). Required: this runner converts no time.",
+    )
     p.add_argument("--n-iter-max", type=int, default=10, help="LSQ iteration cap.")
     p.add_argument(
         "--numeric-partials",
@@ -1468,6 +1501,9 @@ def main() -> int:
     )
     args = p.parse_args()
 
+    if args.obs_times is None:
+        p.error("--obs-times is required: the harness prepares every observation time")
+    _load_obs_times(args.obs_times)
     fixtures_dir = args.fixtures_dir or (
         repo / "fixtures" / ("psv-radar" if args.radar else "psv")
     )
@@ -1572,8 +1608,8 @@ def main() -> int:
         if any(
             r.get(k) is not None
             for k in (
-                "grss_vs_horizons_km",
-                "grss_separation_arcsec",
+                "grss_native",
+                "grss_native_sky",
                 "grss_rms_arcsec",
             )
         )

@@ -50,8 +50,6 @@ import sys
 from importlib import metadata
 from pathlib import Path
 
-AU_KM = 149_597_870.7
-C_AU_PER_DAY = 173.144632674240
 MJD_TO_JD = 2_400_000.5
 
 HERE = Path(__file__).resolve().parent
@@ -100,18 +98,6 @@ def resolve_fixture(fixtures_dir: Path, name: str, mpc_designation: str | None =
         if c.exists():
             return c, [str(x) for x in cands]
     return None, [str(x) for x in cands]
-
-
-def angular_sep_arcsec(ra1: float, dec1: float, ra2: float, dec2: float) -> float:
-    """Vincenty great-circle separation (radians in, arcsec out)."""
-    cos_d1, cos_d2 = math.cos(dec1), math.cos(dec2)
-    sin_d1, sin_d2 = math.sin(dec1), math.sin(dec2)
-    dra = ra2 - ra1
-    n1 = cos_d2 * math.sin(dra)
-    n2 = cos_d1 * sin_d2 - sin_d1 * cos_d2 * math.cos(dra)
-    num = math.sqrt(n1 * n1 + n2 * n2)
-    den = sin_d1 * sin_d2 + cos_d1 * cos_d2 * math.cos(dra)
-    return math.degrees(math.atan2(num, den)) * 3600.0
 
 
 def finite(*vals) -> bool:
@@ -341,11 +327,11 @@ def plan_orbit(row: dict):
     return Orbits.from_kwargs(**kw), reason
 
 
-def fitted_epoch_mjd_tdb(coords) -> float:
-    """The epoch of a fitted state as MJD TDB, through adam-core's own time
-    conversion. A fit's coordinates carry the observations' scale (UTC), so the
-    bare ``coords.time.mjd()`` is a UTC MJD (69.185 s early in 2021)."""
-    return float(coords.time.rescale("tdb").mjd()[0].as_py())
+def fitted_epoch(coords) -> tuple[float, str]:
+    """The epoch of a fitted state as adam-core holds it: its MJD in the scale the coordinates
+    carry, and that scale's name. A fit's coordinates carry the observations' scale (UTC), so
+    the bare MJD is a UTC MJD; the harness converts it to TDB with the engine."""
+    return float(coords.time.mjd()[0].as_py()), str(coords.time.scale)
 
 
 def to_bary_equatorial(coords):
@@ -360,24 +346,72 @@ def to_bary_equatorial(coords):
     )
 
 
-def orbit_to_ecliptic(orbit):
-    """Return a copy of an Orbits with ecliptic-frame Cartesian coordinates.
-
-    adam_core's typed ephemeris generation requires an ecliptic Cartesian orbit;
-    the plan IC (and our propagation path) is equatorial, so the ephemeris path
-    rotates it here. Non-grav parameters and ids ride along unchanged.
-    """
-    from adam_core.coordinates import CartesianCoordinates, transform_coordinates
+def prepared_ecliptic_orbit(row: dict, orbit):
+    """An Orbits holding the harness-prepared state: the plan row's
+    ``tool_inputs["adam-core"]``, the catalog state already rotated by empyrean to the
+    ecliptic Cartesian basis adam_core's typed ephemeris requires (SSB, au, au/day, TDB).
+    The runner rotates nothing; non-grav parameters and ids ride along from ``orbit``."""
+    from adam_core.coordinates import CartesianCoordinates, Origin
     from adam_core.orbits import Orbits
+    from adam_core.time import Timestamp
 
-    ecl = transform_coordinates(
-        orbit.coordinates, representation_out=CartesianCoordinates, frame_out="ecliptic"
+    inp = (row.get("tool_inputs") or {}).get("adam-core")
+    want = {"frame": "ecliptic_j2000", "origin": "ssb", "time_scale": "tdb", "distance_unit": "au"}
+    if inp is None or {k: inp.get(k) for k in want} != want:
+        raise ValueError(f"the plan row carries no ecliptic SSB input for adam-core: {inp}")
+    pos, vel = inp["pos"], inp["vel"]
+    coords = CartesianCoordinates.from_kwargs(
+        x=[pos[0]], y=[pos[1]], z=[pos[2]],
+        vx=[vel[0]], vy=[vel[1]], vz=[vel[2]],
+        time=Timestamp.from_mjd([inp["epoch_mjd"]], scale="tdb"),
+        origin=Origin.from_kwargs(code=["SOLAR_SYSTEM_BARYCENTER"]),
+        frame="ecliptic",
     )
-    kw = dict(orbit_id=orbit.orbit_id, object_id=orbit.object_id, coordinates=ecl)
+    kw = dict(orbit_id=orbit.orbit_id, object_id=orbit.object_id, coordinates=coords)
     ng = orbit.non_gravitational_parameters
     if ng is not None and len(ng) and not ng.A1.null_count == len(ng):
         kw["non_gravitational_parameters"] = ng
     return Orbits.from_kwargs(**kw)
+
+
+_FRAME_LABELS = {"equatorial": "icrf", "ecliptic": "ecliptic_j2000"}
+_ORIGIN_LABELS = {"SOLAR_SYSTEM_BARYCENTER": "ssb", "SUN": "sun"}
+
+
+def native_state(coords, pos) -> dict:
+    """A propagated position as adam_core returned it, every label read off the
+    coordinates: frame, origin, the time scale and epoch the coordinates carry, au."""
+    frame = _FRAME_LABELS.get(str(coords.frame))
+    code = coords.origin.code[0].as_py()
+    origin = _ORIGIN_LABELS.get(str(getattr(code, "name", code)))
+    if frame is None or origin is None:
+        raise RuntimeError(f"adam_core state in frame {coords.frame} about {code}")
+    return {
+        "frame": frame,
+        "origin": origin,
+        "time_scale": str(coords.time.scale),
+        "distance_unit": "au",
+        "epoch_mjd": float(coords.time.mjd()[0].as_py()),
+        "pos": pos,
+    }
+
+
+def native_sky(coords, ra_deg: float, dec_deg: float, rho_au: float) -> dict:
+    """An ephemeris position as adam_core returned it: longitude and latitude in
+    degrees in the coordinates' own frame (required to be equatorial), range in au."""
+    if _FRAME_LABELS.get(str(coords.frame)) != "icrf":
+        raise RuntimeError(f"adam_core ephemeris in frame {coords.frame}, not equatorial")
+    return {
+        "frame": "icrf",
+        "angle_unit": "deg",
+        "ra": ra_deg,
+        "dec": dec_deg,
+        "range": rho_au,
+        "range_unit": "au",
+        # The epoch and scale of the ephemeris coordinates adam-core returned.
+        "epoch_mjd": float(coords.time.mjd()[0].as_py()),
+        "time_scale": str(coords.time.scale),
+    }
 
 
 # ── OD observation ingestion (ADES PSV -> SourceCatalog) ──────

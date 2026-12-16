@@ -45,11 +45,10 @@ determination):
    converted to OrbFit's heliocentric ecliptic-J2000 (`ECLM J2000`)
    frame — subtract the Sun's SSB state at the IC epoch, rotate ICRF
    → ecliptic — and written as an OEF2.0 `CAR` record at
-   `epoch/<desig>.eq0`. The Sun's state comes from the registered DE440
-   (`--de440`, the `orbfit/` folder of the third-party tool set) through
-   the shared helper [`../sunstate`](../sunstate/); the plan the suite
-   runs carries none, and there is no raw-SSB fallback: the runner
-   refuses to start without the file. The SSB→heliocentric shift
+   `epoch/<desig>.eq0`. empyrean prepares the heliocentric state (epoch in
+   TT) into the plan's tool-inputs sidecar (`--tool-inputs`); the runner
+   passes it through (the rotation to ecliptic is still the runner's), and
+   there is no raw-SSB fallback: a row with no prepared seed is refused. The SSB→heliocentric shift
    matters: for deep-Earth-approaching NEOs (Apophis's 0.029 AU 2020
    encounter) the ~0.007 AU Sun–SSB offset is a large fraction of the
    encounter distance and, left in, corrupts neofit2.x's two-body

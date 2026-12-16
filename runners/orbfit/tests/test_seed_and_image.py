@@ -1,8 +1,5 @@
-"""run_orbfit: the seed is heliocentric from the registered DE440, the image is pinned,
-and the container has no network.
-
-    DE440_BSP=<third-party>/orbfit/de440.bsp <python with pytest> -m pytest runners/orbfit/tests -q
-"""
+"""run_orbfit: the seed is the heliocentric state empyrean prepared, the image is pinned,
+and the container has no network."""
 
 import importlib.util
 import os
@@ -12,7 +9,6 @@ import sys
 import pytest
 
 RUNNER = pathlib.Path(__file__).resolve().parents[1] / "run_orbfit.py"
-DE440 = os.environ.get("DE440_BSP")
 
 
 @pytest.fixture(scope="module")
@@ -41,35 +37,37 @@ def _od_case(runner, tmp_path, monkeypatch):
 
     monkeypatch.setattr(runner, "run_neofit_container", spy)
     ic_row = {"object": "Eros", "test_type": "propagation", "epoch_mjd_tdb": 60000.0,
-              "ic_pos_au": [1.0, 0.5, 0.1], "ic_vel_au_d": [-0.005, 0.015, 0.001]}
+              "ic_pos_au": [1.0, 0.5, 0.1], "ic_vel_au_d": [-0.005, 0.015, 0.001],
+              "tool_inputs": {"orbfit": {"frame": "ecliptic_j2000", "origin": "sun", "time_scale": "tt", "distance_unit": "au", "epoch_mjd": 59999.9992, "pos": [0.995, 0.498, 0.099], "vel": [-0.0051, 0.0149, 0.00099]}}}
     od = {"object": "Eros", "test_type": "orbit_determination"}
     return seen, ic_row, od, psv
 
 
-@pytest.mark.skipif(not DE440, reason="set DE440_BSP to a de440.bsp")
-def test_the_seed_subtracts_the_suns_de440_state(runner, tmp_path, monkeypatch):
+def test_the_seed_is_the_prepared_heliocentric_state_passed_through(runner, tmp_path, monkeypatch):
     seen, ic_row, od, psv = _od_case(runner, tmp_path, monkeypatch)
-    sun = runner.SunEphemeris(DE440)
     out = runner.process_od_row(od, {"Eros": [ic_row]}, psv, image="img", platform="p",
-                                timeout_s=1.0, source_version="v", sun=sun, massive=[])
+                                timeout_s=1.0, source_version="v", massive=[])
     assert out["orbfit_seed_origin"].startswith("heliocentric")
-    sp, sv = sun.state(60000.0 + 2_400_000.5)
-    helio = [p - s for p, s in zip(ic_row["ic_pos_au"], sp)]
+    inp = ic_row["tool_inputs"]["orbfit"]
     desig = runner._orbfit_designation("Eros")
-    want = runner.write_eq0_seed(desig, helio, [v - s for v, s in zip(ic_row["ic_vel_au_d"], sv)], 60000.0)
-    assert seen["seed"] == want  # exactly the heliocentric seed, rotated by write_eq0_seed
+    want = runner.write_eq0_seed(desig, inp["pos"], inp["vel"], inp["epoch_mjd"])
+    assert seen["seed"] == want  # exactly the prepared state, its epoch in TT
     raw = runner.write_eq0_seed(desig, ic_row["ic_pos_au"], ic_row["ic_vel_au_d"], 60000.0)
     assert seen["seed"] != raw  # never the raw barycentric state
 
 
-def test_the_runner_refuses_to_start_without_de440(runner, tmp_path, monkeypatch, capsys):
-    plan = tmp_path / "plan.json"
-    plan.write_text("[]")
-    monkeypatch.setattr(sys, "argv", ["run_orbfit.py", "--plan", str(plan), "--output",
-                                      str(tmp_path / "o.json"), "--psv-dir", str(tmp_path),
-                                      "--de440", str(tmp_path / "de440.bsp")])
-    assert runner.main() == 2
-    assert "no such file" in capsys.readouterr().err
+def test_a_row_without_the_prepared_seed_is_refused_by_name(runner, tmp_path, monkeypatch):
+    seen, ic_row, od, psv = _od_case(runner, tmp_path, monkeypatch)
+    del ic_row["tool_inputs"]
+    out = runner.process_od_row(od, {"Eros": [ic_row]}, psv, image="img", platform="p",
+                                timeout_s=1.0, source_version="v", massive=[])
+    assert "no heliocentric seed prepared" in out["orbfit_error"]
+    assert "seed" not in seen
+
+
+def test_the_runner_no_longer_reads_a_sun_state(runner):
+    for gone in ("SunEphemeris", "SpkError"):
+        assert not hasattr(runner, gone), gone
 
 
 def test_the_container_runs_without_a_network(runner, tmp_path, monkeypatch):

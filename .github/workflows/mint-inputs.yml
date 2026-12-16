@@ -1,9 +1,10 @@
 name: Mint validation inputs
 
 # The ONE workflow allowed to reach JPL and the MPC. It mints a validation
-# inputs snapshot by running the harness `plan` subcommand (query-only — it
-# fetches, it does not propagate) per object against an EMPTY cache, merging the
-# engine's own disk-cache files (horizons/, sbdb/) with the ADES PSV astrometry
+# inputs snapshot. Per object, one leg fetches the SBDB record with the harness (`plan
+# --sbdb-only`, the engine's own client) and every Horizons reference with the suite's own
+# client (`scripts/horizons_mint.py`, never the engine's), against an EMPTY cache; the assemble job
+# merges the shards (sbdb/ and horizons/) with the ADES PSV astrometry
 # (psv/, psv-radar/) into one tree, and uploading it,
 # immutable and content-addressed, to gs://empyrean-validation/inputs/<id>/
 # (public-read, beside latest/ and archive/). Every other validation workflow
@@ -11,7 +12,8 @@ name: Mint validation inputs
 #
 # EMPYREAN_OFFLINE="1" below gates the KERNEL manager only; the JPL Horizons /
 # SBDB and MPC query clients are NOT gated by it, which is precisely why this
-# workflow can and does fetch them live. There is no seal step here.
+# workflow can and does fetch them live. The mint legs are unsealed; the assemble job seals the job
+# (scripts/seal-upstream.sh) before its all-cache-hits re-plan, which then cannot fetch.
 #
 # Design: lang/design/validation-inputs-snapshot.md (sections "Minting" and
 # "Writer identity"). Shapes mirror validation.yml's prep/reference/assemble.
@@ -120,13 +122,18 @@ jobs:
     name: Mint — ${{ matrix.object.name }}
     needs: prep
     runs-on: ubuntu-latest
-    # Queries only (SBDB + Horizons vectors / observer ephemerides / Sun state),
-    # no propagation, OD or uncertainty replay, so a leg is minutes; 60 is ample
-    # headroom for JPL response latency.
+    # One object's shard: about 100 sequential Horizons requests (17 vectors + 17 Sun + 85
+    # observer tables for the standard grid; the whole mint is about 5100), each paced at 0.3 s
+    # plus the round trip. Offline we cannot measure the round trip, so it is assumed at 1 s
+    # (about 2.2 minutes a leg); the client prints the measured per-request time at the end of
+    # every leg (see the "mint-timing" lines in the log) to size the next mint. 60 minutes allows
+    # 36 s per request, with the client's own retries (4 attempts, 2/4/6 s back-off) inside it.
+    # Horizons asks for no parallel hammering, so at most 3 legs run at once: 50 shards in about
+    # 17 waves, an expected 17 x (2.2 min + the cached build) of about 1.5 hours wall in all.
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      max-parallel: 25
+      max-parallel: 3
       matrix:
         object: ${{ fromJson(needs.prep.outputs.objects) }}
     steps:
@@ -151,23 +158,42 @@ jobs:
         # the checksum-pinned crates.io engine and reads the kernel set the
         # reader engine-setup restored (EMPYREAN_DATA_DIR).
         run: make build-empyrean-validation
-      - name: Mint inputs — ${{ matrix.object.name }} (query-only; live JPL/MPC into an empty cache)
+      - name: Python requirements for the mint client (pinned pyerfa, the SOFA TT-TDB)
+        working-directory: empyrean-validation
+        run: python3 -m pip install -r scripts/requirements-mint.txt
+      - name: Mint SBDB — ${{ matrix.object.name }} (the engine's client; no Horizons, no plan)
         working-directory: empyrean-validation
         env:
           DATA_DIR: ${{ env.EMPYREAN_DATA_DIR }}
         run: |
-          # `plan` fetches every SBDB/Horizons response (vectors, observer
-          # ephemerides, and the Sun's barycentric state at each target epoch)
-          # live and writes them under --cache-dir in the engine's own disk-cache
-          # format (horizons/ + sbdb/). No propagation, OD or uncertainty replay:
-          # the cache IS the product; the plan JSON is a throwaway. --only takes
-          # a comma list, one name here, quoted because names carry spaces.
+          # `plan --sbdb-only` fetches this object's SBDB record live into an empty cache
+          # (sbdb/). The Horizons references are NOT fetched through the engine: they come from
+          # the suite's own client in the next step, so JPL is not loaded twice and no engine
+          # Horizons file reaches the snapshot. --only takes a comma list, one name here, quoted
+          # because names carry spaces.
           ./target/release/empyrean-validation plan \
             --only "${{ matrix.object.name }}" \
-            --tiers "${TIER}" \
-            --cache-dir "$GITHUB_WORKSPACE/mint/cache" \
-            --output "$RUNNER_TEMP/plan-${{ matrix.object.slug }}.json"
-      - name: Upload input shard (engine cache files)
+            --sbdb-only \
+            --cache-dir "$GITHUB_WORKSPACE/mint/cache"
+      - name: Mint Horizons — ${{ matrix.object.name }} (the suite's own client)
+        working-directory: empyrean-validation
+        run: |
+          set -o pipefail
+          # The mint list (this object's catalog epoch from its SBDB covariance block, its dt grid,
+          # the observers) drives the requests; the Sun is requested at this object's epochs. No
+          # `held` entries: a mint starts from an empty cache. Each response's header (frame, scale,
+          # units) and printed epoch are checked by name; an existing file is never overwritten.
+          mkdir -p "$RUNNER_TEMP/no-horizons"
+          ./target/release/empyrean-validation mint-list \
+            --sbdb-dir "$GITHUB_WORKSPACE/mint/cache/sbdb" \
+            --horizons-dir "$RUNNER_TEMP/no-horizons" \
+            --output "$RUNNER_TEMP/mint-list.json"
+          python3 scripts/horizons_mint.py requests --mint-list "$RUNNER_TEMP/mint-list.json" \
+            --only-object "${{ matrix.object.name }}"
+          python3 scripts/horizons_mint.py mint --mint-list "$RUNNER_TEMP/mint-list.json" \
+            --only-object "${{ matrix.object.name }}" \
+            --out "$GITHUB_WORKSPACE/mint/cache/horizons" 2>&1 | tee "$RUNNER_TEMP/mint-timing.txt"
+      - name: Upload input shard (sbdb/ from the engine, horizons/ from the suite's client)
         uses: actions/upload-artifact@v4
         with:
           name: inputs-shard-${{ matrix.object.slug }}
@@ -229,17 +255,24 @@ jobs:
             "$GITHUB_WORKSPACE/shards-in"/* | tee "$RUNNER_TEMP/merge.out"
           resolved="$(sed -n 's/.*; \([0-9][0-9]*\) duplicate key.*/\1/p' "$RUNNER_TEMP/merge.out")"
           echo "MERGE_RESOLVED=${resolved:-0}" >> "$GITHUB_ENV"
-      - name: Verify the plan builds from the merged tree (all cache hits)
+      # The shards already hold the Horizons products (the suite's own client, one object per leg);
+      # the engine's Horizons client was not used anywhere in the mint.
+      - name: Seal the job from JPL, NAIF and the MPC (the re-plan reads the merged tree only)
+        working-directory: empyrean-validation
+        run: |
+          # Everything that needs JPL has run. From here the job reads the merged tree and nothing
+          # else: a key the tree lacks fails at the socket instead of being fetched and written in.
+          ./scripts/seal-upstream.sh
+          find "$GITHUB_WORKSPACE/mint/tree" -type f | LC_ALL=C sort | xargs shasum > "$RUNNER_TEMP/tree-before.sha"
+      - name: Verify the plan builds from the merged tree (all cache hits, nothing written)
         working-directory: empyrean-validation
         env:
           DATA_DIR: ${{ env.EMPYREAN_DATA_DIR }}
         run: |
-          # Every mint leg already ran `plan --only <object>`, so each shard
-          # carries that object's SBDB, Horizons vectors, observer ephemerides
-          # AND Sun states. Re-running `plan` over the full merged tree must now
-          # be ALL cache hits and fetch nothing new — a consistency check that
-          # the merged key set is exactly what a plan build reads. The plan JSON
-          # is a throwaway.
+          # Re-running `plan` over the full merged tree must be ALL cache hits: a consistency
+          # check that the merged key set is exactly what a plan build reads. The plan JSON is a
+          # throwaway. The job is sealed (above) and the tree's file list and contents are
+          # compared before and after: any new or changed file fails the step.
           if [ -n "${OBJECTS}" ]; then
             ./target/release/empyrean-validation plan \
               --cache-dir "$GITHUB_WORKSPACE/mint/tree" \
@@ -252,6 +285,9 @@ jobs:
               --tiers "${TIER}" \
               --output "$RUNNER_TEMP/plan-from-scratch.json"
           fi
+          find "$GITHUB_WORKSPACE/mint/tree" -type f | LC_ALL=C sort | xargs shasum > "$RUNNER_TEMP/tree-after.sha"
+          diff "$RUNNER_TEMP/tree-before.sha" "$RUNNER_TEMP/tree-after.sha" \
+            || { echo "ERROR: the re-plan wrote or changed files in the merged tree." >&2; exit 1; }
       # The snapshot prefix is written with the suite's CI identity (empyrean-ci
       # already holds objectAdmin on gs://empyrean-validation) — the same
       # identity and the same auth block validation.yml's publish step uses. No

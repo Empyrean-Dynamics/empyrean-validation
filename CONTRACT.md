@@ -1,0 +1,65 @@
+# The validation contract
+
+CATALOG -> CONVERSION [empyrean, if necessary] -> EXTERNAL TOOL -> RESULT -> CONVERSION
+[empyrean, if necessary]. The design is in the lang repo's validation design document (the owner is
+writing it; it is the authority). This file says where each rule is enforced. The contract table,
+the lint lists (`scripts/lint_runner_conversions.py` `RULES` and `ALLOW`) and the invariant lists
+change only with the owner's approval.
+
+| # | Rule | Enforced by | Status |
+|---|------|-------------|--------|
+| 1 | Every row starts from JPL's catalog state at the catalog epoch (the SBDB covariance-block epoch); Horizons is the reference at catalog epoch + dt, never the start. | `runners/rust/src/runner.rs` `load_object_data`, `src/plan.rs`, `src/jpl_fit.rs` `catalog_state`; test `the_runner_starts_every_row_from_the_catalog_state`; the `catalog_vs_horizons` gate (`src/invariants.rs`: the bound in code is 10 m; the measured value on the 10-object run is 2.0 m, the 2 m figure the contract document quotes for the first ten objects). | enforced |
+| 2 | Runners convert nothing and compare nothing: they pass the prepared input through and write native, labelled results. | `scripts/lint_runner_conversions.py` (CI: `python-tests.yml`), tests `scripts/tests/test_lint_runner_conversions.py`; the merge refuses a runner-written comparison or raw position (`src/bin/cli.rs` `convert_native_results`). | enforced: the lint reports zero findings. One owner-approved exception (2026-12-15): `runners/jorbit/jorbit_input.py`, "Time(value, scale='tdb') labels an empyrean-prepared TDB value; converts nothing" (test: value in equals value out, bit for bit) |
+| 3 | Every tool has one adapter in the harness: a declared contract, `convert_inputs` and `convert_outputs` (either an explicit identity, a claim the known-answer tests cover), through the empyrean engine. | `src/adapter.rs` (`ToolContract`, `ToolAdapter`, `ADAPTERS`), tests `adapter::tests` (a registered tool or a `runners/` directory with no adapter fails; an identity claim on a non-catalog basis fails; labels that differ from the contract are refused by name). | enforced for ASSIST, find_orb, OpenOrb, OrbFit, layup, GRSS, adam-core (Python, Rust), kete, jorbit and the five empyrean channels |
+| 4 | Every comparison with Horizons is made by the harness, at the same instant: a native epoch (state or sky) more than the larger of 50 microseconds and half the tool's printed step from the reference refuses that row by name (the tool's other rows go on). A printed value rounds to within half its step, so half the step is the resolution the owner's ruling means: 432 us for OpenOrb's propagated epoch (8 decimals), 4.3 us for its UTC ephemeris epoch (10 decimals), under the floor for the rest. | `src/adapter.rs` `epoch_tolerance_us` and `sky_epoch_tolerance_us`, `src/bin/cli.rs` `convert_native_results` (refusals ride `ComparatorOutcome::refused`), the `native_epoch` gate; tests `every_converting_merge_refuses_...`, `sky_epochs_are_checked_...`, `every_tool_tolerance_is_max_50_us_and_half_the_printed_step`. | enforced. Tools whose epoch is their own: ASSIST (the simulation clock, formed `epoch + (sim.t - t0)`), GRSS (`sim.t`, state only), kete (`state.jd`, 40 us step, state only), adam-core and adam-core-rust (the coordinates' time, state and sky), OpenOrb (printed MJD TT and UTC). jorbit, and the sky of GRSS and kete, evaluate at the requested instant and report no independent epoch: listed "not independently checkable" by ci-check, never passed. |
+| 5 | A tool is asked for its fit at the catalog epoch only where that costs it no convergence; otherwise the fit is carried and labelled with the days carried and the model. | `runners/grss/run_grss.py` `_fit_epoch`, `src/jpl_fit.rs` `fit_note`, test `a_carried_fit_says_how_far_...`. | enforced |
+| 6 | ci-check invariants on every run, each failure named by tool, object and value: at dt = 0 every tool equals the catalog state within conversion precision; the catalog state is within 10 m of Horizons at the catalog epoch; every native epoch matches its reference. | `src/invariants.rs`; `merge-external` writes `<merged>_invariants.json`, `ci-check --invariants` fails on any violated measurement and on a gate that measured nothing; tests plant a violation of each gate. | enforced |
+
+Declared (owner's list, 2026-12-15): `runners/rust` has no Python tests. Its `tests/` directory holds
+Rust integration tests (`radar_regression.rs`), run by `cargo test` in that crate; the gate script
+runs that and records the declaration, and a pytest "nothing collected" (exit 5) is a failure, never a
+pass. `runners/adam-core` has real Python tests that import adam-core and fail by name when it is absent.
+
+Epoch independence: jorbit evaluates at the requested instant and reports no independent epoch; its
+native-epoch rows are listed "not independently checkable" by ci-check, never passed. GRSS (`sim.t`),
+kete (`state.jd`), adam-core (the coordinates' time), adam-core-rust (`own_times`) and ASSIST (the
+simulation clock) take their epoch from the tool's own output object, each proved by a runner test.
+kete writes no covariance (`fit_covariance = false` in its contract).
+
+Merge guard (C9): every runner record is checked at read for two records with one identity, refused by
+name; a plan row's OD pair (plain and method-tagged) is keyed by its tag so each record lands on exactly
+one row; the runner's own fields (timestamp, source_version, notes, force_model, epochs of its pass) are
+carried on the row under the tool's name (`tool_run`), never exempted; `ic_*`, `ref_*` and the other plan
+echoes are accepted only while equal to the plan's value; a record no row took is named unmatched.
+
+Open: GRSS 4.6.0 (DT term; its macOS wheel does not load) and a newer OrbFit image (no changelog found)
+are not adopted. Several suites still have skip-conditional tests (the gate prints their skips with -rs).
+
+Owner-approved exemption (2026-12-15): `scripts/horizons_mint.py` is exempt from `test_no_upstream_fetch` (the suite's own Horizons client); the guard test `test_no_validation_job_invokes_the_horizons_mint_client` fails if any job outside `mint-inputs.yml` invokes it.
+
+The Horizons mint uses the suite's own client (`scripts/horizons_mint.py`, tests
+`scripts/tests/test_horizons_mint.py`), never the engine under test.
+
+TT and TDB (owner's list 2026-12-15): the harness holds no series. A TT or UTC epoch is moved to TDB by the
+engine (`Engine::tdb_minus_tt_seconds`: the engine's UTC-TDB minus the exact TAI offset and 32.184 s, the
+integer TAI-UTC recovered from the engine's own output, residual under 2 ms or refused by name); the
+known answer is +1.2930 ms at MJD 60000.5 (erfa.dtdb, in `convert::tests`). The mint client is
+independent of the engine and uses pyerfa (`scripts/requirements-mint.txt`, pinned). The walk
+manifest (`windows.rs`) forms TT and TDB through the same engine path (its leap-second table is deleted; test
+`a_window_cut_at_0h_tdb_on_a_leap_second_day_is_the_engines` pins MJD 57754; the no-default-features build
+refuses by name). `the_harness_holds_no_tt_tdb_series` also fails on any leap-second table in `src/`.
+
+OrbFit: its source (`/sa/god_fit/src` in the pinned image) converts TDT to TDB before every DE
+evaluation: `tdt_tdb` in `suit/times_scales.f90` (TDB = TDT + 0.001658 sin(g + 0.0167 sin g), g the mean
+anomaly of the Earth), called from `suit/read_ephem.f90` and, since 2022-07-14, `propag/force_model.f90`.
+The TT-TDB term the harness applies to OrbFit's epoch is therefore correct, not a bias; OrbFit's own
+one-term series differs from SOFA by tens of microseconds (not measured here).
+
+Kernel tests (owner's ruling 2026-12-16): the tests that build an engine context or read the kernel set sit
+behind the cargo feature `kernel-tests` (never `#[ignore]`, never skipped). `rust.yml` holds no `id-token` and
+no kernel set and runs `cargo test` without the feature, so every PR runs every test that needs no kernels;
+the kernel tests run in validation runs (the `prep` job of `validation.yml`, `cargo test --features
+kernel-tests` with `EMPYREAN_OFFLINE=1`), NOT on every PR. A kernel test that is not behind the feature fails
+`cargo test` in `rust.yml` by name (no kernel set there). Guards: `scripts/tests/test_kernel_tests_feature.py`
+(scan: every test that builds a context or reads the kernels is gated; no `#[ignore]`) and
+`test_rust_ci_holds_no_token_and_no_kernel_set_and_prep_runs_the_kernel_tests`.

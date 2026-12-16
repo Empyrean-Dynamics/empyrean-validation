@@ -62,7 +62,12 @@ pub struct WindowsOptions {
 
 /// Generate the manifest from `fixtures_dir` (+ sibling `manifest.json` for
 /// the snapshot id) and write it to `output`.
-pub fn run(fixtures_dir: &Path, output: &Path, opts: &WindowsOptions) -> Result<(), String> {
+pub fn run(
+    fixtures_dir: &Path,
+    output: &Path,
+    opts: &WindowsOptions,
+    engine: &dyn crate::adapter::Engine,
+) -> Result<(), String> {
     if opts.bundle_nights == 0 {
         return Err("bundle_nights must be >= 1".into());
     }
@@ -92,6 +97,7 @@ pub fn run(fixtures_dir: &Path, output: &Path, opts: &WindowsOptions) -> Result<
             raw,
             opts,
             &debias,
+            engine,
         )
         .map_err(|e| format!("{}: {e}", obj.name))?;
         eprintln!(
@@ -192,42 +198,8 @@ fn resolve_fixture(
 }
 
 // ---------------------------------------------------------------------------
-// Time: ISO-8601 UTC → MJD, and UTC → TT via the IERS leap-second table.
+// Time: ISO-8601 UTC → MJD. TT and TDB are the engine's (no table, no series here).
 // ---------------------------------------------------------------------------
-
-/// `(first MJD UTC of validity, TAI − UTC seconds)` — the IERS leap-second
-/// table from the start of the modern (integer-offset) era. Provenance:
-/// IERS Bulletin C; no leap second has been announced since 2017-01-01.
-const LEAP_SECONDS: [(i64, f64); 28] = [
-    (41317, 10.0), // 1972-01-01
-    (41499, 11.0), // 1972-07-01
-    (41683, 12.0), // 1973-01-01
-    (42048, 13.0), // 1974-01-01
-    (42413, 14.0), // 1975-01-01
-    (42778, 15.0), // 1976-01-01
-    (43144, 16.0), // 1977-01-01
-    (43509, 17.0), // 1978-01-01
-    (43874, 18.0), // 1979-01-01
-    (44239, 19.0), // 1980-01-01
-    (44786, 20.0), // 1981-07-01
-    (45151, 21.0), // 1982-07-01
-    (45516, 22.0), // 1983-07-01
-    (46247, 23.0), // 1985-07-01
-    (47161, 24.0), // 1988-01-01
-    (47892, 25.0), // 1990-01-01
-    (48257, 26.0), // 1991-01-01
-    (48804, 27.0), // 1992-07-01
-    (49169, 28.0), // 1993-07-01
-    (49534, 29.0), // 1994-07-01
-    (50083, 30.0), // 1996-01-01
-    (50630, 31.0), // 1997-07-01
-    (51179, 32.0), // 1999-01-01
-    (53736, 33.0), // 2006-01-01
-    (54832, 34.0), // 2009-01-01
-    (56109, 35.0), // 2012-07-01
-    (57204, 36.0), // 2015-07-01
-    (57754, 37.0), // 2017-01-01
-];
 
 /// Days from 1970-01-01 for a proleptic-Gregorian civil date
 /// (Howard Hinnant's `days_from_civil`).
@@ -291,24 +263,16 @@ pub fn iso_to_mjd_utc(s: &str) -> Result<f64, String> {
     Ok(mjd_day as f64 + (f64::from(hh) * 3600.0 + f64::from(mi) * 60.0 + ss) / 86_400.0)
 }
 
-/// TT − UTC in seconds at a UTC MJD (TAI − UTC from the leap table, plus
-/// the fixed TT − TAI = 32.184 s). Errors before the 1972 integer era —
-/// the fixtures' earliest rows are 1972.
-pub fn tt_minus_utc_seconds(mjd_utc: f64) -> Result<f64, String> {
-    let day = mjd_utc.floor() as i64;
-    if day < LEAP_SECONDS[0].0 {
-        return Err(format!(
-            "MJD {day} predates the 1972 leap-second era; the manifest generator does not \
-             model rubber-band UTC"
-        ));
-    }
-    let tai_utc = LEAP_SECONDS
-        .iter()
-        .rev()
-        .find(|(from, _)| day >= *from)
-        .map(|(_, s)| *s)
-        .unwrap();
-    Ok(tai_utc + 32.184)
+/// TT and TDB as MJDs for a UTC MJD, both from the engine: TDB by its UTC-TDB conversion and TT
+/// by its TDB-TT term (`Engine::tdb_minus_tt_seconds`, from the engine's own TAI offset). Without an
+/// engine (the no-default-features build) this is an error by name, never a table or a series.
+pub fn tt_tdb_of_utc(
+    engine: &dyn crate::adapter::Engine,
+    mjd_utc: f64,
+) -> Result<(f64, f64), String> {
+    let tdb = engine.mjd_tdb_of_utc(mjd_utc)?;
+    let tt = engine.mjd_tt_of_tdb(tdb)?;
+    Ok((tt, tdb))
 }
 
 /// Format an MJD UTC instant as ISO-8601 with millisecond precision.
@@ -436,6 +400,7 @@ fn build_object(
     mut raw: Vec<RawObs>,
     opts: &WindowsOptions,
     debias: &Option<DebiasTable>,
+    engine: &dyn crate::adapter::Engine,
 ) -> Result<ObjectWindows, String> {
     raw.sort_by(|a, b| a.mjd_utc.partial_cmp(&b.mjd_utc).unwrap());
     let n_obs_total = raw.len() as u32;
@@ -460,6 +425,14 @@ fn build_object(
             format!("{}#{}", r.obs_time, occ)
         };
         let sigma = pinned_scoring_sigma(&r.stn, r.rms_ra, r.rms_dec, r.rms_corr);
+        // The instant as a Julian date in each scale a tool takes, converted once, here.
+        // TT and TDB are both the engine's.
+        let (mjd_tt, mjd_tdb) = tt_tdb_of_utc(engine, r.mjd_utc)?;
+        let (jd_utc, jd_tt, jd_tdb) = (
+            r.mjd_utc + 2_400_000.5,
+            mjd_tt + 2_400_000.5,
+            mjd_tdb + 2_400_000.5,
+        );
         let (debias_dra, debias_ddec) = match debias {
             Some(table) => match table.correction(r.ra_deg, r.dec_deg, r.mjd_utc, &r.ast_cat) {
                 Some(c) => (Some(c.dra_arcsec), Some(c.ddec_arcsec)),
@@ -472,6 +445,9 @@ fn build_object(
             obs_time: r.obs_time.clone(),
             key_hash: obs_key_hash(&r.stn, &hashed_time, &r.ra_raw, &r.dec_raw),
             mjd_utc: r.mjd_utc,
+            jd_utc,
+            jd_tt,
+            jd_tdb,
             night: r.mjd_utc.floor() as i64,
             ra_deg: r.ra_deg,
             dec_deg: r.dec_deg,
@@ -549,7 +525,7 @@ fn build_object(
     };
 
     if nights.len() < SEED_MIN_NIGHTS {
-        return build_intra_night(ow, &included, opts);
+        return build_intra_night(ow, &included, opts, engine);
     }
 
     // Seed: the smallest leading prefix of nights with >= SEED_MIN_NIGHTS
@@ -596,6 +572,7 @@ fn build_object(
             cut_night,
             cut_mjd_utc,
             false,
+            engine,
         )?;
         windows.push(spec);
     }
@@ -613,6 +590,7 @@ fn build_intra_night(
     mut ow: ObjectWindows,
     included: &[usize],
     _opts: &WindowsOptions,
+    engine: &dyn crate::adapter::Engine,
 ) -> Result<ObjectWindows, String> {
     let gap = INTRA_NIGHT_GAP_HOURS / 24.0;
     let mut cuts: Vec<f64> = Vec::new();
@@ -646,6 +624,7 @@ fn build_intra_night(
             cut.floor() as i64,
             cut,
             true,
+            engine,
         )?;
         windows.push(spec);
     }
@@ -741,6 +720,7 @@ fn build_window_spec(
     cut_night: i64,
     cut_mjd_utc: f64,
     intra_night: bool,
+    engine: &dyn crate::adapter::Engine,
 ) -> Result<WindowSpec, String> {
     let fit: Vec<usize> = included
         .iter()
@@ -751,7 +731,7 @@ fn build_window_spec(
         return Err("empty fit window".into());
     };
     let last_fit_mjd = observations[last_fit].mjd_utc;
-    let tt_offset = tt_minus_utc_seconds(cut_mjd_utc)? / 86_400.0;
+    let (cut_tt, cut_tdb) = tt_tdb_of_utc(engine, cut_mjd_utc)?;
 
     let mut targets: Vec<TargetSpec> = Vec::new();
     let mut used_nights: Vec<i64> = Vec::new();
@@ -810,11 +790,9 @@ fn build_window_spec(
         index,
         cut_night,
         cut_utc: mjd_utc_to_iso(cut_mjd_utc),
-        cut_mjd_tt: cut_mjd_utc + tt_offset,
-        // TDB − TT <= 1.7 ms — far inside the 120-s cut clearance, so the
-        // manifest carries TDB = TT by construction (documented
-        // approximation; the clearance rule is what makes it safe).
-        cut_mjd_tdb: cut_mjd_utc + tt_offset,
+        cut_mjd_utc,
+        cut_mjd_tt: cut_tt,
+        cut_mjd_tdb: cut_tdb,
         intra_night,
         profiles: vec![profiles::FULL.to_string()],
         n_obs_fit: fit.len() as u32,
@@ -879,6 +857,27 @@ fn assign_profiles(
 
 #[cfg(test)]
 mod tests {
+    /// Test double for the engine's UTC-TDB: a fixed 69.184 s offset (2017-2026 era). It exercises
+    /// the manifest's plumbing only; the real conversion is the engine's and is tested in
+    /// `convert` and `adapter`.
+    struct StubEngine;
+    impl crate::adapter::Engine for StubEngine {
+        fn move_state(
+            &self,
+            _: f64,
+            _: [f64; 6],
+            _: (crate::jpl_fit::FitFrame, crate::jpl_fit::FitOrigin),
+            _: (crate::jpl_fit::FitFrame, crate::jpl_fit::FitOrigin),
+        ) -> Result<[f64; 6], String> {
+            Err("not used".into())
+        }
+        fn mjd_utc_of_tdb(&self, m: f64) -> Result<f64, String> {
+            Ok(m - 69.184 / 86_400.0)
+        }
+        fn mjd_tdb_of_utc(&self, m: f64) -> Result<f64, String> {
+            Ok(m + 69.184 / 86_400.0)
+        }
+    }
     use super::*;
 
     const HDR: &str = "permID|provID|trkSub|mode|stn|obsTime|ra|dec|rmsRA|rmsDec|astCat|mag|band";
@@ -924,6 +923,7 @@ mod tests {
                 no_debias: true,
             },
             &None,
+            &StubEngine,
         )
         .unwrap()
     }
@@ -943,13 +943,50 @@ mod tests {
         }
     }
 
+    /// No engine, no TT: the no-default-features build refuses by name, never a table or series.
     #[test]
-    fn tt_offset_pins() {
-        // 2026: TAI−UTC = 37 s → TT−UTC = 69.184 s.
-        assert!((tt_minus_utc_seconds(61_000.0).unwrap() - 69.184).abs() < 1e-9);
-        // 1972: TAI−UTC = 10 s → 42.184 s.
-        assert!((tt_minus_utc_seconds(41_320.0).unwrap() - 42.184).abs() < 1e-9);
-        assert!(tt_minus_utc_seconds(41_000.0).is_err());
+    fn without_an_engine_tt_is_refused_by_name() {
+        let e = tt_tdb_of_utc(&crate::adapter::NoEngine, 61_000.0).unwrap_err();
+        assert!(e.contains("engine"), "{e}");
+    }
+
+    /// With the stub (a fixed 69.184 s TDB-UTC), TT is TDB - 0 and the cut carries both.
+    #[test]
+    fn tt_and_tdb_of_utc_come_from_the_engine() {
+        let (tt, tdb) = tt_tdb_of_utc(&StubEngine, 61_000.0).unwrap();
+        assert!((tdb - 61_000.0 - 69.184 / 86_400.0).abs() < 1e-10);
+        assert!((tt - tdb).abs() < 1e-10);
+    }
+
+    /// A leap-second day, against the real engine: a window cut at 0h TDB on MJD 57754 (the day
+    /// after the 2016-12-31 leap second, TAI-UTC 37 s) has its TT and its UTC from the engine.
+    /// 0h TDB falls 68 s before the leap second, so TAI-UTC is 36 s there and TT-UTC is 68.184 s
+    /// (the case a table keyed on the UTC date gets wrong by a second). The pinned values are
+    /// written in the test, from `erfa.dtdb(2457754.5, 0, 0.5, 0, 0, 0)` = -4.9520e-5 s.
+    #[cfg(feature = "kernel-tests")]
+    #[test]
+    fn a_window_cut_at_0h_tdb_on_a_leap_second_day_is_the_engines() {
+        use crate::adapter::Engine as _;
+        assert_eq!(std::env::var("EMPYREAN_OFFLINE").as_deref(), Ok("1"));
+        let ctx = empyrean::Context::from_data_dir_with(
+            None,
+            empyrean::DataDirOptions {
+                refresh: false,
+                ..empyrean::DataDirOptions::default()
+            },
+        )
+        .expect("the registered kernel set");
+        let e = crate::adapter::ContextEngine(&ctx);
+        let cut_tdb = 57_754.0_f64;
+        let utc = e.mjd_utc_of_tdb(cut_tdb).unwrap();
+        let (tt, tdb) = tt_tdb_of_utc(&e, utc).unwrap();
+        // The cut's UTC, taken back to TDB and TT by the same path, is the instant asked for.
+        assert!((tdb - cut_tdb).abs() * 86_400.0 < 2.0e-6, "{tdb}");
+        let term = (tdb - tt) * 86_400.0;
+        assert!((term - (-4.9520e-5)).abs() < 3.0e-6, "{term}");
+        // TAI - UTC is 36 s here (before the leap second): TT - UTC = 68.184 s exactly.
+        let tt_minus_utc = (tt - utc) * 86_400.0;
+        assert!((tt_minus_utc - 68.184).abs() < 3.0e-6, "{tt_minus_utc}");
     }
 
     #[test]
@@ -1105,6 +1142,7 @@ mod tests {
                 no_debias: true,
             },
             &None,
+            &StubEngine,
         )
         .unwrap();
         assert_eq!(ow.n_excluded_space_based, 1);
@@ -1152,6 +1190,7 @@ mod tests {
                 no_debias: true,
             },
             &None,
+            &StubEngine,
         )
         .unwrap();
         assert!(ow.eligible);
@@ -1196,6 +1235,7 @@ mod tests {
                 no_debias: true,
             },
             &None,
+            &StubEngine,
         )
         .unwrap();
         let mut hashes: Vec<u64> = ow.observations.iter().map(|o| o.key_hash).collect();
@@ -1240,7 +1280,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the real fixture snapshot on disk (make fixtures)"]
+    // Needs the pinned fixture snapshot on disk (`make fixtures`): it fails by name without it.
     fn real_fixture_inventory() {
         let fixtures = Path::new("fixtures/psv");
         let out = std::env::temp_dir().join("covreal_windows_test.json");
@@ -1252,6 +1292,7 @@ mod tests {
                 debias_dir: None,
                 no_debias: true,
             },
+            &StubEngine,
         )
         .unwrap();
         let m: WindowManifest =

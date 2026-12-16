@@ -8,12 +8,15 @@ renderer alongside ASSIST, find_orb, kete, and jorbit.
 
 Schema mirrors the ValidationResult shape used by every other channel.
 oorb-specific fields:
-    oorb_pos_au             — propagated Cartesian state at t_mjd_tdb
-    oorb_vs_horizons_km     — |oorb_pos - ref_pos| (propagation rows)
-    oorb_separation_arcsec  — angular separation vs Horizons (eph rows)
-    oorb_d_ra_arcsec        — dRA·cos(Dec) vs Horizons (eph rows)
-    oorb_d_dec_arcsec       — dDec vs Horizons (eph rows)
-    oorb_d_rho_km           — range diff vs Horizons (eph rows)
+    oorb_native             — oorb's propagated state as oorb wrote it (heliocentric,
+                              ecliptic J2000, au, epoch MJD TT), with its labels
+                              (propagation rows)
+    oorb_native_sky         — oorb's RA/Dec (degrees, equatorial J2000) and range (au)
+                              (ephemeris rows)
+    The runner converts nothing and compares nothing with Horizons: the plan row
+    carries oorb's input already prepared by the harness (heliocentric equatorial,
+    epochs in TT and UTC), and the harness converts the native result with empyrean
+    and derives every difference.
     oorb_time_ms            — wall-clock per row
 
 OD rows are skipped — oorb's orbit-fitting workflow (Ranging / LSL) is a
@@ -41,9 +44,9 @@ force model, so each of its rows is a named unsupported row carrying the reason
 in `oorb_unsupported` and is never run: the rule the adam-core and layup runners
 follow, and no row runs a different force model.
 OpenOrb models no non-gravitational acceleration; rows whose plan carries
-A1/A2/A3 say so. OpenOrb works in heliocentric coordinates; the
-Sun's barycentric state at each epoch comes from the folder's de440.bsp
-through the shared helper `runners/sunstate`, never from the plan.
+A1/A2/A3 say so. OpenOrb works in heliocentric coordinates and
+epochs in TT: the plan row's `tool_inputs["oorb"]` is the catalog state already made
+heliocentric by empyrean, with the epochs in TT and UTC; the runner passes it through.
 """
 
 from __future__ import annotations
@@ -62,13 +65,11 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # runners/ -> sunstate
-from sunstate.de440_sun import SpkError, SunEphemeris  # noqa: E402
-
-_AU_KM = 149_597_870.700
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "toolinputs"))
+import tool_inputs  # noqa: E402
 
 # Every file oorb opens from OORB_DATA, as the oorb/ folder of the third-party
-# tool set names it. de440.bsp in the same folder feeds the Sun-state helper.
+# tool set names it.
 OORB_DATA_FILES = (
     "de440.dat",
     "OBSCODE.dat",
@@ -130,50 +131,6 @@ def self_perturbers(objects, fixtures_dir: Path, data_dir: Path) -> set[str]:
     return {o for o in objects if fixture_number(fixtures_dir, o) in perturbers}
 
 
-# Obliquity at J2000.0 (IAU 1976), used to rotate oorb's ecliptic-J2000
-# Cartesian output back to ICRF / equatorial-J2000 to match empyrean.
-# `oorb --task=propagation` writes ecliptic vectors regardless of the
-# input frame, so we always have to undo the rotation on the way out.
-_J2000_OBL_RAD = math.radians(23.439_291_111_111_11)
-_COS_OBL = math.cos(_J2000_OBL_RAD)
-_SIN_OBL = math.sin(_J2000_OBL_RAD)
-
-
-def _ecl_to_eq(v: tuple[float, float, float]) -> list[float]:
-    """Rotate a 3-vector from ecliptic-J2000 to equatorial-J2000 (≈ICRF)."""
-    x, y, z = v
-    return [x, _COS_OBL * y - _SIN_OBL * z, _SIN_OBL * y + _COS_OBL * z]
-
-
-# TAI−UTC (leap seconds) at the MJD thresholds covering the validation
-# epoch range (2011–2041). TT−UTC = (TAI−UTC) + 32.184 s. No leap second
-# has been announced since 2017; future epochs assume 37 s — if one is
-# ever added, far-future rows pick up a ~1 s timing offset (≈ tens of km
-# for fast NEOs) until this table is extended.
-_LEAP_TABLE = [(57754, 37.0), (57204, 36.0), (56109, 35.0), (54832, 34.0)]
-
-
-def _tt_minus_utc_s(mjd: float) -> float:
-    for thresh, tai_utc in _LEAP_TABLE:
-        if mjd >= thresh:
-            return tai_utc + 32.184
-    return _LEAP_TABLE[-1][1] + 32.184
-
-
-def _angular_sep_arcsec(ra1: float, dec1: float, ra2: float, dec2: float) -> float:
-    """Vincenty great-circle separation (radians → arcsec)."""
-    cos_d1 = math.cos(dec1)
-    cos_d2 = math.cos(dec2)
-    sin_d1 = math.sin(dec1)
-    sin_d2 = math.sin(dec2)
-    dra = ra2 - ra1
-    n1 = cos_d2 * math.sin(dra)
-    n2 = cos_d1 * sin_d2 - sin_d1 * cos_d2 * math.cos(dra)
-    num = math.sqrt(n1 * n1 + n2 * n2)
-    den = sin_d1 * sin_d2 + cos_d1 * cos_d2 * math.cos(dra)
-    return math.degrees(math.atan2(num, den)) * 3600.0
-
-
 # ── oorb .des file format ────────────────────────────────────────
 # oorb dispatches between two input parsers based on the file
 # extension: `.orb` triggers `readOpenOrbOrbitFile` (a fixed-width
@@ -188,10 +145,8 @@ def _angular_sep_arcsec(ra1: float, dec1: float, ra2: float, dec2: float) -> flo
 #   <id> CAREQ <x> <y> <z> <vx> <vy> <vz> <H> <mjd_tt> 1 6 -1.0 OPENORB
 #
 # `CAREQ` = equatorial Cartesian (matches empyrean's ICRF input),
-# `CAR` would be ecliptic. The epoch is interpreted as MJD **TT**, not
-# TDB — passing TDB-as-TT introduces a ≤1.6 ms periodic offset which
-# is well below the cross-tool agreement we expect (~10⁻¹ km), so we
-# accept the difference rather than convert.
+# `CAR` would be ecliptic. The epoch is interpreted as MJD **TT**: empyrean prepares it in TT
+# (the harness's adapter for oorb), so nothing is converted or approximated here.
 _DES_HEADER = (
     "!!OID FORMAT x y z xdot ydot zdot H t_0 INDEX N_PAR MOID COMPCODE\n"
 )
@@ -216,7 +171,7 @@ def _write_des_file(
     path.write_text(_DES_HEADER + line)
 
 
-def _parse_propagated_state(path: Path) -> tuple[float, float, float, float, float, float]:
+def _parse_propagated_state(path: Path) -> tuple[float, float, float, float, float, float, float]:
     """Parse a single Cartesian orbit row out of oorb's propagation output.
 
     Output layout (4 header lines + 1+ data lines):
@@ -237,6 +192,7 @@ def _parse_propagated_state(path: Path) -> tuple[float, float, float, float, flo
         if len(parts) < 7:
             continue
         try:
+            # The seventh value is oorb's own output epoch, MJD TT (column 8).
             return (
                 float(parts[1]),
                 float(parts[2]),
@@ -244,6 +200,7 @@ def _parse_propagated_state(path: Path) -> tuple[float, float, float, float, flo
                 float(parts[4]),
                 float(parts[5]),
                 float(parts[6]),
+                float(parts[7]) if len(parts) > 7 else float("nan"),
             )
         except ValueError:
             continue
@@ -279,7 +236,8 @@ def _parse_eph_basic(text: str) -> dict:
         except ValueError:
             continue
         if 0.0 <= ra_deg <= 360.0 and -90.0 <= dec_deg <= 90.0 and rho_au > 0.0:
-            return {"ra_deg": ra_deg, "dec_deg": dec_deg, "rho_au": rho_au}
+            # The epoch oorb printed for this row (column 3, MJD UTC, 10 decimals), as printed.
+            return {"ra_deg": ra_deg, "dec_deg": dec_deg, "rho_au": rho_au, "mjd_utc": float(parts[2])}
     raise ValueError("no ephemeris row recognized")
 
 
@@ -297,38 +255,29 @@ def _run_oorb(
     return proc.stdout, proc.stderr, proc.returncode
 
 
-def _heliocentric_ic(row: dict, sun: SunEphemeris) -> tuple | None:
-    """Convert the plan's SSB-centered IC to heliocentric for oorb.
-
-    OpenOrb's Cartesian orbit convention is HELIOCENTRIC (center 11 — the
-    CAREQ .des variant carries no center override), while the plan's
-    `ic_pos_au`/`ic_vel_au_d` are SSB-centered. Feeding SSB coordinates in
-    unconverted biases the initial state by the Sun's barycentric offset
-    (~1e6 km) and — worse — its ~12 m/s barycentric velocity, a
-    semi-major-axis error worth ~1e6 km/yr of along-track drift. The Sun's
-    state at the IC epoch comes from the registered DE440.
-    """
-    ic_pos = row.get("ic_pos_au")
-    ic_vel = row.get("ic_vel_au_d")
-    if ic_pos is None or ic_vel is None:
+def _oorb_input(row: dict) -> dict | None:
+    """The input the harness prepared for oorb: the catalog state heliocentric, equatorial
+    (CAREQ), au and au/day, with the IC and target epochs as MJD in TT and the target
+    as MJD in UTC. None when the plan row carries none (no initial condition)."""
+    inp = (row.get("tool_inputs") or {}).get("oorb")
+    if inp is None:
         return None
-    sun_pos, sun_vel = sun.state(row["epoch_mjd_tdb"] + 2_400_000.5)
-    helio_pos = [ic_pos[i] - sun_pos[i] for i in range(3)]
-    helio_vel = [ic_vel[i] - sun_vel[i] for i in range(3)]
-    return helio_pos, helio_vel
+    want = {"frame": "icrf", "origin": "sun", "time_scale": "tt", "distance_unit": "au"}
+    got = {k: inp.get(k) for k in want}
+    if got != want:
+        raise ValueError(f"the plan row's oorb input is not heliocentric equatorial au in TT: {got}")
+    return inp
 
 
-def _propagate(row: dict, oorb_bin: Path, env: dict[str, str], sun: SunEphemeris) -> dict | None:
-    helio = _heliocentric_ic(row, sun)
-    if helio is None:
+def _propagate(row: dict, oorb_bin: Path, env: dict[str, str]) -> dict | None:
+    inp = _oorb_input(row)
+    if inp is None:
         return None
-    ic_pos, ic_vel = helio
-    sun_t, _ = sun.state(row["t_mjd_tdb"] + 2_400_000.5)
 
     with tempfile.TemporaryDirectory(prefix="oorb_run_") as td:
         in_path = Path(td) / "in.des"
         out_path = Path(td) / "out.des"
-        _write_des_file(in_path, row["object"], row["epoch_mjd_tdb"], ic_pos, ic_vel)
+        _write_des_file(in_path, row["object"], inp["epoch_mjd"], inp["pos"], inp["vel"])
 
         t0 = time.perf_counter()
         out, err, rc = _run_oorb(
@@ -337,7 +286,7 @@ def _propagate(row: dict, oorb_bin: Path, env: dict[str, str], sun: SunEphemeris
                 "--task=propagation",
                 f"--orb-in={in_path}",
                 f"--orb-out={out_path}",
-                f"--epoch-mjd-tt={row['t_mjd_tdb']:.10f}",
+                f"--epoch-mjd-tt={inp['target_mjd']:.10f}",
             ],
             env,
         )
@@ -350,7 +299,7 @@ def _propagate(row: dict, oorb_bin: Path, env: dict[str, str], sun: SunEphemeris
             )
             return None
         try:
-            x_e, y_e, z_e, _, _, _ = _parse_propagated_state(out_path)
+            x_e, y_e, z_e, _, _, _, out_mjd_tt = _parse_propagated_state(out_path)
         except Exception as e:  # noqa: BLE001
             print(
                 f"  {row['object']} dt={row.get('dt_days', 0):+.0f} parse FAIL: {e}",
@@ -358,27 +307,30 @@ def _propagate(row: dict, oorb_bin: Path, env: dict[str, str], sun: SunEphemeris
             )
             return None
 
-    # Rotate ecliptic-J2000 → equatorial-J2000 to match empyrean's frame,
-    # then recenter heliocentric → SSB with the Sun's state at the target
-    # epoch from the registered DE440.
-    helio_eq = _ecl_to_eq((x_e, y_e, z_e))
-    pos = [helio_eq[i] + sun_t[i] for i in range(3)]
-    res: dict = {"oorb_pos_au": pos, "oorb_time_ms": ms}
-    ref = row.get("ref_pos_au")
-    if ref is not None:
-        d = math.sqrt(sum((pos[i] - ref[i]) ** 2 for i in range(3)))
-        res["oorb_vs_horizons_km"] = d * _AU_KM
-    return res
+    # What oorb wrote, labelled: heliocentric, ecliptic J2000, au, at the MJD TT it was
+    # asked for. The harness rotates it, moves it to the barycentre and compares it.
+    return {
+        "oorb_native": {
+            "frame": "ecliptic_j2000",
+            "origin": "sun",
+            "time_scale": "tt",
+            "distance_unit": "au",
+            # The epoch oorb wrote, never the one asked for: the harness refuses a result whose own
+            # epoch is not the reference epoch.
+            "epoch_mjd": out_mjd_tt,
+            "pos": [x_e, y_e, z_e],
+        },
+        "oorb_time_ms": ms,
+    }
 
 
-def _ephemeris(row: dict, oorb_bin: Path, env: dict[str, str], sun: SunEphemeris) -> dict | None:
+def _ephemeris(row: dict, oorb_bin: Path, env: dict[str, str]) -> dict | None:
     obs_code = row.get("observer")
     if not obs_code:
         return None
-    helio = _heliocentric_ic(row, sun)
-    if helio is None:
+    inp = _oorb_input(row)
+    if inp is None:
         return None
-    ic_pos, ic_vel = helio
 
     with tempfile.TemporaryDirectory(prefix="oorb_eph_") as td:
         # The .des extension matters: oorb picks its input parser from the
@@ -386,11 +338,11 @@ def _ephemeris(row: dict, oorb_bin: Path, env: dict[str, str], sun: SunEphemeris
         # OpenOrb-format reader, which silently parses zero orbits out of a
         # DES-format file. The ephemeris task takes --start-mjd-utc (its
         # only epoch option — unknown flags like --epoch-mjd-tdb are
-        # silently ignored, yielding an empty ephemeris), so convert the
-        # plan's TDB epoch with the leap-second table (TDB≈TT to <2 ms).
+        # silently ignored, yielding an empty ephemeris); the plan row's input
+        # carries the target as an MJD in UTC, converted by empyrean.
         in_path = Path(td) / "in.des"
-        _write_des_file(in_path, row["object"], row["epoch_mjd_tdb"], ic_pos, ic_vel)
-        t_utc = row["t_mjd_tdb"] - _tt_minus_utc_s(row["t_mjd_tdb"]) / 86400.0
+        _write_des_file(in_path, row["object"], inp["epoch_mjd"], inp["pos"], inp["vel"])
+        t_utc = inp["target_mjd_utc"]
         t0 = time.perf_counter()
         out, err, rc = _run_oorb(
             oorb_bin,
@@ -419,84 +371,40 @@ def _ephemeris(row: dict, oorb_bin: Path, env: dict[str, str], sun: SunEphemeris
         )
         return None
 
-    ra_rad = math.radians(eph["ra_deg"])
-    dec_rad = math.radians(eph["dec_deg"])
-    rho_au = eph["rho_au"]
-
-    res: dict = {"oorb_time_ms": ms}
-    ref_ra = row.get("ref_ra_rad")
-    ref_dec = row.get("ref_dec_rad")
-    if ref_ra is not None and ref_dec is not None:
-        sep = _angular_sep_arcsec(ra_rad, dec_rad, ref_ra, ref_dec)
-        res["oorb_separation_arcsec"] = sep
-        res["oorb_d_ra_arcsec"] = (
-            math.degrees((ra_rad - ref_ra) * math.cos(dec_rad)) * 3600.0
-        )
-        res["oorb_d_dec_arcsec"] = math.degrees(dec_rad - ref_dec) * 3600.0
-    ref_rho = row.get("ref_rho_au")
-    if ref_rho is not None:
-        res["oorb_d_rho_km"] = (rho_au - ref_rho) * _AU_KM
-    return res
+    # oorb's own RA/Dec in degrees (equatorial J2000) and its range in au.
+    return {
+        "oorb_time_ms": ms,
+        "oorb_native_sky": {
+            "frame": "icrf",
+            "angle_unit": "deg",
+            "ra": eph["ra_deg"],
+            "dec": eph["dec_deg"],
+            "range": eph["rho_au"],
+            "range_unit": "au",
+            # The epoch oorb printed for the row (MJD UTC), never the one asked for.
+            "epoch_mjd": eph["mjd_utc"],
+            "time_scale": "utc",
+        },
+    }
 
 
 def _executive_summary(rows: list[dict]) -> str:
     prop = [
-        r
-        for r in rows
-        if r["test_type"] == "propagation"
-        and r.get("oorb_vs_horizons_km") is not None
+        r for r in rows if r["test_type"] == "propagation" and r.get("oorb_native") is not None
     ]
     eph = [
-        r
-        for r in rows
-        if r["test_type"] == "ephemeris"
-        and r.get("oorb_separation_arcsec") is not None
+        r for r in rows if r["test_type"] == "ephemeris" and r.get("oorb_native_sky") is not None
     ]
-
-    def km_pct(arr: list[float], p: float) -> str:
-        if not arr:
-            return "—"
-        s = sorted(arr)
-        v = s[min(len(s) - 1, int(len(s) * p))]
-        if v < 1e-3:
-            return f"{v * 1e6:.2f} mm"
-        if v < 1.0:
-            return f"{v * 1e3:.2f} m"
-        if v < 1000.0:
-            return f"{v:.2f} km"
-        return f"{v:.0f} km"
-
-    def asec_pct(arr: list[float], p: float) -> str:
-        if not arr:
-            return "—"
-        s = sorted(arr)
-        v = s[min(len(s) - 1, int(len(s) * p))]
-        if abs(v) < 1e-3:
-            return f"{v * 1e6:.2f} µas"
-        if abs(v) < 1.0:
-            return f"{v * 1e3:.2f} mas"
-        return f"{v:.2f}″"
-
     lines = []
     lines.append("\n──── oorb external-reference summary ───────────────────")
     lines.append(f"  Total rows: {len(rows)}")
-    lines.append(f"  Propagation rows compared: {len(prop)}")
-    if prop:
-        vals = [r["oorb_vs_horizons_km"] for r in prop]
+    lines.append(f"  Propagation rows run: {len(prop)} (compared with Horizons by the harness)")
+    times = [r["oorb_time_ms"] for r in prop if r.get("oorb_time_ms")]
+    if times:
         lines.append(
-            f"    |oorb - Horizons|   p50={km_pct(vals, 0.5)}   p95={km_pct(vals, 0.95)}   max={km_pct(vals, 1.0)}"
+            f"    Wall clock          p50={statistics.median(times):.1f} ms   max={max(times):.0f} ms"
         )
-        times = [r["oorb_time_ms"] for r in prop if r.get("oorb_time_ms")]
-        if times:
-            lines.append(
-                f"    Wall clock          p50={statistics.median(times):.1f} ms   max={max(times):.0f} ms"
-            )
-    lines.append(f"  Ephemeris rows compared: {len(eph)}")
-    if eph:
-        sep = [r["oorb_separation_arcsec"] for r in eph]
-        lines.append(
-            f"    Angular sep         p50={asec_pct(sep, 0.5)}   p95={asec_pct(sep, 0.95)}   max={asec_pct(sep, 1.0)}"
-        )
+    lines.append(f"  Ephemeris rows run: {len(eph)} (compared with Horizons by the harness)")
     lines.append("─" * 56)
     return "\n".join(lines)
 
@@ -513,8 +421,8 @@ OORB_SETTINGS = {
     "non_grav": NONGRAV_NOTE,
     "relativity": "on (as shipped)",
     "planetary_ephemeris": "de440.dat from the oorb/ folder",
-    "frame": "plan SSB states made heliocentric with the Sun from the oorb/ "
-    "folder's de440.bsp, and back",
+    "frame": "the catalog state made heliocentric (equatorial, epochs in TT) by empyrean "
+    "before the run; oorb's ecliptic heliocentric result converted back by empyrean",
     "uncertainty": "state only (covariance rows are not replayed)",
 }
 
@@ -610,6 +518,13 @@ def main() -> int:
         help="ADES PSV fixtures: each object's permID says whether it is itself a BC430 perturber",
     )
     p.add_argument(
+        "--tool-inputs",
+        type=Path,
+        required=True,
+        help="the sidecar `empyrean-validation strip-plan` writes beside the plan: the "
+        "catalog state prepared for oorb by empyrean (heliocentric, epochs in TT and UTC)",
+    )
+    p.add_argument(
         "--jobs",
         type=int,
         default=os.cpu_count() or 1,
@@ -619,8 +534,7 @@ def main() -> int:
         "--data-dir",
         type=Path,
         required=True,
-        help="the oorb/ folder of the third-party tool set: every file oorb reads, "
-        "plus de440.bsp for the Sun's barycentric state",
+        help="the oorb/ folder of the third-party tool set: every file oorb reads",
     )
     args = p.parse_args()
 
@@ -631,11 +545,6 @@ def main() -> int:
             f"ERROR: oorb binary or conf not found under {args.prefix}. Run ./setup.sh first.",
             file=sys.stderr,
         )
-        return 1
-    try:
-        sun = SunEphemeris(args.data_dir / "de440.bsp")
-    except SpkError as e:
-        print(f"ERROR: {e}", file=sys.stderr)
         return 1
     work = Path(tempfile.mkdtemp(prefix="oorb_data_"))
     missing = stage_data(args.data_dir, work / "data")
@@ -673,8 +582,13 @@ def main() -> int:
     if not plan:
         print("input plan empty", file=sys.stderr)
         return 1
+    n_inputs = tool_inputs.attach(plan, args.tool_inputs)
 
-    print(f"Loaded {len(plan)} plan rows; running through oorb...", file=sys.stderr)
+    print(
+        f"Loaded {len(plan)} plan rows ({n_inputs} with the harness's prepared oorb input); "
+        "running through oorb...",
+        file=sys.stderr,
+    )
 
     timestamp = datetime.now(timezone.utc).isoformat()
     source_version = _oorb_source_version(oorb_bin)
@@ -724,9 +638,9 @@ def main() -> int:
         r, _new = job
         tt = r.get("test_type")
         if tt == "propagation":
-            return _propagate(r, oorb_bin, env, sun)
+            return _propagate(r, oorb_bin, env)
         if tt == "ephemeris":
-            return _ephemeris(r, oorb_bin, env, sun)
+            return _ephemeris(r, oorb_bin, env)
         return None
 
     with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:

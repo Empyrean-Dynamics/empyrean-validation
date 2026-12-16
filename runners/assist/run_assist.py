@@ -46,7 +46,6 @@ except ImportError:
 
 MJD_TO_JD = 2_400_000.5
 J2000_JD = 2_451_545.0
-AU_KM = 149_597_870.700
 
 
 class WalltimeExceeded(Exception):
@@ -198,108 +197,6 @@ def resolved_config(config, ephem):
         "ias15_adaptive_mode": str(sim.ri_ias15.adaptive_mode),
         "initial_dt": sim.dt,
     }
-
-
-# ── Horizons cache ──────────────────────────────────────
-
-
-class HorizonsCache:
-    """Disk cache for Horizons state vectors.
-
-    Compatible with empyrean's disk-cache format: each entry is a JSON
-    file named by sanitized key, containing {key, response}.
-    """
-
-    def __init__(self, cache_dir: Path):
-        self.cache_dir = cache_dir
-        self.hits = 0
-        self._index: dict[tuple[str, float], tuple[np.ndarray, np.ndarray]] = {}
-
-        if not cache_dir.exists():
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            return
-
-        # Load all cache files and index by (command, epoch_mjd)
-        for path in cache_dir.glob("*.json"):
-            try:
-                data = json.loads(path.read_text())
-                # DiskCache format: {key, response} where response has "result"
-                if "response" in data and "result" in data.get("response", {}):
-                    result_text = data["response"]["result"]
-                    pos, vel = self._parse_vectors(result_text)
-                    # Key format: "command|epoch_mjd"
-                    parts = data["key"].split("|")
-                    if len(parts) == 2:
-                        cmd = parts[0]
-                        epoch = round(float(parts[1]), 6)
-                        self._index[(cmd, epoch)] = (pos, vel)
-                # Legacy format: {command, epoch_mjd, pos, vel}
-                elif "query_type" in data and data.get("query_type") == "vectors":
-                    key = (data["command"], round(data["epoch_mjd"], 6))
-                    self._index[key] = (
-                        np.array(data["pos"]),
-                        np.array(data["vel"]),
-                    )
-            except (json.JSONDecodeError, KeyError, ValueError):
-                continue
-
-        print(f"  Loaded {len(self._index)} cached Horizons vectors")
-
-    @staticmethod
-    def _parse_vectors(result_text: str):
-        """Parse X/Y/Z/VX/VY/VZ from Horizons vector-table text."""
-        in_data = False
-        values = {}
-        for line in result_text.splitlines():
-            if "$$SOE" in line:
-                in_data = True
-                continue
-            if "$$EOE" in line:
-                break
-            if not in_data or not line.strip():
-                continue
-            segments = line.split("=")
-            for i in range(1, len(segments)):
-                key = segments[i - 1].split()[-1] if segments[i - 1].split() else ""
-                val_str = segments[i].split()[0] if segments[i].split() else ""
-                try:
-                    values[key] = float(val_str)
-                except ValueError:
-                    pass
-        pos = np.array([values["X"], values["Y"], values["Z"]])
-        vel = np.array([values["VX"], values["VY"], values["VZ"]])
-        return pos, vel
-
-    def get(self, command: str, epoch_mjd: float):
-        key = (command, round(epoch_mjd, 6))
-        result = self._index.get(key)
-        if result is not None:
-            self.hits += 1
-        return result
-
-
-# ── Horizons state vectors (pinned snapshot, no network) ────
-
-
-def query_horizons(cache: "HorizonsCache", command: str, epoch_mjd: float, object_name: str):
-    """Read a Horizons state vector for `object_name` from the pinned snapshot.
-
-    The snapshot is sealed — the mint is the only workflow that reaches JPL —
-    so there is no fetch path: a cache miss raises :class:`MissingInputError`
-    naming the product, the lookup key (`command|epoch`) and the cache
-    directory, and fails the leg.
-    """
-    cached = cache.get(command, epoch_mjd)
-    if cached is None:
-        raise MissingInputError(
-            missing_input_message(
-                object_name,
-                "Horizons vectors",
-                f"{command}|{epoch_mjd:.8f}",
-                cache.cache_dir,
-            )
-        )
-    return cached
 
 
 # ── ASSIST propagation ──────────────────────────────────
@@ -496,7 +393,10 @@ def propagate_assist(
     # only the propagated state and the timing.
 
     del extras
-    return pos, vel, elapsed_ms, call_ms, stm
+    # The simulation's own clock after the integration, as the days it advanced from its start
+    # (`sim.t - t0_sim`): the plan's epoch plus this is the epoch ASSIST reports for the state,
+    # formed without a round trip through a large f64 Julian date.
+    return pos, vel, elapsed_ms, call_ms, stm, float(sim.t) - t0_sim
 
 
 # ── Object catalog ──────────────────────────────────────
@@ -611,17 +511,6 @@ ALL_OBJECTS = [
 # ── Main ────────────────────────────────────────────────
 
 
-def fmt_km(km):
-    if km < 0.001:
-        return f"{km * 1e6:>8.1f} mm"
-    elif km < 1.0:
-        return f"{km * 1000:>8.1f}  m"
-    elif km < 1000:
-        return f"{km:>8.3f} km"
-    else:
-        return f"{km:>8.1f} km"
-
-
 def main():
     parser = argparse.ArgumentParser(
         description="Run ASSIST propagation from empyrean validation data"
@@ -629,11 +518,6 @@ def main():
     parser.add_argument(
         "validation_json", type=str,
         help="Path to empyrean validation results JSON (from empyrean validate)",
-    )
-    parser.add_argument(
-        "--horizons-cache", type=str, default=None,
-        help="Path to empyrean Horizons cache directory. "
-             "Default: ~/.empyrean/cache/horizons",
     )
     parser.add_argument(
         "--data-dir", type=str, default=None,
@@ -706,13 +590,8 @@ def main():
     # assist_unsupported_reason), never run under another model.
     ephem = assist.Ephem(planets_path=str(planets_path), asteroids_path=str(asteroids_path))
 
-    # Horizons cache (read empyrean's cache directly)
-    cache_dir = Path(args.horizons_cache) if args.horizons_cache else Path.home() / ".empyrean" / "cache" / "horizons_assist"
-    cache = HorizonsCache(cache_dir)
-
     print(f"ASSIST {assist.__version__} + rebound {rebound.__version__}")
     print(f"Data: {data_dir}")
-    print(f"Horizons cache: {cache_dir}")
 
     # Group empyrean results by object to get epoch + dt_days
     from collections import defaultdict
@@ -720,13 +599,24 @@ def main():
         "epoch": None, "population": "", "notes": "", "dt_days": [],
         "a1": 0.0, "a2": 0.0, "a3": 0.0,
         "gr_alpha": None, "gr_r0": None, "gr_m": None, "gr_n": None, "gr_k": None,
-        "unsupported": {},
+        "unsupported": {}, "ic_pos": None, "ic_vel": None,
     })
     for r in emp_results:
         if r.get("test_type") != "propagation":
             continue
         name = r["object"]
         obj_data[name]["epoch"] = r["epoch_mjd_tdb"]
+        # The starting state is the plan row's: JPL's catalog state converted by
+        # empyrean to ICRF about the barycentre, au and au/day, TDB, which is ASSIST's
+        # native frame, origin, unit and time scale. The runner converts nothing and
+        # reads no Horizons vector for it.
+        if r.get("ic_pos_au") is None or r.get("ic_vel_au_d") is None:
+            raise MissingInputError(
+                f"{name}: the plan row carries no starting state (ic_pos_au / ic_vel_au_d); "
+                "ASSIST starts from empyrean's catalog state and never from its own Horizons read"
+            )
+        obj_data[name]["ic_pos"] = np.array(r["ic_pos_au"], dtype=float)
+        obj_data[name]["ic_vel"] = np.array(r["ic_vel_au_d"], dtype=float)
         obj_data[name]["population"] = r["population"]
         obj_data[name]["notes"] = r.get("notes", "")
         obj_data[name]["dt_days"].append(r["dt_days"])
@@ -818,11 +708,8 @@ def main():
         for reason in sorted(set(unsupported.values())):
             print(f"  UNSUPPORTED, not run: {reason}")
 
-        # Initial conditions from the pinned Horizons snapshot, read at the
-        # first horizon ASSIST runs (an object it names unsupported at every
-        # horizon reads nothing). A miss is a gap in the sealed inputs, not a
-        # skip: query_horizons raises and the leg fails, naming the
-        # object/product/key.
+        # Initial conditions: empyrean's catalog state from the plan row (see above); the
+        # runner reads no Horizons vector and compares nothing with one.
         pos0 = vel0 = None
 
         # Non-grav params from empyrean validation results
@@ -853,11 +740,7 @@ def main():
                 unsupported_by_object[name] = unsupported_by_object.get(name, 0) + len(ASSIST_ARMS)
                 continue
             if pos0 is None:
-                pos0, vel0 = query_horizons(cache, obj_def.horizons_command, epoch, name)
-
-            # Horizons reference at target from the pinned snapshot (a miss
-            # raises MissingInputError and fails the leg — never a skip).
-            hor_pos, hor_vel = query_horizons(cache, obj_def.horizons_command, target, name)
+                pos0, vel0 = data["ic_pos"], data["ic_vel"]
 
             # ASSIST propagation over the six arms: three configurations
             # (assist_default / assist_layup / assist_asteroid_institute), each
@@ -891,7 +774,7 @@ def main():
                     ast_pos = ast_vel = None
                     ast_stm = None
                     for _ in range(n_runs):
-                        ast_pos, ast_vel, ms, call_ms, ast_stm = propagate_assist(
+                        ast_pos, ast_vel, ms, call_ms, ast_stm, sim_elapsed_d = propagate_assist(
                             pos0, vel0, epoch, target, ephem,
                             a1=a1, a2=a2, a3=a3,
                             gr_alpha=gr_alpha, gr_nk=gr_nk, gr_nm=gr_nm,
@@ -903,11 +786,8 @@ def main():
 
                     ast_ms = min(ast_times)
                     ast_call_ms = min(ast_call_times)
-                    ast_vs_hor = float(np.linalg.norm(ast_pos - hor_pos) * AU_KM)
 
-                    print(
-                        f"  dt={dt:>+6.0f}d  {arm:<44} a-h={fmt_km(ast_vs_hor)}  {ast_ms:>7.1f}ms"
-                    )
+                    print(f"  dt={dt:>+6.0f}d  {arm:<44} {ast_ms:>7.1f}ms")
 
                     row = {
                         "object": name,
@@ -920,11 +800,20 @@ def main():
                         "propagation_uncertainty": arm,
                         "assist_config": config,
                         "variational": with_stm,
-                        "assist_vs_horizons_km": ast_vs_hor,
                         "assist_time_ms": ast_ms,
                         "assist_call_time_ms": ast_call_ms,
-                        "assist_pos_au": ast_pos.tolist(),
-                        "horizons_pos_au": hor_pos.tolist(),
+                        # What ASSIST returned, labelled: its simulation is barycentric
+                        # (ICRF equatorial), in au, at the target TDB. The harness converts
+                        # and compares it with Horizons.
+                        "assist_native": {
+                            "frame": "icrf",
+                            "origin": "ssb",
+                            "time_scale": "tdb",
+                            "distance_unit": "au",
+                            # The epoch ASSIST reports (its simulation clock), never the one asked for.
+                            "epoch_mjd": epoch + sim_elapsed_d,
+                            "pos": ast_pos.tolist(),
+                        },
                         "has_nongrav": has_ng,
                         "a1": a1,
                         "a2": a2,
@@ -961,11 +850,8 @@ def main():
                         "assist_config": config,
                         "variational": with_stm,
                         "status": "FAIL",
-                        "assist_vs_horizons_km": None,
                         "assist_time_ms": None,
                         "assist_call_time_ms": None,
-                        "assist_pos_au": None,
-                        "horizons_pos_au": hor_pos.tolist(),
                         "has_nongrav": has_ng,
                         "a1": a1,
                         "a2": a2,
@@ -1009,7 +895,6 @@ def main():
     print(f"  {len(results)} test cases")
     for c in ASSIST_CONFIGS:
         print(f"  config {c}: {json.dumps(config_prov[c])}")
-    print(f"  Horizons cache: {cache.hits} hits")
     print(f"  UNSUPPORTED (named, not run): {sum(unsupported_by_object.values())} row(s)")
     for obj, n in unsupported_by_object.items():
         print(f"    {obj:<14} {n} row(s)")

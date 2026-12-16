@@ -16,6 +16,15 @@ Usage:
 Setup:
     ./setup.sh  # builds find_orb from source
 
+Fitted state (`fo_state_vector`, `fo_covariance_6x6`, `fo_epoch_jd_tt`): find_orb's
+own covar.json `state_vect` and `covar`, passed through unconverted: Cartesian,
+HELIOCENTRIC ECLIPTIC J2000, au and au/day, with the covariance in the same
+frame and units, at the epoch `fo_epoch_jd_tt` (JD TT, the covariance epoch, not
+the elements' epoch). Every row that carries the state also carries it stated in
+`fo_state_frame`. The 6-parameter fit carries no non-gravitational terms.
+`fo_residuals`, the per-observation residual table, stays in this file and is
+not copied onto merged rows.
+
 References:
     Based on B612 Asteroid Institute's adam_fo wrapper:
     https://github.com/B612-Asteroid-Institute/adam_fo
@@ -434,6 +443,10 @@ def run_findorb(
 # ── Main ────────────────────────────────────────────────
 
 
+# The frame, origin and units find_orb's covar.json state and covariance are in.
+FO_STATE_FRAME = "ecliptic_j2000/sun"  # the frame and origin, as the harness's contract spells them
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Run find_orb OD on PSV observation files"
@@ -642,6 +655,7 @@ def main() -> int:
             "fo_elements": elements,
             "fo_covariance_6x6": fo_result["covariance_6x6"],
             "fo_state_vector": fo_result["state_vector"],
+            "fo_state_frame": FO_STATE_FRAME,
             "fo_epoch_jd_tt": fo_result["epoch_jd_tt"],
             "fo_rms_residual": fo_result["rms_residual"],
             "fo_weighted_rms_residual": fo_result["weighted_rms_residual"],

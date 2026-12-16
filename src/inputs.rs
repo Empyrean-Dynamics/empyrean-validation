@@ -79,6 +79,54 @@ pub fn cache_file_name(key: &str) -> String {
     format!("{stem}.json")
 }
 
+/// The Julian date of a TDB MJD to 10 decimals, in exact decimal arithmetic on the MJD's shortest
+/// decimal form (half-even at the tenth place), as the mint client writes the observer key: no f64
+/// rounding of `mjd + 2400000.5`, which has only 4.7e-10 d of resolution.
+pub fn jd_key_string(mjd: f64) -> String {
+    let text = format!("{mjd}");
+    let (int_s, frac_s) = text.split_once('.').unwrap_or((text.as_str(), ""));
+    let neg = int_s.starts_with('-');
+    let int: i128 = int_s.trim_start_matches('-').parse().unwrap_or(0);
+    // The fraction as an integer over 10^L (L at least 11 so the half-even rounding sees it).
+    let l = frac_s.len().max(11) as u32;
+    let mut frac: i128 = format!("{frac_s:0<width$}", width = l as usize)
+        .parse()
+        .unwrap_or(0);
+    let scale = 10i128.pow(l);
+    let mut day = int;
+    if neg {
+        // Not used for the catalog's epochs (all positive MJDs); a negative MJD is a bug here.
+        panic!("jd_key_string: negative MJD {mjd}");
+    }
+    frac += scale / 2; // the .5 of the JD - MJD offset
+    day += 2_400_000;
+    if frac >= scale {
+        frac -= scale;
+        day += 1;
+    }
+    // Round the fraction to 10 decimals, half to even.
+    let step = 10i128.pow(l - 10);
+    let (q, r) = (frac / step, frac % step);
+    let half = step / 2;
+    let q = if r > half || (r == half && q % 2 == 1) {
+        q + 1
+    } else {
+        q
+    };
+    let (day, q) = if q >= 10i128.pow(10) {
+        (day + 1, q - 10i128.pow(10))
+    } else {
+        (day, q)
+    };
+    format!("{day}.{q:010}")
+}
+
+/// The snapshot file a Horizons observer-ephemeris entry lives in, from the key the mint client
+/// writes: `<command>|<observer>|<JD TDB, 10 decimals>`.
+pub fn ephemeris_file_name(command: &str, observer: &str, mjd_tdb: f64) -> String {
+    cache_file_name(&format!("{command}|{observer}|{}", jd_key_string(mjd_tdb)))
+}
+
 /// Build the fatal message for a product the pinned snapshot does not carry.
 ///
 /// `cause` is whatever the client reported (an empty result, a query error);
@@ -102,6 +150,39 @@ pub fn missing_input(
 
 #[cfg(test)]
 mod tests {
+    /// The observer entry's file name is the snapshot's own: `101955;` at 1996-01-05 for the
+    /// geocentre is `101955__500_2450087.5000000000.json` (the key's `;` and both `|` become `_`).
+    /// A name with three underscores (what `mint-list` built before) never matches a snapshot file,
+    /// so `held` was always false.
+    #[test]
+    fn the_ephemeris_file_name_is_the_snapshots_and_the_exact_jd_string_has_no_float_noise() {
+        assert_eq!(
+            super::ephemeris_file_name("101955;", "500", 50087.0),
+            "101955__500_2450087.5000000000.json"
+        );
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/horizons");
+        let mut n = 0;
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let name = e.unwrap().file_name().into_string().unwrap();
+            if let Some(rest) = name.strip_prefix("101955__500_")
+                && let Some(jd) = rest.strip_suffix(".json")
+                && jd.ends_with(".5000000000")
+            {
+                let jd_f: f64 = jd.parse().unwrap();
+                let mjd = jd_f - 2_400_000.5;
+                assert_eq!(super::ephemeris_file_name("101955;", "500", mjd), name);
+                n += 1;
+            }
+        }
+        assert!(n >= 5, "{n} snapshot entries checked");
+        // 10 decimals from the shortest decimal form: no 4.7e-10 d float noise.
+        assert_eq!(
+            super::jd_key_string(56113.13134180549),
+            "2456113.6313418055"
+        );
+        assert_eq!(super::jd_key_string(60030.25), "2460030.7500000000");
+    }
+
     use super::*;
 
     #[test]

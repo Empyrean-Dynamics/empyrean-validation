@@ -20,6 +20,9 @@ adam_core = "=0.8.0"
 adam_assist = { version = "=0.7.0", default-features = false }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
+# The engine does every time conversion: the time-scale provider adam-core asks for is the
+# empyrean engine's (UTC and TDB), pinned to the release this report validates.
+empyrean = "=0.11.0"
 
 # A standalone binary with its own Cargo.lock, never adopted by the suite's
 # crate at the repository root.

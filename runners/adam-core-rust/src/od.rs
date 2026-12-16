@@ -423,9 +423,10 @@ pub fn summarize(
         out.insert("state_bcart_eq".into(), json!(state));
     }
     if let Some(t) = bary.times.as_ref() {
-        let tdb = t.rescale(TimeScale::Tdb).map_err(|e| e.to_string())?;
-        if let Some(v) = finite(tdb.epochs[0].mjd()) {
-            out.insert("epoch_mjd_tdb".into(), v);
+        // The epoch as adam-core holds it, in its own scale; the harness converts it.
+        if let Some(v) = finite(t.epochs[0].mjd()) {
+            out.insert("epoch_mjd".into(), v);
+            out.insert("epoch_scale".into(), json!(t.scale.as_str().to_lowercase()));
         }
     }
     if let Some(c) = bary.covariance.as_ref() {

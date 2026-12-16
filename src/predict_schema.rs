@@ -167,6 +167,11 @@ pub struct ObsEntry {
     pub key_hash: u64,
     /// UTC MJD of `obs_time`.
     pub mjd_utc: f64,
+    /// The same instant as a Julian date in UTC, TT and TDB: the times each tool is handed in
+    /// its own scale, converted once here by the harness. A runner converts no time.
+    pub jd_utc: f64,
+    pub jd_tt: f64,
+    pub jd_tdb: f64,
     /// Integer UTC MJD night.
     pub night: i64,
     /// Raw observed RA, degrees (as parsed from the PSV; no debias applied).
@@ -223,6 +228,8 @@ pub struct WindowSpec {
     /// `cut_night`, nudged so no observation lies within 120 s of it; for
     /// intra-night cuts: the tracklet-gap midpoint).
     pub cut_utc: String,
+    /// The same instant, MJD UTC (what a runner compares an observation's `mjd_utc` with).
+    pub cut_mjd_utc: f64,
     /// The same instant, MJD TT.
     pub cut_mjd_tt: f64,
     /// The same instant, MJD TDB — what TDB-sliced runners must use. A
@@ -457,6 +464,15 @@ pub struct WalkWindowRecord {
     /// rejection arms share one linearization epoch by construction).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fit_epoch_mjd_tdb: Option<f64>,
+    /// The fit epoch as the tool reports it, a date in `fit_epoch_format` (`mjd` or `jd`) and
+    /// `fit_epoch_scale` (`utc`, `tt` or `tdb`). A runner converts nothing: it writes these and
+    /// the harness holds the labels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit_epoch: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit_epoch_scale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit_epoch_format: Option<String>,
     /// Whether this fit was warm-started (state only) from window − 1.
     pub warm_start: bool,
     /// See [`seed_sources`].
@@ -1403,6 +1419,9 @@ mod tests {
             obs_time: "2024-12-27T09:14:33.12Z".into(),
             key_hash: obs_key_hash("F51", "2024-12-27T09:14:33.12Z", "34.1", "-2.2"),
             mjd_utc: 60671.385,
+            jd_utc: 2_460_671.885,
+            jd_tt: 2_460_671.885_8,
+            jd_tdb: 2_460_671.885_8,
             night: 60671,
             ra_deg: 34.1,
             dec_deg: -2.2,
@@ -1447,6 +1466,7 @@ mod tests {
                     index: 0,
                     cut_night: 60683,
                     cut_utc: "2024-12-31T00:00:00Z".into(),
+                    cut_mjd_utc: 60_684.0,
                     cut_mjd_tt: 60_684.000_801,
                     cut_mjd_tdb: 60_684.000_801,
                     intra_night: false,
@@ -1492,6 +1512,9 @@ mod tests {
             chi2: None,
             reduced_chi2: None,
             fit_epoch_mjd_tdb: None,
+            fit_epoch: None,
+            fit_epoch_scale: None,
+            fit_epoch_format: None,
             warm_start: false,
             seed_source: seed_sources::OWN_IOD.into(),
             covariance_trust: None,

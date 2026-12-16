@@ -39,9 +39,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "toolinputs"))
 import adam_core_common as C  # noqa: E402
-
-AU_KM = C.AU_KM
+import tool_inputs  # noqa: E402
 
 
 TOOL = "adam-core"
@@ -70,11 +70,9 @@ def propagation(row: dict, prop) -> dict:
     if not C.finite(*pos):
         out["adam_core_unsupported"] = out.get("adam_core_unsupported") or "non-finite propagated state"
         return out
-    out["adam_core_pos_au"] = pos
-    ref = row.get("ref_pos_au")
-    if ref is not None:
-        d = math.sqrt(sum((pos[i] - ref[i]) ** 2 for i in range(3)))
-        out["adam_core_vs_horizons_km"] = d * AU_KM
+    # adam-core's own result, labelled as adam-core holds it; the harness converts it
+    # and derives every difference with Horizons.
+    out["adam_core_native"] = C.native_state(c, pos)
     return out
 
 
@@ -99,27 +97,22 @@ def ephemeris(row: dict, prop, resolvable) -> dict:
     orbit, nongrav_reason = C.plan_orbit(row)
     if nongrav_reason:
         out["adam_core_unsupported"] = nongrav_reason
-    orbit = C.orbit_to_ecliptic(orbit)  # typed ephemeris needs an ecliptic Cartesian orbit
+    # The typed ephemeris needs an ecliptic Cartesian orbit: the harness prepared it
+    # (the catalog state rotated by empyrean) on the plan row.
+    orbit = C.prepared_ecliptic_orbit(row, orbit)
     times = Timestamp.from_mjd([row["t_mjd_tdb"]], scale="tdb")
     observers = Observers.from_code(code, times)
     t0 = time.perf_counter()
     eph = prop.generate_ephemeris(orbit, observers)
     out["adam_core_time_ms"] = (time.perf_counter() - t0) * 1000.0
     sc = eph.coordinates
-    ra_rad = math.radians(float(sc.lon[0].as_py()))
-    dec_rad = math.radians(float(sc.lat[0].as_py()))
+    ra_deg = float(sc.lon[0].as_py())
+    dec_deg = float(sc.lat[0].as_py())
     rho_au = float(sc.rho[0].as_py())
-    if not C.finite(ra_rad, dec_rad, rho_au):
+    if not C.finite(ra_deg, dec_deg, rho_au):
         out["adam_core_unsupported"] = out.get("adam_core_unsupported") or "non-finite ephemeris"
         return out
-    ref_ra, ref_dec = row.get("ref_ra_rad"), row.get("ref_dec_rad")
-    if ref_ra is not None and ref_dec is not None:
-        out["adam_core_separation_arcsec"] = C.angular_sep_arcsec(ra_rad, dec_rad, ref_ra, ref_dec)
-        out["adam_core_d_ra_arcsec"] = math.degrees((ra_rad - ref_ra) * math.cos(dec_rad)) * 3600.0
-        out["adam_core_d_dec_arcsec"] = math.degrees(dec_rad - ref_dec) * 3600.0
-    ref_rho = row.get("ref_rho_au")
-    if ref_rho is not None:
-        out["adam_core_d_rho_km"] = (rho_au - ref_rho) * AU_KM
+    out["adam_core_native_sky"] = C.native_sky(sc, ra_deg, dec_deg, rho_au)
     return out
 
 
@@ -249,7 +242,7 @@ def od_one(obj: str, fixtures_dir: Path, versions: dict,
         float(c.x[0].as_py()), float(c.y[0].as_py()), float(c.z[0].as_py()),
         float(c.vx[0].as_py()), float(c.vy[0].as_py()), float(c.vz[0].as_py()),
     ]
-    out["adam_core_epoch_mjd_tdb"] = C.fitted_epoch_mjd_tdb(c)
+    out["adam_core_epoch_mjd"], out["adam_core_epoch_scale"] = C.fitted_epoch(c)
     cov = c.covariance.to_matrix()[0]
     out["adam_core_cov"] = [[float(cov[i][j]) for j in range(6)] for i in range(6)]
     return out
@@ -281,6 +274,10 @@ def select_objects(plan: list, names: str) -> set[str]:
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--input", required=True, type=Path, help="validation plan JSON")
+    p.add_argument("--tool-inputs", type=Path, default=None,
+                   help="the sidecar strip-plan writes beside the plan: the catalog state "
+                        "prepared for adam-core by empyrean (the ecliptic basis its typed "
+                        "ephemeris takes)")
     p.add_argument("--fixtures-dir", type=Path, default=C.HERE.parent.parent / "fixtures" / "psv")
     p.add_argument("--output", type=Path, default=None, help="output JSON (default results/validation_adam-core.json)")
     p.add_argument("--objects", type=str, default=None, help="comma-separated object names to restrict to")
@@ -330,6 +327,8 @@ def main() -> int:
     if not plan:
         print("input plan empty", file=sys.stderr)
         return 1
+    if args.tool_inputs is not None:
+        tool_inputs.attach(plan, args.tool_inputs)
     if objects is not None:
         plan = [r for r in plan if r.get("object") in objects]
 

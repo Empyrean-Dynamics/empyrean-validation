@@ -655,6 +655,21 @@ pub struct ValidationResult {
     pub d_rho_km: Option<f64>,
     /// Light-time diff vs Horizons (s). Ephemeris rows.
     pub d_light_time_s: Option<f64>,
+    /// Empyrean's own sky position as the channel delivered it (radians, ICRF
+    /// equatorial). Ephemeris rows. The channel writes these and no difference;
+    /// the harness computes `separation_arcsec`, `d_ra_arcsec`, `d_dec_arcsec`,
+    /// `d_rho_km` and `d_light_time_s` from them against the `ref_*` values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emp_ra_rad: Option<f64>,
+    /// Empyrean's declination as delivered (radians). See [`emp_ra_rad`](Self::emp_ra_rad).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emp_dec_rad: Option<f64>,
+    /// Empyrean's observer-target range as delivered (au). See [`emp_ra_rad`](Self::emp_ra_rad).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emp_rho_au: Option<f64>,
+    /// Empyrean's one-way light time as delivered (days). See [`emp_ra_rad`](Self::emp_ra_rad).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emp_light_time_d: Option<f64>,
 
     // ── Initial conditions ──────────────────────────────────────────
     /// Initial-condition Cartesian state (SSB ICRF) so non-network
@@ -788,6 +803,24 @@ pub struct ValidationResult {
     /// Fitted Marsden A3 (normal), AU/day².
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub od_a3: Option<f64>,
+    /// The g(r) constants `(alpha, r0, m, n, k)` the fit was MADE under, recorded on a
+    /// fit that solved for non-grav terms, beside `od_a1` to `od_a3` (all-zero is the
+    /// engine's inverse-square law). The fitted A-terms mean nothing without them: JPL's
+    /// Marsden g(r) and inverse-square differ about 60 times at 3 au.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_g_alpha: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_g_r0: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_g_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_g_n: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_g_k: Option<f64>,
+    /// The non-grav time delay DT (days) the fit was made under, recorded with the g(r)
+    /// constants; absent beside recorded constants means the fit had no DT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_fit_dt: Option<f64>,
     /// 1σ on the fitted A1, √(C₉ₓ₉[6][6]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub od_a1_sigma: Option<f64>,
@@ -1351,6 +1384,11 @@ pub struct ValidationResult {
     /// Tool id -> the version the runner recorded for that tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_versions: Option<std::collections::BTreeMap<String, String>>,
+    /// Tool id -> the runner's own provenance stamps for this row (`timestamp`, `source_version`),
+    /// carried under the tool's name rather than exempted: a runner-owned value is the tool's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_run:
+        Option<std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>>,
     /// Tool id -> its recorded settings (name -> value, all strings).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_settings:
@@ -1472,6 +1510,481 @@ pub struct ValidationResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grss_error: Option<String>,
 
+    // ── runner fields the merge used to drop ─────────────────────────
+    // Every field below is one a runner wrote and `merge-external` once discarded
+    // (kete's and jorbit's accuracy, every tool's fitted orbit, the arms' failure
+    // reasons). `merge-external` now fails on any runner field no merge reads, so
+    // a new runner field needs its schema field here first. Runner key -> schema
+    // field is the same name, except find_orb's `fo_` prefix (`findorb_`) and
+    // ASSIST's unprefixed keys (`assist_`).
+
+    // adam-core (Python package)
+    /// adam-core propagated position at `t_mjd_tdb` (au), ICRF equatorial, SSB-
+    /// centred (propagation rows). `adam_core_vs_horizons_km` is its distance to
+    /// `ref_pos_au`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_pos_au: Option<[f64; 3]>,
+    /// adam-core's own label for the force model it ran, on every row it ran (e.g.
+    /// `planets+SB441-n16`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_force_model: Option<String>,
+    /// adam-core propagator label with its integrator settings, as the runner
+    /// recorded it (e.g. `adam_assist 0.7.0 (eps=1e-06, adaptive_mode=1)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_propagator: Option<String>,
+    /// ASSIST IAS15 `epsilon` this row ran with (the shipped default is 1e-6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_epsilon: Option<f64>,
+    /// ASSIST IAS15 `adaptive_mode` this row ran with (the shipped default is 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_adaptive_mode: Option<u32>,
+    /// The OD profile's model stack, by class name (e.g.
+    /// `Efcc18CatalogBiasCorrection`, `NightlyBatchDeweighting`); OD rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_models: Option<Vec<String>>,
+    /// adam-core OD profile name (e.g. `CORE_OD_V1`); OD rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_profile: Option<String>,
+    /// Name of the shared public sigma-fill model that supplied missing per-
+    /// observation sigmas (`Veres2017SigmaFill`); the counts are in
+    /// `adam_core_sigma_source`. OD rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_sigma_fill: Option<String>,
+    /// Observations at space-based stations dropped before the fit, counted and
+    /// never silent; OD rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_n_obs_dropped_spacebased: Option<u32>,
+    /// MPC codes of the space-based stations whose observations were dropped; OD
+    /// rows where any were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_dropped_stations: Option<Vec<String>>,
+    /// The fit's `status_code` as adam-core reports it, kept as the string the
+    /// runner wrote; OD rows where a fit ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_status_code: Option<String>,
+    /// Iterations the fit ran; OD rows where a fit ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_iterations: Option<u32>,
+    /// Length of the fitted observation arc (days); OD rows where a fit ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_arc_length_days: Option<f64>,
+    /// Fitted state `[x, y, z, vx, vy, vz]` at `adam_core_epoch_mjd_tdb`:
+    /// barycentric (SSB) Cartesian, ICRF equatorial, au and au/day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_state_bcart_eq: Option<[f64; 6]>,
+    /// Epoch of the fitted state, MJD TDB (the fit's epoch converted through adam-
+    /// core's own time scales).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_epoch_mjd_tdb: Option<f64>,
+    /// 6x6 covariance of the fitted state, in the same frame and units as
+    /// `adam_core_state_bcart_eq` (au and au/day).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_cov: Option<[[f64; 6]; 6]>,
+    /// The object's OD run hit the runner's wall-clock cap and was stopped; the row
+    /// names the cap in `tool_unsupported`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_timed_out: Option<bool>,
+    /// Wall clock of the whole per-object OD run (s): process start, data loading
+    /// and the fit. `adam_core_time_ms` is the `run_od` call alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_wall_s: Option<f64>,
+
+    // adam-core (Rust API)
+    /// adam-core (Rust API) propagated position at `t_mjd_tdb` (au), ICRF
+    /// equatorial, SSB-centred (propagation rows). `adam_core_rust_vs_horizons_km`
+    /// is its distance to `ref_pos_au`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_rust_pos_au: Option<[f64; 3]>,
+    /// adam-core (Rust API)'s own label for the force model it ran, on every row it
+    /// ran (e.g. `planets+SB441-n16`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_rust_force_model: Option<String>,
+    /// adam-core (Rust API) propagator label with its integrator settings, as the
+    /// runner recorded it (e.g. `adam_assist 0.7.0 (eps=1e-06, adaptive_mode=1)`).
+    /// Written on OD rows only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_rust_propagator: Option<String>,
+    /// Observations parsed from the arc's ADES PSV by adam-core's Rust reader (OD
+    /// rows), before any are dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_rust_n_obs_parsed: Option<u32>,
+    /// adam-core OD profile name (e.g. `CORE_OD_V1`); OD rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_rust_profile: Option<String>,
+    /// Name of the shared public sigma-fill model that supplied missing per-
+    /// observation sigmas (`Veres2017SigmaFill`); the counts are in
+    /// `adam_core_rust_sigma_source`. OD rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_rust_sigma_fill: Option<String>,
+    /// Observations at space-based stations dropped before the fit, counted and
+    /// never silent; OD rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_rust_n_obs_dropped_spacebased: Option<u32>,
+    /// MPC codes of the space-based stations whose observations were dropped; OD
+    /// rows where any were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_rust_dropped_stations: Option<Vec<String>>,
+    /// The fit's `status_code` as adam-core reports it, kept as the string the
+    /// runner wrote; OD rows where a fit ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_rust_status_code: Option<String>,
+    /// Iterations the fit ran; OD rows where a fit ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_rust_iterations: Option<u32>,
+    /// Length of the fitted observation arc (days); OD rows where a fit ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_rust_arc_length_days: Option<f64>,
+    /// Fitted state `[x, y, z, vx, vy, vz]` at `adam_core_rust_epoch_mjd_tdb`:
+    /// barycentric (SSB) Cartesian, ICRF equatorial, au and au/day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_rust_state_bcart_eq: Option<[f64; 6]>,
+    /// Epoch of the fitted state, MJD TDB (the fit's epoch converted through adam-
+    /// core's own time scales).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_rust_epoch_mjd_tdb: Option<f64>,
+    /// 6x6 covariance of the fitted state, in the same frame and units as
+    /// `adam_core_rust_state_bcart_eq` (au and au/day).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_rust_cov: Option<[[f64; 6]; 6]>,
+    /// The object's OD run hit the runner's wall-clock cap and was stopped; the row
+    /// names the cap in `tool_unsupported`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_rust_timed_out: Option<bool>,
+    /// Wall clock of the whole per-object OD run (s): process start, data loading
+    /// and the fit. `adam_core_rust_time_ms` is the `run_od` call alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adam_core_rust_wall_s: Option<f64>,
+
+    // ASSIST standalone arm rows
+    /// Marsden A1 the arm propagated with (au/day^2; 0 when the object carries
+    /// none), from the plan's `ic_a1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assist_a1: Option<f64>,
+    /// Marsden A2 the arm propagated with (au/day^2; 0 when none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assist_a2: Option<f64>,
+    /// Marsden A3 the arm propagated with (au/day^2; 0 when none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assist_a3: Option<f64>,
+    /// Whether the object carries a non-gravitational acceleration the arm applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assist_has_nongrav: Option<bool>,
+    /// The Horizons position the arm's `assist_vs_horizons_km` is measured against
+    /// (au, ICRF, SSB-centred), as the runner looked it up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assist_horizons_pos_au: Option<[f64; 3]>,
+    /// The ASSIST configuration the arm ran (e.g. `assist_default`); the six arms
+    /// are three configurations by variational off/on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assist_config: Option<String>,
+    /// REBOUND version the arm ran under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assist_rebound_version: Option<String>,
+    /// `FAIL` on an arm row the runner stopped at its wall-clock cap; absent on a
+    /// row that ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assist_status: Option<String>,
+    /// Why an arm row failed (`walltime_cap_exceeded`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assist_fail_reason: Option<String>,
+    /// Seconds the failed arm ran before it was stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assist_fail_elapsed_s: Option<f64>,
+    /// The wall-clock cap (s) the failed arm hit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assist_fail_cap_s: Option<f64>,
+
+    // find_orb OD fit
+    /// find_orb's own orbital-element report for the fit, as it writes it:
+    /// heliocentric, ecliptic J2000, epoch and elements with their sigmas,
+    /// `rms_residual`, `weighted_rms_residual`, `n_resids`, H, G, MOIDs. Passed
+    /// through unconverted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findorb_elements: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+    /// Fitted state `[x, y, z, vx, vy, vz]` as find_orb's `covar.json` writes it:
+    /// heliocentric, ecliptic J2000, au and au/day, at `findorb_epoch_jd_tt`. Not
+    /// rotated or re-centred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findorb_state_vector: Option<[f64; 6]>,
+    /// find_orb's 6x6 covariance (`covar.json` `covar`), passed through unconverted
+    /// with the state vector's frame and units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findorb_covariance_6x6: Option<[[f64; 6]; 6]>,
+    /// Epoch of the fitted state, JD TT as find_orb writes it (six decimals, about
+    /// 0.09 s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findorb_epoch_jd_tt: Option<f64>,
+    /// Observations find_orb listed in its residual table, used or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findorb_n_obs_total: Option<u32>,
+    /// find_orb's weighted RMS residual (dimensionless, in units of the
+    /// observations' sigmas); `findorb_rms_residual` is the unweighted one in
+    /// arcsec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findorb_weighted_rms_residual: Option<f64>,
+    /// Why find_orb produced no solution for the row; absent on a row that fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findorb_error: Option<String>,
+
+    // find_orb propagation rows
+    /// find_orb's own fitted orbit propagated to the row's epoch: geocentric
+    /// equatorial J2000 velocity (au/day), the partner of the position that the
+    /// propagation rows already compare. Propagation rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findorb_geo_vel_au_d: Option<[f64; 3]>,
+
+    // GRSS
+    /// GRSS position (au, ICRF, SSB-centred): at `t_mjd_tdb` on propagation rows,
+    /// the fitted state at `grss_epoch_mjd_tdb` on OD rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grss_pos_au: Option<[f64; 3]>,
+    /// GRSS velocity (au/day), same frame, epoch and rows as `grss_pos_au`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grss_vel_au_d: Option<[f64; 3]>,
+    /// Epoch of GRSS's fitted state, MJD TDB (OD rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grss_epoch_mjd_tdb: Option<f64>,
+    /// Least-squares iterations GRSS ran (OD rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grss_iterations: Option<u32>,
+    /// GRSS's dimensionless weighted RMS, about the square root of chi-square over
+    /// the number of observations (OD rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grss_weighted_rms: Option<f64>,
+    /// GRSS post-fit RMS of the RA residual times cos(Dec) (arcsec; OD rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grss_rms_ra_arcsec: Option<f64>,
+    /// GRSS post-fit RMS of the Dec residual (arcsec; OD rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grss_rms_dec_arcsec: Option<f64>,
+
+    // kete
+    /// kete position at `t_mjd_tdb` (au), ICRF equatorial, SSB-centred; on OD rows
+    /// the fitted orbit propagated to that epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_pos_au: Option<[f64; 3]>,
+    /// kete propagated position vs JPL Horizons (km). Compare to
+    /// `emp_vs_horizons_km`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_vs_horizons_km: Option<f64>,
+    /// kete ephemeris angular separation from Horizons (arcsec).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_separation_arcsec: Option<f64>,
+    /// kete ephemeris RA offset from Horizons, cos(dec) applied (arcsec).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_d_ra_arcsec: Option<f64>,
+    /// kete ephemeris Dec offset from Horizons (arcsec).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_d_dec_arcsec: Option<f64>,
+    /// kete ephemeris range offset from Horizons (km).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_d_rho_km: Option<f64>,
+    /// Whether kete's orbit fit converged (OD rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_od_converged: Option<bool>,
+    /// kete post-fit RMS of the RA residual times cos(Dec) over the observations it
+    /// kept (arcsec; OD rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_od_rms_ra_arcsec: Option<f64>,
+    /// kete post-fit RMS of the Dec residual over the observations it kept (arcsec;
+    /// OD rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_od_rms_dec_arcsec: Option<f64>,
+    /// kete combined RA·cosδ + Dec residual RMS (arcsec), the find_orb / OrbFit
+    /// convention, comparable to `od_rms_combined_arcsec` and `grss_rms_arcsec`:
+    /// the square root of the mean of the two squared RMS values. Derived by the
+    /// merge, not written by the runner; kete's RA and Dec residuals come in pairs
+    /// (one of each per observation kept), so the unweighted mean is exact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_od_rms_arcsec: Option<f64>,
+    /// kete's own reduced weighted RMS of the fit (OD rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_od_rms_weighted: Option<f64>,
+    /// Data rows in the arc's pinned PSV (OD rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_od_n_records: Option<u32>,
+    /// PSV rows that became kete observations (OD rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_od_n_obs_ingested: Option<u32>,
+    /// PSV rows kete's ingestion did not turn into observations, by reason (reason
+    /// -> count; OD rows where any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_od_dropped: Option<std::collections::BTreeMap<String, u32>>,
+    /// Observations kete kept after its outlier rejection (OD rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_od_n_obs_used: Option<u32>,
+    /// Epoch kete fitted at, MJD TDB, before the fitted state was propagated to
+    /// `t_mjd_tdb` for `kete_pos_au` (OD rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_od_fit_epoch_mjd_tdb: Option<f64>,
+    /// Why an OD row has no kete fit; absent on a row that fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_od_error: Option<String>,
+
+    // jorbit
+    /// jorbit propagated position at `t_mjd_tdb` (au), the frame of `ref_pos_au`
+    /// (the difference to it is `jorbit_vs_horizons_km`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jorbit_pos_au: Option<[f64; 3]>,
+    /// jorbit propagated position vs JPL Horizons (km). Compare to
+    /// `emp_vs_horizons_km`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jorbit_vs_horizons_km: Option<f64>,
+    /// jorbit ephemeris angular separation from Horizons (arcsec; geocentric
+    /// observer 500 only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jorbit_separation_arcsec: Option<f64>,
+    /// jorbit ephemeris RA offset from Horizons, cos(dec) applied (arcsec).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jorbit_d_ra_arcsec: Option<f64>,
+    /// jorbit ephemeris Dec offset from Horizons (arcsec).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jorbit_d_dec_arcsec: Option<f64>,
+
+    // layup
+    /// layup's fitted state `[x, y, z, vx, vy, vz]` at `layup_epoch_mjd_tdb`:
+    /// barycentric Cartesian, equatorial, au and au/day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layup_state_bcart_eq: Option<[f64; 6]>,
+    /// Epoch of layup's fitted state, MJD TDB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layup_epoch_mjd_tdb: Option<f64>,
+    /// Levenberg-Marquardt iterations layup ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layup_niter: Option<u32>,
+    /// The IOD / fit method layup reported (e.g. `orbit_fit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layup_method: Option<String>,
+    /// The non-gravitational terms layup's adaptive ladder adopted (`A1`, `A2`,
+    /// `A3` -> value); empty for a gravity-only fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layup_nongrav_adopted: Option<std::collections::BTreeMap<String, f64>>,
+    /// Observations counted per sigma source, as the runner measured them:
+    /// reported, filled and the fill level of each filled sigma.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layup_sigma_source: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+    /// Why a layup OD row failed (exit tail or timeout); absent on a row that fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layup_error: Option<String>,
+
+    // OpenOrb
+    /// A named difference between OpenOrb's force model and the plan's (it applies
+    /// no non-gravitational acceleration), carried on the row it applies to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oorb_model_note: Option<String>,
+
+    // OrbFit
+    /// OrbFit's fitted position at `orbfit_epoch_mjd_tdb` (au): ICRF, heliocentric
+    /// (OrbFit's native origin).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbfit_orbit_pos_au: Option<[f64; 3]>,
+    /// OrbFit's fitted velocity (au/day), same frame and epoch as
+    /// `orbfit_orbit_pos_au`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbfit_orbit_vel_au_d: Option<[f64; 3]>,
+    /// OrbFit's fit epoch, the arc-weighted centre; OrbFit reports MJD TDT, treated
+    /// as TDB (a sub-millisecond offset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbfit_epoch_mjd_tdb: Option<f64>,
+    /// OrbFit's fitted 6x6 Cartesian covariance in OrbFit's native ecliptic J2000
+    /// frame (the state is rotated to ICRF, the covariance is emitted verbatim).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbfit_covariance_6x6: Option<[[f64; 6]; 6]>,
+    /// Observations submitted to OrbFit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbfit_n_obs_total: Option<u32>,
+    /// Whether the non-gravitational option file was used for the fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbfit_is_nongrav: Option<bool>,
+    /// The values on the `NGR` record of OrbFit's post-fit file, in the record's
+    /// order; present only when the non-gravitational fit ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbfit_nongrav_a: Option<Vec<f64>>,
+    /// The astrometric error model OrbFit weighted with (e.g. `gaiaDR2_mix`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbfit_error_model: Option<String>,
+    /// NAIF ids of the AST17 bodies neofit left out of the object's forces (an
+    /// object that is itself one of them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbfit_left_out_naif: Option<Vec<i32>>,
+    /// How the plan's SSB-centred initial state was re-centred to seed OrbFit
+    /// (heliocentric, Sun from the registered DE440).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbfit_seed_origin: Option<String>,
+
+    /// The fit epoch as OrbFit writes it, MJD TT (its `TDT` line);
+    /// `orbfit_epoch_mjd_tdb` is the same epoch converted to TDB. New runner
+    /// output: the 0.11.0 data carry the TT value under the TDB name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbfit_epoch_mjd_tt: Option<f64>,
+
+    /// `TDB` on a row whose `orbfit_epoch_mjd_tdb` really is TDB; absent on 0.11.0
+    /// rows, whose value is TT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbfit_epoch_scale: Option<String>,
+
+    /// Frame of `orbfit_covariance_6x6`: `icrf` when the runner rotated it with the
+    /// state; absent on 0.11.0 rows, whose covariance is in OrbFit's ecliptic
+    /// J2000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbfit_covariance_frame: Option<String>,
+
+    /// layup's 6x6 covariance of its fitted state, same frame, origin and units as
+    /// `layup_state_bcart_eq` (barycentric Cartesian equatorial, au and au/day),
+    /// from orbitfit's 36 `cov_i_j` columns. New runner output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layup_cov_bcart_eq: Option<[[f64; 6]; 6]>,
+
+    /// GRSS's 6x6 state covariance (the leading block of its fit covariance), same
+    /// frame, epoch and units as `grss_pos_au` / `grss_vel_au_d`; OD rows. New
+    /// runner output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grss_cov: Option<[[f64; 6]; 6]>,
+
+    /// kete's fitted position at its own fit epoch `kete_od_fit_epoch_mjd_tdb` (au, in
+    /// the frame `kete_od_fit_frame` about the origin `kete_od_fit_origin`; OD rows),
+    /// as kete holds it. A row without those labels is a 0.11.0 row, written ICRF
+    /// about the SSB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_od_fit_pos_au: Option<[f64; 3]>,
+    /// The frame of kete's fitted state and covariance: `icrf` or `ecliptic_j2000`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_od_fit_frame: Option<String>,
+    /// The origin of kete's fitted state: `ssb` or `sun`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_od_fit_origin: Option<String>,
+
+    /// kete's fitted velocity at its fit epoch (au/day), same frame as
+    /// `kete_od_fit_pos_au`. New runner output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_od_fit_vel_au_d: Option<[f64; 3]>,
+
+    /// kete's 6x6 covariance of its fitted state, when its result carries one, same
+    /// frame and units as `kete_od_fit_pos_au`. New runner output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_od_fit_cov: Option<[[f64; 6]; 6]>,
+
+    /// The frame, origin and units of `findorb_state_vector` as the OD runner
+    /// states them (heliocentric ecliptic J2000, au and au/day). New runner output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findorb_state_frame: Option<String>,
+
+    /// The frame and origin of GRSS's fitted state (`grss_pos_au`, `grss_vel_au_d`) as the OD
+    /// runner labels it (`icrf/ssb`); the harness checks it against GRSS's contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grss_state_frame: Option<String>,
+    /// The same for layup's fitted state (`layup_state_bcart_eq`; `icrf/ssb`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layup_state_frame: Option<String>,
+
+    // ── fitted orbits against JPL ───────────────────────────────────
+    /// Tool id -> that tool's fitted orbit scored against JPL's solution at the
+    /// tool's own fit epoch (see [`FitVsJpl`]). Written by `merge-external` on
+    /// the reference channel's plain orbit-determination row of each object;
+    /// `empyrean` is one of the tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit_vs_jpl: Option<std::collections::BTreeMap<String, FitVsJpl>>,
+
     // ── Metadata ────────────────────────────────────────────────────
     /// Version of the tool/engine the emitting channel actually exercised,
     /// carried for provenance so a merged report (and the archived per-channel
@@ -1489,6 +2002,58 @@ pub struct ValidationResult {
     pub timestamp: String,
     /// Free-form notes (e.g., known close approaches, IOD pathologies).
     pub notes: String,
+}
+
+/// One tool's fitted orbit compared with JPL's own solution (see
+/// [`crate::jpl_fit`]) at one common epoch: JPL's covariance epoch, the same for
+/// every tool. The tool's fitted state, and its covariance where it has one, are
+/// carried there from its own fit epoch by the engine's first-order propagation
+/// under the tool's own fitted non-gravitational model; JPL's solution is read at
+/// its own epoch, so it is not propagated at all.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FitVsJpl {
+    /// The epoch the comparison is made at, MJD TDB: JPL's covariance epoch. For a
+    /// position-only check (kete, 0.11.0 data) it is the plan epoch the tool's
+    /// position is at, with JPL propagated to it, and `position_only` says so.
+    pub epoch_mjd_tdb: f64,
+    /// The tool's own fit epoch, MJD TDB, from which its fit was carried.
+    pub fit_epoch_mjd_tdb: f64,
+    /// The distance between the tool's position and JPL's at the comparison epoch,
+    /// km: the headline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_km: Option<f64>,
+    /// Degrees of freedom of the sigma scores: 6 for a full state, 3 for a
+    /// position-only check.
+    pub k: u8,
+    /// \\(\\sqrt{d^2/k}\\) with \\(d^2 = \\Delta^\\top \\Sigma_\\text{JPL}^{-1} \\Delta\\): the
+    /// distance of the tool's fit from JPL's solution in JPL's own sigma. `None`
+    /// where JPL's matrix at that epoch is not positive definite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sigma_jpl: Option<f64>,
+    /// The symmetric metric, \\(\\sqrt{d^2_\\text{combined}/6}\\) with
+    /// \\(\\Sigma_\\text{fit} + \\Sigma_\\text{JPL}\\); only where the tool supplied a
+    /// usable covariance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sigma_combined: Option<f64>,
+    /// Whether this is a position-only check (`k` = 3).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub position_only: bool,
+    /// How the tool's fit was carried to the comparison epoch: its own fitted
+    /// non-gravitational model (`gravity only`, `holds JPL's non-grav terms fixed`,
+    /// `fits A2`, `adopted A-terms`).
+    pub treatment: String,
+    /// For a position-only check at the plan epoch: empyrean's own offset from JPL
+    /// at that same epoch, so the tool's band is like for like with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empyrean_offset_km: Option<f64>,
+    /// Whether JPL's solution of this object fits non-gravitational terms.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub jpl_nongrav: bool,
+    /// What the score could not use (a corrupt covariance, no covariance), in
+    /// words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// The layup `flag` values that say a fit of the whole arc converged: 0, and the
@@ -1696,6 +2261,12 @@ impl ValidationResult {
             od_a1: None,
             od_a2: None,
             od_a3: None,
+            od_g_alpha: None,
+            od_g_r0: None,
+            od_g_m: None,
+            od_g_n: None,
+            od_g_k: None,
+            od_fit_dt: None,
             od_a1_sigma: None,
             od_a2_sigma: None,
             od_a3_sigma: None,
@@ -1800,7 +2371,12 @@ impl ValidationResult {
             adam_core_rust_sigma_source: None,
             tool_versions: None,
             tool_settings: None,
+            tool_run: None,
             tool_unsupported: None,
+            emp_ra_rad: None,
+            emp_dec_rad: None,
+            emp_rho_au: None,
+            emp_light_time_d: None,
             grss_vs_horizons_km: None,
             emp_vs_grss_km: None,
             grss_time_ms: None,
@@ -1822,6 +2398,120 @@ impl ValidationResult {
             grss_sigma_pos_km: None,
             grss_model_note: None,
             grss_error: None,
+            orbfit_epoch_mjd_tt: None,
+            orbfit_epoch_scale: None,
+            orbfit_covariance_frame: None,
+            layup_cov_bcart_eq: None,
+            grss_cov: None,
+            kete_od_fit_pos_au: None,
+            kete_od_fit_frame: None,
+            kete_od_fit_origin: None,
+            kete_od_fit_vel_au_d: None,
+            kete_od_fit_cov: None,
+            findorb_state_frame: None,
+            grss_state_frame: None,
+            layup_state_frame: None,
+            fit_vs_jpl: None,
+            adam_core_pos_au: None,
+            adam_core_force_model: None,
+            adam_core_propagator: None,
+            adam_core_epsilon: None,
+            adam_core_adaptive_mode: None,
+            adam_core_models: None,
+            adam_core_profile: None,
+            adam_core_sigma_fill: None,
+            adam_core_n_obs_dropped_spacebased: None,
+            adam_core_dropped_stations: None,
+            adam_core_status_code: None,
+            adam_core_iterations: None,
+            adam_core_arc_length_days: None,
+            adam_core_state_bcart_eq: None,
+            adam_core_epoch_mjd_tdb: None,
+            adam_core_cov: None,
+            adam_core_timed_out: None,
+            adam_core_wall_s: None,
+            adam_core_rust_pos_au: None,
+            adam_core_rust_force_model: None,
+            adam_core_rust_propagator: None,
+            adam_core_rust_n_obs_parsed: None,
+            adam_core_rust_profile: None,
+            adam_core_rust_sigma_fill: None,
+            adam_core_rust_n_obs_dropped_spacebased: None,
+            adam_core_rust_dropped_stations: None,
+            adam_core_rust_status_code: None,
+            adam_core_rust_iterations: None,
+            adam_core_rust_arc_length_days: None,
+            adam_core_rust_state_bcart_eq: None,
+            adam_core_rust_epoch_mjd_tdb: None,
+            adam_core_rust_cov: None,
+            adam_core_rust_timed_out: None,
+            adam_core_rust_wall_s: None,
+            assist_a1: None,
+            assist_a2: None,
+            assist_a3: None,
+            assist_has_nongrav: None,
+            assist_horizons_pos_au: None,
+            assist_config: None,
+            assist_rebound_version: None,
+            assist_status: None,
+            assist_fail_reason: None,
+            assist_fail_elapsed_s: None,
+            assist_fail_cap_s: None,
+            findorb_elements: None,
+            findorb_state_vector: None,
+            findorb_covariance_6x6: None,
+            findorb_epoch_jd_tt: None,
+            findorb_n_obs_total: None,
+            findorb_weighted_rms_residual: None,
+            findorb_error: None,
+            findorb_geo_vel_au_d: None,
+            grss_pos_au: None,
+            grss_vel_au_d: None,
+            grss_epoch_mjd_tdb: None,
+            grss_iterations: None,
+            grss_weighted_rms: None,
+            grss_rms_ra_arcsec: None,
+            grss_rms_dec_arcsec: None,
+            kete_pos_au: None,
+            kete_vs_horizons_km: None,
+            kete_separation_arcsec: None,
+            kete_d_ra_arcsec: None,
+            kete_d_dec_arcsec: None,
+            kete_d_rho_km: None,
+            kete_od_converged: None,
+            kete_od_rms_ra_arcsec: None,
+            kete_od_rms_dec_arcsec: None,
+            kete_od_rms_arcsec: None,
+            kete_od_rms_weighted: None,
+            kete_od_n_records: None,
+            kete_od_n_obs_ingested: None,
+            kete_od_dropped: None,
+            kete_od_n_obs_used: None,
+            kete_od_fit_epoch_mjd_tdb: None,
+            kete_od_error: None,
+            jorbit_pos_au: None,
+            jorbit_vs_horizons_km: None,
+            jorbit_separation_arcsec: None,
+            jorbit_d_ra_arcsec: None,
+            jorbit_d_dec_arcsec: None,
+            layup_state_bcart_eq: None,
+            layup_epoch_mjd_tdb: None,
+            layup_niter: None,
+            layup_method: None,
+            layup_nongrav_adopted: None,
+            layup_sigma_source: None,
+            layup_error: None,
+            oorb_model_note: None,
+            orbfit_orbit_pos_au: None,
+            orbfit_orbit_vel_au_d: None,
+            orbfit_epoch_mjd_tdb: None,
+            orbfit_covariance_6x6: None,
+            orbfit_n_obs_total: None,
+            orbfit_is_nongrav: None,
+            orbfit_nongrav_a: None,
+            orbfit_error_model: None,
+            orbfit_left_out_naif: None,
+            orbfit_seed_origin: None,
             source_version: None,
             timestamp: String::new(),
             notes: String::new(),
@@ -1992,8 +2682,9 @@ pub struct OrbitComparison {
     /// `√(d²_combined / 6)` — 6-DOF χ-equivalent sigma.
     #[serde(with = "f64_nan_null")]
     pub sigma_equiv_combined: f64,
-    /// Sorted-descending eigenvalues of `Σ_fit` (Keplerian
-    /// element-space). Same units as `sigma_fit²`.
+    /// Sorted-descending eigenvalues of `Σ_fit` (Cartesian ICRF about the SSB, unscaled: the
+    /// position block is au², the velocity block (au/day)², mixed in one spectrum, and the record's
+    /// notes say so). Same units as `sigma_fit²`.
     #[serde(with = "f64_array6_nan_null")]
     pub eigenvalues_fit: [f64; 6],
     /// Sorted-descending eigenvalues of `Σ_ref`.

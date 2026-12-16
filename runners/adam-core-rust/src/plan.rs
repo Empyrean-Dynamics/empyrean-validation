@@ -134,6 +134,93 @@ pub fn plan_orbit(row: &Value) -> Result<(OrbitBatch, Option<&'static str>), Str
     Ok((orbits, reason))
 }
 
+/// Attach each row's prepared inputs from the sidecar `strip-plan` writes beside the plan,
+/// as `tool_inputs`, matched on (object, test_type, dt_days, observer). Returns the number
+/// of rows set; a missing or unreadable sidecar is an error naming it.
+pub fn attach_tool_inputs(plan: &mut [Value], path: &std::path::Path) -> Result<usize, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        format!(
+            "tool inputs {}: {e}; `empyrean-validation strip-plan` writes it beside the plan",
+            path.display()
+        )
+    })?;
+    let records: Vec<Value> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let key = |v: &Value| {
+        (
+            v["object"].as_str().unwrap_or("").to_string(),
+            v["test_type"].as_str().unwrap_or("").to_string(),
+            v["dt_days"].as_f64().unwrap_or(0.0).to_bits(),
+            v["observer"].as_str().unwrap_or("").to_string(),
+        )
+    };
+    let by_key: std::collections::HashMap<_, _> = records
+        .iter()
+        .map(|r| (key(r), r["tool_inputs"].clone()))
+        .collect();
+    let mut n = 0;
+    for row in plan.iter_mut() {
+        if !matches!(row["test_type"].as_str(), Some("propagation" | "ephemeris")) {
+            continue;
+        }
+        if let Some(inputs) = by_key.get(&key(row)) {
+            row["tool_inputs"] = inputs.clone();
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// The orbit the harness prepared for adam-core's typed ephemeris: the plan row's
+/// `tool_inputs["adam-core-rust"]`, the catalog state already rotated by empyrean to the
+/// ecliptic Cartesian basis the call requires (SSB, au, au/day, TDB), with the row's
+/// non-gravitational terms. The runner rotates nothing.
+pub fn ecliptic_plan_orbit(row: &Value) -> Result<(OrbitBatch, Option<&'static str>), String> {
+    let inp = &row["tool_inputs"]["adam-core-rust"];
+    for (k, want) in [
+        ("frame", "ecliptic_j2000"),
+        ("origin", "ssb"),
+        ("time_scale", "tdb"),
+        ("distance_unit", "au"),
+    ] {
+        if inp[k].as_str() != Some(want) {
+            return Err(format!(
+                "the plan row carries no ecliptic SSB input for adam-core-rust ({k} is {})",
+                inp[k]
+            ));
+        }
+    }
+    let p = vec3(inp, "pos")?;
+    let v = vec3(inp, "vel")?;
+    let epoch = f64_field(inp, "epoch_mjd").ok_or("the prepared input lacks epoch_mjd")?;
+    let times = TimeArray::from_mjd(TimeScale::Tdb, &[epoch]).map_err(|e| e.to_string())?;
+    let coords = CoordinateBatch::cartesian(
+        vec![[p[0], p[1], p[2], v[0], v[1], v[2]]],
+        DataFrame::Ecliptic,
+        OriginArray::repeat(OriginId::SolarSystemBarycenter, 1),
+        Some(times),
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    let name = row["object"]
+        .as_str()
+        .unwrap_or("empyrean_test")
+        .to_string();
+    let orbits = OrbitBatch::new(
+        vec![OrbitId(name.clone())],
+        vec![Some(ObjectId(name))],
+        coords,
+    )
+    .map_err(|e| e.to_string())?;
+    let (ng, reason) = nongrav(row);
+    let orbits = match ng {
+        Some(ng) => orbits
+            .with_non_gravitational_parameters(ng)
+            .map_err(|e| e.to_string())?,
+        None => orbits,
+    };
+    Ok((orbits, reason))
+}
+
 /// The plan rows of one axis this runner computes, deduplicated as the Python
 /// channel deduplicates them: propagation by (object, dt), ephemeris by
 /// (object, dt, observer), OD by object (optical only).
@@ -157,6 +244,56 @@ pub fn rows_for<'a>(plan: &'a [Value], axis: &str) -> Vec<&'a Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn prepared(frame: &str) -> Value {
+        json!({"adam-core-rust": {"frame": frame, "origin": "ssb", "time_scale": "tdb",
+            "distance_unit": "au", "epoch_mjd": 61200.0, "target_mjd": 61230.0,
+            "pos": [-0.9, 0.4, 0.2], "vel": [-0.008, -0.01, -0.004]}})
+    }
+
+    #[test]
+    fn the_ephemeris_orbit_is_the_harness_prepared_ecliptic_state_as_given() {
+        let row = json!({"object": "Apophis", "tool_inputs": prepared("ecliptic_j2000")});
+        let (o, reason) = ecliptic_plan_orbit(&row).unwrap();
+        assert!(reason.is_none());
+        assert_eq!(o.coordinates.frame, DataFrame::Ecliptic);
+        let s = o.coordinates.values.cartesian().unwrap()[0];
+        assert_eq!(s[..3], [-0.9, 0.4, 0.2], "passed through, not rotated here");
+        assert_eq!(s[3..], [-0.008, -0.01, -0.004]);
+    }
+
+    #[test]
+    fn a_row_without_the_ecliptic_input_is_refused_by_name() {
+        let equatorial = json!({"object": "A", "tool_inputs": prepared("icrf")});
+        let e = ecliptic_plan_orbit(&equatorial).unwrap_err();
+        assert!(e.contains("frame"), "{e}");
+        let bare = json!({"object": "A", "ic_pos_au": [1, 0, 0]});
+        assert!(ecliptic_plan_orbit(&bare).is_err());
+    }
+
+    #[test]
+    fn the_sidecar_attaches_on_row_identity() {
+        let p = std::env::temp_dir().join(format!("acr-inputs-{}.json", std::process::id()));
+        std::fs::write(
+            &p,
+            json!([{"object": "A", "test_type": "ephemeris", "dt_days": 30.0,
+                    "observer": "W84", "tool_inputs": prepared("ecliptic_j2000")}])
+            .to_string(),
+        )
+        .unwrap();
+        let mut plan = vec![
+            json!({"object": "A", "test_type": "ephemeris", "dt_days": 30.0, "observer": "W84"}),
+            json!({"object": "A", "test_type": "ephemeris", "dt_days": 30.0, "observer": "I41"}),
+            json!({"object": "A", "test_type": "orbit_determination"}),
+        ];
+        assert_eq!(attach_tool_inputs(&mut plan, &p).unwrap(), 1);
+        std::fs::remove_file(&p).unwrap();
+        assert!(plan[0]["tool_inputs"].is_object());
+        assert!(plan[1]["tool_inputs"].is_null() && plan[2]["tool_inputs"].is_null());
+        assert!(
+            attach_tool_inputs(&mut plan, std::path::Path::new("/nonexistent/x.json")).is_err()
+        );
+    }
 
     #[test]
     fn the_self_perturber_rule_reads_excluded_perturbers_naif_not_the_name() {

@@ -285,29 +285,14 @@ pub static TOOLS: &[ToolSpec] = &[
         od_nobs: fldu!(grss_n_obs_used),
         chi2_rule: Chi2Rule::Always,
     },
-    // adam-core, the Python package, and adam-core (Rust), the Rust API: one
-    // release, two surfaces, one field shape. No emp-vs-adam-core position
-    // difference is stored, so propagation pairs it with JPL only.
-    ToolSpec {
-        slug: "adam-core",
-        label: "adam-core",
-        color: "#3f9fb0",
-        token: Some(("#4fb3c4", "#1f6f7e")),
-        truth: false,
-        prop_vs_jpl: fld!(adam_core_vs_horizons_km),
-        prop_vs_emp: None,
-        eph_sep: fld!(adam_core_separation_arcsec),
-        eph_d_ra: fld!(adam_core_d_ra_arcsec),
-        eph_d_dec: fld!(adam_core_d_dec_arcsec),
-        time: fld!(adam_core_time_ms),
-        od_rms: None,
-        od_chi2: fld!(adam_core_reduced_chi2),
-        od_nobs: fldu!(adam_core_n_obs_used),
-        chi2_rule: Chi2Rule::Always,
-    },
+    // adam-core. The report shows one adam-core, the Rust API (slug
+    // `adam-core-rust`, the id its merge fields and CI job use); the Python
+    // package's runner, rows and fields stay in the data and are not shown. No
+    // emp-vs-adam-core position difference is stored, so propagation pairs it
+    // with JPL only.
     ToolSpec {
         slug: "adam-core-rust",
-        label: "adam-core (Rust)",
+        label: "adam-core",
         color: "#8fd9e6",
         token: Some(("#7fcfdc", "#176070")),
         truth: false,
@@ -322,23 +307,26 @@ pub static TOOLS: &[ToolSpec] = &[
         od_nobs: fldu!(adam_core_rust_n_obs_used),
         chi2_rule: Chi2Rule::Always,
     },
-    // kete and jorbit propagate and time; they store no position difference, so
-    // they appear on the timing slots only.
+    // kete and jorbit propagate and time, and store their position and sky
+    // differences from Horizons. They store no position difference from empyrean,
+    // so propagation pairs them with JPL only. kete also fits orbits: its post-fit
+    // RMS (the combined RA and Dec RMS the merge derives) and observations used.
+    // jorbit runs no orbit determination.
     ToolSpec {
         slug: "kete",
         label: "kete",
         color: "#e6c84a",
         token: Some(("#d9b93a", "#7a6410")),
         truth: false,
-        prop_vs_jpl: None,
+        prop_vs_jpl: fld!(kete_vs_horizons_km),
         prop_vs_emp: None,
-        eph_sep: None,
-        eph_d_ra: None,
-        eph_d_dec: None,
+        eph_sep: fld!(kete_separation_arcsec),
+        eph_d_ra: fld!(kete_d_ra_arcsec),
+        eph_d_dec: fld!(kete_d_dec_arcsec),
         time: fld!(kete_time_ms),
-        od_rms: None,
+        od_rms: fld!(kete_od_rms_arcsec),
         od_chi2: None,
-        od_nobs: None,
+        od_nobs: fldu!(kete_od_n_obs_used),
         chi2_rule: Chi2Rule::Always,
     },
     ToolSpec {
@@ -347,11 +335,11 @@ pub static TOOLS: &[ToolSpec] = &[
         color: "#c49a6c",
         token: Some(("#c49a6c", "#7a5428")),
         truth: false,
-        prop_vs_jpl: None,
+        prop_vs_jpl: fld!(jorbit_vs_horizons_km),
         prop_vs_emp: None,
-        eph_sep: None,
-        eph_d_ra: None,
-        eph_d_dec: None,
+        eph_sep: fld!(jorbit_separation_arcsec),
+        eph_d_ra: fld!(jorbit_d_ra_arcsec),
+        eph_d_dec: fld!(jorbit_d_dec_arcsec),
         time: fld!(jorbit_time_ms),
         od_rms: None,
         od_chi2: None,
@@ -362,7 +350,7 @@ pub static TOOLS: &[ToolSpec] = &[
 
 /// Comparators that can carry rows in a run yet form no Part 1 pair, with the
 /// reason. Every comparator in [`TOOLS`] is offered by a select or is named here;
-/// a test enforces it. Empty today: kete and jorbit pair on timing.
+/// a test enforces it. Empty today: every tool pairs on at least one axis.
 pub static NOT_PAIRABLE: &[(&str, &str)] = &[];
 
 /// The tool with this slug.
@@ -460,8 +448,13 @@ mod tests {
         let layup = tool("layup").unwrap();
         assert_eq!(layup.axes(), ["od_chi2", "od_nobs", "time"]);
         let kete = tool("kete").unwrap();
-        assert_eq!(kete.axes(), ["time"]);
-        let ac = tool("adam-core").unwrap();
+        assert_eq!(
+            kete.axes(),
+            ["prop_pos", "eph", "od_rms", "od_nobs", "time"]
+        );
+        let jorbit = tool("jorbit").unwrap();
+        assert_eq!(jorbit.axes(), ["prop_pos", "eph", "time"]);
+        let ac = tool("adam-core-rust").unwrap();
         assert!(ac.axes().contains(&"eph") && ac.axes().contains(&"prop_pos"));
     }
 

@@ -129,6 +129,43 @@ impl Default for PlanConfig {
 /// Needs the `distribution` feature: the SBDB and Horizons query clients live in
 /// the `empyrean` wrapper.
 #[cfg(feature = "distribution")]
+pub fn fetch_sbdb_only(
+    objects: &[&ValidationObject],
+    sbdb_cache_dir: &std::path::Path,
+) -> Result<usize, String> {
+    use crate::inputs::{InputProduct, missing_input};
+    // The mint legs fetch SBDB only: the Horizons references come from the suite's own client
+    // (`scripts/horizons_mint.py`), never from the engine's, so JPL is not loaded twice and
+    // nothing of the engine's Horizons client reaches the snapshot.
+    let mut n = 0;
+    for obj in objects {
+        match empyrean::query_sbdb(&[obj.sbdb_query], Some(sbdb_cache_dir)) {
+            Ok(b) if !b.orbits.is_empty() => n += 1,
+            Ok(_) => {
+                return Err(missing_input(
+                    obj.name,
+                    InputProduct::Sbdb,
+                    obj.sbdb_query,
+                    sbdb_cache_dir,
+                    "SBDB query returned no orbits",
+                ));
+            }
+            Err(e) => {
+                return Err(missing_input(
+                    obj.name,
+                    InputProduct::Sbdb,
+                    obj.sbdb_query,
+                    sbdb_cache_dir,
+                    &e.to_string(),
+                ));
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// Build the plan from the pinned inputs snapshot.
+#[cfg(feature = "distribution")]
 pub fn build_plan(
     objects: &[&ValidationObject],
     config: &PlanConfig,
@@ -164,24 +201,22 @@ pub fn build_plan(
                 ));
             }
         };
-        let epoch = match sbdb.orbits[0].state.epoch.mjd_tdb() {
-            Ok(t) => t,
-            Err(e) => {
-                // The SBDB record is present but its epoch does not convert —
-                // a malformed pinned input, not a miss. Still fatal: dropping
-                // the object silently shrank the reference.
+        // The catalog epoch is the epoch SBDB publishes its state and covariance together (the
+        // covariance block's), never the orbit-element epoch: every Horizons reference below is
+        // built at it plus each dt. An object whose record publishes no covariance has no catalog
+        // epoch and is refused by name.
+        let seed = crate::seed::load(obj.sbdb_query, sbdb_cache_dir)
+            .map_err(|e| format!("{}: SBDB covariance: {e}", obj.name))?;
+        let epoch = match seed.as_ref() {
+            Some(sd) => sd.epoch_mjd_tdb,
+            None => {
                 return Err(format!(
-                    "{}: SBDB record in the pinned snapshot has an unreadable epoch: {e}",
+                    "{}: the SBDB record publishes no covariance, so the object has no catalog \
+                     epoch; refused by name",
                     obj.name
                 ));
             }
         };
-
-        // The object's own SBDB covariance (with the state it belongs to), or
-        // `None` when the record publishes none. Every uncertainty row starts
-        // from it; nothing is ever made up in its place.
-        let seed = crate::seed::load(obj.sbdb_query, sbdb_cache_dir)
-            .map_err(|e| format!("{}: SBDB covariance: {e}", obj.name))?;
 
         // 2. Horizons IC at SBDB epoch.
         let (ic_pos, ic_vel) = match empyrean::query_horizons_vectors(

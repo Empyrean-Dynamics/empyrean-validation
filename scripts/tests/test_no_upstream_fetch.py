@@ -48,11 +48,20 @@ URL_RE = re.compile(
 ENGINE_JOBS = ["prep", "reference", "reference-heavy", "assemble", "assemble-final", "empyrean", "empyrean-heavy", "reduce"]
 
 
+# Named exemption (owner-approved 2026-12-15): the suite's own Horizons client, the only code
+# that mints Horizons references. It is invoked by the manual mint-inputs workflow and by
+# nothing else (see the guard test below).
+MINT_CLIENT = "horizons_mint.py"
+MINT_CLIENT_REASON = "the suite's own Horizons mint client; run only by mint-inputs.yml"
+
+
 def scanned_files():
     files = [p for p in WF.glob("*.yml") if p.name != "mint-inputs.yml"]
     files += sorted(ACTIONS.rglob("*.yml"))
     files.append(ROOT / "Makefile")
-    files += sorted(p for p in (ROOT / "scripts").glob("*") if p.suffix in (".py", ".sh"))
+    files += sorted(
+        p for p in (ROOT / "scripts").glob("*") if p.suffix in (".py", ".sh") and p.name != MINT_CLIENT
+    )
     files += sorted((ROOT / "runners").glob("*/setup.sh"))
     files += sorted((ROOT / "runners").glob("*/stage_data.py"))
     files += sorted((ROOT / "runners").glob("*/*_offline.py"))
@@ -265,3 +274,18 @@ def test_adam_core_rust_reads_only_its_third_party_folder_by_explicit_path():
                   "earth_latest_high_prec.bpc", "earth_assoc_itrf93.tf", "obscodes_extended.json", "sb441-n16.bsp", "bias.dat")
     }
     assert sentinels == needed, sentinels ^ needed
+
+
+def test_no_validation_job_invokes_the_horizons_mint_client():
+    """The exemption holds only while nothing but mint-inputs.yml runs the client."""
+    assert (ROOT / "scripts" / MINT_CLIENT).is_file(), MINT_CLIENT_REASON
+    offenders = [
+        f"{p.relative_to(ROOT)}"
+        for p in [*WF.glob("*.yml"), *ACTIONS.rglob("*.yml"), ROOT / "Makefile"]
+        if p.name != "mint-inputs.yml"
+        and any(
+            MINT_CLIENT in ln and not ln.lstrip().startswith("#") for ln in p.read_text().splitlines()
+        )
+    ]
+    assert not offenders, f"{MINT_CLIENT} is invoked outside mint-inputs.yml: {offenders}"
+    assert MINT_CLIENT in (WF / "mint-inputs.yml").read_text()

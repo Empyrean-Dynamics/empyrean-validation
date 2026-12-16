@@ -43,7 +43,7 @@ def test_no_od_rows_selects_nothing(runner):
 def test_every_row_carries_the_version_and_settings_even_a_failed_one(runner, tmp_path):
     row = od("Eros", None)
     out = runner.process_od_row(row, {}, tmp_path, image="img", platform="p", timeout_s=1.0,
-                                source_version="orbfit abc123", sun=None,
+                                source_version="orbfit abc123",
                                 massive=[])  # fails before the seed
     assert out["orbfit_error"]  # no fixture: a named failure
     assert out["orbfit_version"] == "orbfit abc123"

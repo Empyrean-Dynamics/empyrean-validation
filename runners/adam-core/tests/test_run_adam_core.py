@@ -3,8 +3,8 @@
     runners/adam-core/.venv/bin/python -m pytest runners/adam-core/tests -q
 
 Pure tests (record shapes, PSV normalization, self-perturber labels) run anywhere.
-Tests that touch adam_core / adam-assist are integration tests: they ``importorskip``
-the stack, so they are skipped when the venv is absent.
+Tests that touch adam_core / adam-assist are integration tests: they import
+the stack and FAIL when the venv is absent (run `make setup-adam-core`).
 """
 
 from __future__ import annotations
@@ -99,7 +99,7 @@ def test_self_perturber_labels():
 
 
 def test_od_profile_models_names_the_public_pipeline():
-    pytest.importorskip("adam_core")
+    import adam_core  # noqa: F401  (absent = a failure by name, never a skip)
     assert C.od_profile_models() == ["Efcc18CatalogBiasCorrection", "NightlyBatchDeweighting"]
 
 
@@ -110,7 +110,7 @@ def test_the_public_profile_applies_no_vfc2017_transform_so_sigmafill_stays_the_
     still fills missing sigma with the shared sigmafill before the fit. A release that
     puts a VFC2017 transform into the default profile must make this test fail, so the
     relation between that transform and sigmafill is decided, not inherited."""
-    pytest.importorskip("adam_core")
+    import adam_core  # noqa: F401  (absent = a failure by name, never a skip)
     from adam_core.orbit_determination import CORE_OD_V1
 
     names = C.od_profile_models()
@@ -130,13 +130,13 @@ def test_setup_pins_the_release_pair_this_channel_documents():
     core = re.search(r'ADAM_CORE_VERSION="\$\{ADAM_CORE_VERSION:-([0-9.]+)\}"', setup).group(1)
     assist = re.search(r'ADAM_ASSIST_VERSION="\$\{ADAM_ASSIST_VERSION:-([0-9.]+)\}"', setup).group(1)
     assert (core, assist) == ("0.8.0", "0.7.0")
-    pytest.importorskip("adam_core")
+    import adam_core  # noqa: F401  (absent = a failure by name, never a skip)
     assert (version("adam-core"), version("adam-assist")) == (core, assist)
 
 
 # ── integration tests (need the venv) ───────────────────────
 
-adam_core = pytest.importorskip("adam_core")
+import adam_core  # absent = a failure by name, never a skip
 
 # The manifest's adam-core/ folder holds exactly these two files, by hash.
 REGISTERED_SHA = {
@@ -157,7 +157,7 @@ def adam_core_dir(tmp_path_factory):
     else:
         src = Path.home() / ".empyrean" / "data"
         if not all((src / n).is_file() for n in REGISTERED_SHA):
-            pytest.skip("registered kernels absent (set ADAM_CORE_DATA_DIR)")
+            pytest.fail("registered kernels absent (set ADAM_CORE_DATA_DIR)")
         d = tmp_path_factory.mktemp("adam-core")
         for n in REGISTERED_SHA:
             (d / n).symlink_to(src / n)
@@ -276,13 +276,11 @@ def test_od_one_self_perturber_unsupported():
     assert "self-perturber" in res["adam_core_unsupported"]
 
 
-@pytest.mark.skipif(not (RUNNER.parent.parent / "fixtures" / "psv").is_dir(),
-                    reason="PSV fixtures not fetched (make fixtures)")
 def test_build_source_catalog_drops_space_based():
     """A fixture with space-based rows yields a positive dropped count and a fittable catalog."""
     fx = RUNNER.parent.parent / "fixtures" / "psv" / "2010 TK7.psv"
     if not fx.exists():
-        pytest.skip("2010 TK7 fixture absent")
+        pytest.fail("2010 TK7 fixture absent")
     ok = R.resolvable_fn()
     catalog, assoc, n_dropped, droppable, n_parsed, _ss = C.build_source_catalog(fx.read_text(), "2010 TK7", ok)
     assert n_parsed > 0
@@ -459,10 +457,10 @@ def test_the_catalog_covariance_is_adam_cores_own_ades_covariance():
     np.testing.assert_allclose(ours, theirs, rtol=1e-14, atol=0.0)
 
 
-# ── the fitted epoch is TDB ─────────────────────────────────
+# ── the fitted epoch is written as adam-core holds it ───────
 
 
-def test_the_fitted_epoch_helper_converts_utc_to_tdb():
+def test_the_fitted_epoch_helper_reports_the_epoch_in_the_scale_the_coordinates_carry():
     from adam_core.coordinates import CartesianCoordinates, Origin
     from adam_core.time import Timestamp
 
@@ -472,14 +470,13 @@ def test_the_fitted_epoch_helper_converts_utc_to_tdb():
         time=Timestamp.from_mjd([utc], scale="utc"),
         origin=Origin.from_kwargs(code=["SOLAR_SYSTEM_BARYCENTER"]), frame="equatorial",
     )
-    # TDB - UTC in 2021: 32.184 s + 37 leap seconds, plus TDB - TT under 2 ms.
-    assert 69.182 < (C.fitted_epoch_mjd_tdb(coords) - utc) * 86400.0 < 69.186
+    # The helper converts nothing: the MJD is the UTC one, labelled `utc`. The harness
+    # converts it to TDB with the engine.
+    assert C.fitted_epoch(coords) == (utc, "utc")
 
 
-@pytest.mark.skipif(not (RUNNER.parent.parent / "fixtures" / "psv" / "2008 LC18.psv").is_file(),
-                    reason="PSV fixtures not fetched (make fixtures)")
-def test_od_one_writes_the_fitted_epoch_in_tdb(adam_core_dir, monkeypatch):
-    """The fit comes back in the observations' UTC; the row carries its TDB MJD."""
+def test_od_one_writes_the_fitted_epoch_as_adam_core_holds_it(adam_core_dir, monkeypatch):
+    """The fit comes back in the observations' UTC; the row carries that MJD and its scale."""
     seen = []
     real = C.to_bary_equatorial
 
@@ -494,9 +491,9 @@ def test_od_one_writes_the_fitted_epoch_in_tdb(adam_core_dir, monkeypatch):
     t = seen[-1].time
     assert t.scale == "utc"
     utc = t.mjd()[0].as_py()
-    assert res["adam_core_epoch_mjd_tdb"] == t.rescale("tdb").mjd()[0].as_py()
-    # TDB - UTC in 2008: 32.184 s + 33 leap seconds, plus TDB - TT under 2 ms.
-    assert 65.182 < (res["adam_core_epoch_mjd_tdb"] - utc) * 86400.0 < 65.186
+    assert res["adam_core_epoch_mjd"] == utc
+    assert res["adam_core_epoch_scale"] == "utc"
+    assert "adam_core_epoch_mjd_tdb" not in res
 
 
 # ── object legs and the per-object cap ──────────────────────
@@ -523,8 +520,6 @@ def test_objects_naming_an_object_outside_the_plan_is_refused_before_anything_lo
     assert "registered kernel" not in r.stderr and "no adam-core data directory" not in r.stderr
 
 
-@pytest.mark.skipif(not (RUNNER.parent.parent / "fixtures" / "psv" / "2008 LC18.psv").is_file(),
-                    reason="PSV fixtures not fetched (make fixtures)")
 def test_a_capped_object_is_a_named_row_and_the_cap_is_recorded(adam_core_dir, tmp_path):
     """The child is killed at the cap; the row says so, carries its wall time, and
     every row's settings record the cap. The log shows a line before and after."""
@@ -544,3 +539,33 @@ def test_a_capped_object_is_a_named_row_and_the_cap_is_recorded(adam_core_dir, t
     assert row["adam_core_settings"]["od_timeout_min"].startswith("0.001: each object is fit in its own child process")
     assert "[1/1] 2008 LC18 ... fitting (cap 0.001 min)" in r.stderr
     assert "TIMED OUT" in r.stderr
+
+
+def test_the_native_epoch_is_the_coordinates_own_time_not_a_requested_one():
+    """adam-core's epoch and scale are read off the coordinates it returned."""
+    from adam_core.coordinates import CartesianCoordinates, Origin
+    from adam_core.time import Timestamp
+
+    t = 60000.123456
+    coords = CartesianCoordinates.from_kwargs(
+        x=[1.0], y=[0.0], z=[0.0], vx=[0.0], vy=[0.017], vz=[0.0],
+        time=Timestamp.from_mjd([t], scale="tdb"),
+        origin=Origin.from_kwargs(code=["SOLAR_SYSTEM_BARYCENTER"]), frame="equatorial",
+    )
+    n = C.native_state(coords, [1.0, 0.0, 0.0])
+    assert n["epoch_mjd"] == coords.time.mjd()[0].as_py()
+    assert abs(n["epoch_mjd"] - t) < 1e-9 and n["time_scale"] == "tdb"
+
+
+def test_the_native_sky_carries_the_ephemeris_coordinates_own_epoch_and_scale():
+    from adam_core.coordinates import SphericalCoordinates, Origin
+    from adam_core.time import Timestamp
+
+    t = 60030.000123
+    sc = SphericalCoordinates.from_kwargs(
+        rho=[2.0], lon=[10.0], lat=[5.0], vrho=[0.0], vlon=[0.0], vlat=[0.0],
+        time=Timestamp.from_mjd([t], scale="tdb"),
+        origin=Origin.from_kwargs(code=["SOLAR_SYSTEM_BARYCENTER"]), frame="equatorial",
+    )
+    n = C.native_sky(sc, 10.0, 5.0, 2.0)
+    assert abs(n["epoch_mjd"] - t) < 1e-9 and n["time_scale"] == "tdb"

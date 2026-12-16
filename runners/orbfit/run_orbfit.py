@@ -20,10 +20,10 @@ conditions instead of from a previous MPC solution:
   1. **Seed** — each OD object's initial condition (Cartesian state at
      `epoch_mjd_tdb`) is taken from the plan (the object's propagation /
      ephemeris rows carry `ic_pos_au` / `ic_vel_au_d`, ICRF, SSB-centered).
-     OrbFit's osculating elements are *heliocentric*, so we subtract the
-     Sun's SSB state at the IC epoch, read from the registered DE440
-     (`--de440`, the orbfit/ folder of the third-party tool set) by the
-     shared helper `runners/sunstate`, then rotate ICRF -> ecliptic-J2000
+     OrbFit's osculating elements are *heliocentric*: the plan's sidecar
+     (`--tool-inputs`, written by `strip-plan`) carries the state already
+     made heliocentric by empyrean at the IC epoch, with the epoch in TT. The
+     runner passes it through and rotates ICRF -> ecliptic-J2000
      (OrbFit's `ECLM J2000` reference system) and write an OEF2.0 `CAR`
      seed at `epoch/<desig>.eq0`.
 
@@ -34,9 +34,8 @@ conditions instead of from a previous MPC solution:
      `neofit2.x`'s initial propagation (`ever_pitkin` overflow, singular
      normal matrix) so the differential correction never converges. With
      the Sun subtracted, Apophis fits cleanly. There is no raw-SSB
-     fallback: the plan the suite runs carries no Sun state, so the runner
-     refuses to start without the DE440 file, and every row records the
-     seed's origin and the file's sha256.
+     fallback: a row with no prepared heliocentric input is refused by name,
+     and every row records the seed's origin.
 
      This is a *refit from empyrean's IC*, not an independent
      initial-orbit determination: the seed lands the differential
@@ -86,15 +85,20 @@ OrbFit-specific fields emitted per row:
     orbfit_n_obs_total       observations submitted
     orbfit_time_ms           wall-clock per row (dominated by qemu on
                               Apple Silicon; the image is amd64-only)
-    orbfit_orbit_pos_au      fitted Cartesian position (AU, ICRF,
-                              heliocentric) at OrbFit's fit epoch
+    orbfit_orbit_pos_au      fitted Cartesian position (AU, ecliptic J2000,
+                              heliocentric) at OrbFit's fit epoch, as OrbFit wrote it
     orbfit_orbit_vel_au_d    fitted Cartesian velocity (AU/day)
-    orbfit_epoch_mjd_tdb     fit epoch (arc-weighted center; MJD TDT,
-                              treated as ~= TDB, sub-ms offset)
-    orbfit_covariance_6x6    fitted 6x6 Cartesian covariance (ecliptic
-                              J2000, OrbFit's native frame — the state
-                              is rotated to ICRF but the covariance is
-                              emitted verbatim for reference)
+    orbfit_epoch_mjd_tt      fit epoch as OrbFit writes it (arc-weighted center;
+                              MJD TDT = TT)
+    orbfit_epoch_scale       "TT": the scale `orbfit_epoch_mjd_tt` is in (the harness
+                              moves it to TDB; this runner converts nothing)
+    orbfit_covariance_frame  "ecliptic_j2000": the frame of `orbfit_covariance_6x6` and of
+                              the state, as OrbFit wrote them
+    orbfit_covariance_6x6    fitted 6x6 Cartesian covariance of the state
+                              block, heliocentric ecliptic J2000, as OrbFit
+                              wrote it (au, au/day); read from the whole COV
+                              block, whatever its width (6x6, or 7x7 / 8x8
+                              with non-gravitational parameters)
     orbfit_is_nongrav        whether the ngr option file was used
     orbfit_left_out_naif     the excluded AST17 body neofit2.x reported
                               leaving out of the object's forces (NAIF id)
@@ -137,8 +141,8 @@ DEFAULT_IMAGE = (
     "0a72ed7c2c528e0e3fe24a0f280a251f6ab610eb3d5e1d63dbf0f2bd20104f64"
 )
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # runners/ -> sunstate
-from sunstate.de440_sun import SpkError, SunEphemeris  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "toolinputs"))
+import tool_inputs  # noqa: E402
 
 # OrbFit's WORKDIR inside the container. Its bin/lib/ast_files symlinks are
 # relative to this, so we mount our scratch as a sibling subdirectory
@@ -249,36 +253,8 @@ def neofit_reports_leaving_out(stdout: str, name: str) -> bool:
     """True when neofit2.x's own output says its self-perturbation check left `name` out."""
     return re.search(rf"self perturbation of\s+{re.escape(name)}\s+avoided", stdout or "") is not None
 
-# Obliquity at J2000.0 (IAU 1976). empyrean's ICRF (equatorial) Cartesian
-# states rotate to OrbFit's ECLM J2000 (ecliptic) by a rotation about the
-# X axis (vernal equinox) through +epsilon:
-#   x_ecl =  x_icrf
-#   y_ecl =  cos(e)*y_icrf + sin(e)*z_icrf
-#   z_ecl = -sin(e)*y_icrf + cos(e)*z_icrf
-# The inverse (ecliptic -> ICRF) flips the sign of the sin(e) terms.
-_J2000_OBL_RAD = math.radians(23.439_291_111_111_11)
-_COS_OBL = math.cos(_J2000_OBL_RAD)
-_SIN_OBL = math.sin(_J2000_OBL_RAD)
-
-
-def icrf_to_ecliptic(v: List[float]) -> List[float]:
-    """Rotate an ICRF (equatorial-J2000) 3-vector to ecliptic J2000."""
-    x, y, z = v
-    return [
-        x,
-        _COS_OBL * y + _SIN_OBL * z,
-        -_SIN_OBL * y + _COS_OBL * z,
-    ]
-
-
-def ecliptic_to_icrf(v: List[float]) -> List[float]:
-    """Rotate an ecliptic-J2000 3-vector back to ICRF (equatorial J2000)."""
-    x, y, z = v
-    return [
-        x,
-        _COS_OBL * y - _SIN_OBL * z,
-        _SIN_OBL * y + _COS_OBL * z,
-    ]
+# The frames are the harness's: empyrean prepares the seed in OrbFit's own ECLM J2000 and this
+# runner writes OrbFit's result as OrbFit wrote it, labelled. It rotates nothing.
 
 
 # ───────────────────────────────────────────────────────────────────
@@ -294,15 +270,12 @@ def write_eq0_seed(
 ) -> str:
     """Return the OEF2.0 `CAR` seed-orbit text for `epoch/<desig>.eq0`.
 
-    `ic_pos_au` / `ic_vel_au_d` are the ICRF Cartesian heliocentric seed
-    state at `epoch_mjd_tdb` (the Sun from the registered DE440, see
-    `process_od_row`). They are
-    rotated to ecliptic J2000 and written as a `CAR` record, which
-    OrbFit reads as the seed for the differential correction.
+    `ic_pos_au` / `ic_vel_au_d` are the heliocentric Cartesian seed state in ecliptic J2000
+    (OrbFit's own frame) at `epoch_mjd_tdb` (a TT date: the name is the argument's old one),
+    made so by empyrean (see `process_od_row`). They are written as a `CAR` record, which
+    OrbFit reads as the seed for the differential correction. Nothing is rotated here.
     """
-    pos_ecl = icrf_to_ecliptic(list(ic_pos_au))
-    vel_ecl = icrf_to_ecliptic(list(ic_vel_au_d))
-    state = pos_ecl + vel_ecl
+    state = list(ic_pos_au) + list(ic_vel_au_d)
     car = " ".join(f"{c: .15E}" for c in state)
     return (
         "format  = 'OEF2.0'       ! file format\n"
@@ -442,9 +415,10 @@ def _parse_neofit_outputs(postfit: Path, rwo: Path) -> Dict[str, Any]:
 
     `eq0_postfit` holds the fitted orbit in several coordinate records
     (EQU, KEP, CAR, COM); we read the `CAR` block (Cartesian, ecliptic
-    J2000) and its trailing `COV` block. The fitted state is rotated
-    ecliptic -> ICRF; the covariance is emitted in OrbFit's native
-    ecliptic frame.
+    J2000) and its trailing `COV` block (the whole covariance, whatever its
+    width). The fitted state and the covariance's leading 6x6 block (`covariance_6x6`) are
+    returned as OrbFit wrote them, in ecliptic J2000; the epoch is OrbFit's TDT (TT)
+    date, as written (`epoch_mjd_tt`). The harness rotates and converts.
     """
     lines = postfit.read_text().splitlines()
 
@@ -464,7 +438,8 @@ def _parse_neofit_outputs(postfit: Path, rwo: Path) -> Dict[str, Any]:
                 if mm:
                     car_epoch = _f(mm.group(1))
                     break
-            # COV block (7 records x 3 = 21 upper-triangle values) follows.
+            # The COV block follows: the upper triangle of the whole covariance, 3
+            # values a line (21 for a 6x6, 28 for 7x7, 36 for 8x8 with A1 and A2).
             cov_vals: List[float] = []
             for j in range(i + 1, len(lines)):
                 cs = lines[j].strip()
@@ -472,25 +447,25 @@ def _parse_neofit_outputs(postfit: Path, rwo: Path) -> Dict[str, Any]:
                     cov_vals.extend(_f(t) for t in cs.split()[1:])
                 elif cs.startswith("NGR "):
                     ngr_a = [_f(t) for t in cs.split()[1:]]
-                elif cs.startswith(("CAR ", "KEP ", "EQU ", "COM ")):
+                elif cs.startswith(("CAR ", "KEP ", "EQU ", "COM ", "COT ")):
                     break  # next record — stop before its COV block
-            if len(cov_vals) >= 21:
-                cov_ecl = _unpack_upper_triangle(cov_vals[:21])
+            if cov_vals:
+                cov_ecl = _unpack_upper_triangle(cov_vals)
             break
 
     if car_state is None:
         raise ValueError("no CAR record in post-fit orbit file")
 
-    pos_icrf = ecliptic_to_icrf(car_state[0:3])
-    vel_icrf = ecliptic_to_icrf(car_state[3:6])
-
     rms_arcsec, n_used, n_rejected, error_model = _parse_rwo(rwo)
 
     return {
-        "orbit_pos_au": pos_icrf,
-        "orbit_vel_au_d": vel_icrf,
-        "epoch_mjd_tdb": car_epoch,
-        "covariance_6x6_ecl": cov_ecl,
+        # As OrbFit wrote them: heliocentric ECLM J2000 (state and covariance), epoch TDT (TT).
+        "orbit_pos_au": car_state[0:3],
+        "orbit_vel_au_d": car_state[3:6],
+        "epoch_mjd_tt": car_epoch,
+        # The state block (the first six rows and columns) of the whole COV block, which is
+        # wider with non-gravitational parameters; selecting it converts nothing.
+        "covariance_6x6": [row[:6] for row in cov_ecl[:6]] if cov_ecl is not None else None,
         "nongrav_a": ngr_a,
         "rms_arcsec": rms_arcsec,
         "n_obs_used": n_used,
@@ -535,11 +510,22 @@ def _parse_rwo(rwo: Path) -> Tuple[float, int, int, str]:
 
 
 def _unpack_upper_triangle(packed: List[float]) -> List[List[float]]:
-    """Expand a row-major 21-element upper triangle into a 6x6 matrix."""
-    out = [[0.0] * 6 for _ in range(6)]
+    """Expand a row-major upper triangle into a square symmetric matrix.
+
+    The width is the n with n(n+1)/2 == len(packed): 21 values are the 6x6 of a
+    gravity-only fit, 28 the 7x7 of a fit with one non-gravitational parameter, 36
+    the 8x8 of A1 and A2. A length that is no triangular number is refused, never
+    cut to the first 21.
+    """
+    n = 0
+    while n * (n + 1) // 2 < len(packed):
+        n += 1
+    if n * (n + 1) // 2 != len(packed) or n < 6:
+        raise ValueError(f"{len(packed)} COV values are not the upper triangle of a matrix of at least 6x6")
+    out = [[0.0] * n for _ in range(n)]
     k = 0
-    for i in range(6):
-        for j in range(i, 6):
+    for i in range(n):
+        for j in range(i, n):
             out[i][j] = packed[k]
             out[j][i] = packed[k]
             k += 1
@@ -574,8 +560,7 @@ def _lookup_ic(
     itself (a future plan may add it), else take the first sibling row
     that has one.
 
-    The Sun's state at the IC epoch comes from the registered DE440
-    (`process_od_row`), not from the plan.
+    The heliocentric seed comes from the plan's sidecar (`tool_inputs`), prepared by empyrean.
     """
     ic: Optional[Dict[str, Any]] = None
     for row in rows_by_object.get(object_name, []):
@@ -587,6 +572,7 @@ def _lookup_ic(
                 "ic_a1": row.get("ic_a1"),
                 "ic_a2": row.get("ic_a2"),
                 "ic_a3": row.get("ic_a3"),
+                "tool_inputs": row.get("tool_inputs"),
             }
             break
     return ic
@@ -613,7 +599,7 @@ ORBFIT_SETTINGS = {
     "options": "the image's unit_tests neofit.nop.std (gravity) or neofit.nop.ngr "
     "(non-grav objects)",
     "rejection": "OrbFit's own CMC2003 outlier rejection",
-    "seed": "the plan's initial state, heliocentric where the plan carries the Sun's state",
+    "seed": "the catalog state made heliocentric (epoch in TT) by empyrean before the run",
     "perturbers": "the planets and the image's AST17 massive asteroids; a body the plan "
     "excludes is left out by neofit2.x's own self-perturbation check",
     "self_perturbers": "",  # the plan's excluded AST17 bodies, left out; set in main()
@@ -657,7 +643,6 @@ def process_od_row(
     platform: str,
     timeout_s: float,
     source_version: str,
-    sun: SunEphemeris,
     massive: list[str],
 ) -> Dict[str, Any]:
     """Refit one OD object through OrbFit and decorate its row.
@@ -691,7 +676,8 @@ def process_od_row(
         return out
 
     # ── observations ────────────────────────────────────────────────
-    psv_path = psv_dir / f"{object_name}.psv"
+    # The pinned fixtures name a file with every `/` of the object's name as `_`.
+    psv_path = psv_dir / f"{object_name.replace('/', '_')}.psv"
     if not psv_path.exists():
         return fail(f"no observation fixture at {psv_path}")
     obs_psv = psv_path.read_text()
@@ -708,17 +694,15 @@ def process_od_row(
     desig = leave_out if leave_out is not None else _orbfit_designation(object_name)
     is_ngr = _is_nongrav(ic)
 
-    # OrbFit's osculating elements are heliocentric; empyrean's IC is
-    # SSB-centred. Subtract the Sun's SSB state at the IC epoch from the
-    # registered DE440 (see the module docstring).
-    try:
-        sun_pos, sun_vel = sun.state(ic["epoch_mjd_tdb"] + 2_400_000.5)
-    except SpkError as e:
-        return fail(f"no Sun state at the IC epoch: {e}")
-    seed_pos = [p - s for p, s in zip(ic["ic_pos_au"], sun_pos)]
-    seed_vel = [v - s for v, s in zip(ic["ic_vel_au_d"], sun_vel)]
-    out["orbfit_seed_origin"] = "heliocentric (Sun from the registered DE440)"
-    seed_eq0 = write_eq0_seed(desig, seed_pos, seed_vel, ic["epoch_mjd_tdb"])
+    # OrbFit's osculating elements are heliocentric ecliptic: empyrean prepared the seed (the
+    # sidecar's `orbfit` input: heliocentric ECLM J2000, au, au/day, epoch as an MJD in TT).
+    inp = (ic.get("tool_inputs") or {}).get("orbfit")
+    want = {"frame": "ecliptic_j2000", "origin": "sun", "time_scale": "tt", "distance_unit": "au"}
+    if inp is None or {k: inp.get(k) for k in want} != want:
+        return fail("the plan row carries no heliocentric seed prepared for OrbFit "
+                    f"(tool_inputs['orbfit']: {inp})")
+    out["orbfit_seed_origin"] = "heliocentric (prepared by empyrean)"
+    seed_eq0 = write_eq0_seed(desig, inp["pos"], inp["vel"], inp["epoch_mjd"])
 
     t0 = time.monotonic()
     res, err = run_neofit_container(
@@ -742,8 +726,12 @@ def process_od_row(
     out["orbfit_n_obs_total"] = res["n_obs_total"]
     out["orbfit_orbit_pos_au"] = res["orbit_pos_au"]
     out["orbfit_orbit_vel_au_d"] = res["orbit_vel_au_d"]
-    out["orbfit_epoch_mjd_tdb"] = res["epoch_mjd_tdb"]
-    out["orbfit_covariance_6x6"] = res["covariance_6x6_ecl"]
+    # OrbFit's epoch is a TDT (TT) date: kept as written and labelled `TT`; the harness moves
+    # it to TDB. State and covariance are as OrbFit wrote them, labelled ecliptic J2000.
+    out["orbfit_epoch_mjd_tt"] = res["epoch_mjd_tt"]
+    out["orbfit_epoch_scale"] = "TT"
+    out["orbfit_covariance_6x6"] = res["covariance_6x6"]
+    out["orbfit_covariance_frame"] = "ecliptic_j2000"
     out["orbfit_is_nongrav"] = is_ngr
     out["orbfit_nongrav_a"] = res["nongrav_a"]
     out["orbfit_error_model"] = res["error_model"]
@@ -799,11 +787,11 @@ def main() -> int:
         help="ADES PSV observation fixtures (default: ../../fixtures/psv)",
     )
     parser.add_argument(
-        "--de440",
+        "--tool-inputs",
         required=True,
         type=Path,
-        help="de440.bsp from the orbfit/ folder of the third-party tool set: the "
-        "Sun's barycentric state that makes the seed heliocentric",
+        help="the sidecar `empyrean-validation strip-plan` writes beside the plan: the catalog "
+        "state made heliocentric for OrbFit by empyrean",
     )
     parser.add_argument("--image", default=DEFAULT_IMAGE)
     parser.add_argument(
@@ -844,23 +832,14 @@ def main() -> int:
         print(f"error: PSV fixture dir not found at {args.psv_dir}", file=sys.stderr)
         return 2
 
-    try:
-        sun = SunEphemeris(args.de440)
-    except SpkError as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 2
-    de440_sha = sun.sha256()
-    ORBFIT_SETTINGS["seed"] = (
-        "the plan's initial state made heliocentric with the Sun from "
-        f"{args.de440.name} (sha256 {de440_sha[:16]})"
-    )
     print(f"OrbFit runner ({args.image}, --platform {args.platform})")
-    print(f"  sun:  {args.de440} (sha256 {de440_sha})")
+    print(f"  tool inputs: {args.tool_inputs}")
     print(f"  plan: {args.plan}")
     print(f"  psv:  {args.psv_dir}")
     with open(args.plan) as f:
         plan = json.load(f)
     rows = plan if isinstance(plan, list) else plan.get("rows", [])
+    tool_inputs.attach(rows, args.tool_inputs)
 
     rows_by_object: Dict[str, List[Dict[str, Any]]] = {}
     for r in rows:
@@ -917,7 +896,6 @@ def main() -> int:
             platform=args.platform,
             timeout_s=args.timeout,
             source_version=source_version,
-            sun=sun,
             massive=massive,
         )
         out_rows.append(decorated)

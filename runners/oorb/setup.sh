@@ -31,8 +31,12 @@ PREFIX="${1:-$SCRIPT_DIR/install}"
 BUILD_DIR="$SCRIPT_DIR/build"
 NPROC="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
 # Pinned: the commit whose OBSCODE.dat, ET-UT.dat and TAI-UTC.dat the oorb/
-# folder of the third-party tool set carries (master of 2026-08-20).
-OORB_COMMIT="${OORB_COMMIT:-02278424f6c13a5c653a5e3ab021aa4ccc537966}"
+# folder of the third-party tool set carries (master of 2026-08-20), moved 2026-12-15 to
+# 2334c5c, whose only changes are Gaia DR4 processing and "iterative solution for light-time
+# correction is now default": measured on 70 ephemeris rows of the 10-object run, the new
+# commit moves RA/Dec by a median 0 and at most 3 mas against 02278424 (the ephemeris
+# difference from Horizons is unchanged: median 0.193 arcsec both).
+OORB_COMMIT="${OORB_COMMIT:-2334c5c0a351ff11d13502ee6436abebd0b138bc}"
 
 echo "OpenOrb setup"
 echo "  build dir: $BUILD_DIR"

@@ -1,0 +1,118 @@
+
+/* ═══════ Like-for-like cards: every row reads grey against blue ═══════
+   Blue band  = empyrean, median to p90, on the objects of that row
+                (its own row: all objects; a tool's row: the objects that tool ran).
+   Grey mark  = the tool on that row: ring at its median, tick at its p90.
+   Right-hand column = objects run, in the fit-bar language: solid = run, hatch = not run.
+   Text sits on the first line of a row, marks on the second.
+   --dec: decades across the axis.  The band is the accent at reduced alpha. */
+  :root { --vq-band: rgba(91, 155, 213, 0.26); --vq-hover: rgba(91, 155, 213, 0.07); }
+  :root.theme-light { --vq-band: rgba(45, 109, 163, 0.20); --vq-hover: rgba(45, 109, 163, 0.06); }
+  .vq-list { font-family: var(--ed-font-body); font-size: 12px; }
+  .vq-head, .vq-g, .vq-axis { display: grid; grid-template-columns: minmax(0, 1fr) 52px; column-gap: 12px; }
+  .vq-head { margin-bottom: 2px; font-size: 11px; line-height: 14px; color: var(--ed-text-secondary); white-space: nowrap; }
+  .vq-head .hn { justify-self: end; }
+  .vq-head .hc { justify-self: end; }
+  .vq { margin: 0 -6px 2px; }
+  .vq > summary { display: block; list-style: none; cursor: pointer; padding: 1px 6px 3px; border-radius: 4px; }
+  .vq > summary::-webkit-details-marker { display: none; }
+  .vq > summary:hover { background: var(--vq-hover); }
+  .vq > summary:focus-visible { outline: 2px solid var(--ed-focus-ring); outline-offset: 1px; }
+  .vq.st { padding: 1px 6px 3px; }
+  .vq-g { row-gap: 1px; align-items: center; }
+  .vq.me { margin-bottom: 7px; padding-bottom: 6px; border-bottom: 1px solid var(--ed-chart-grid); }
+  .vq.me.st { padding-bottom: 9px; }
+  .vq.me.solo { margin-bottom: 0; padding-bottom: 0; border-bottom: 0; }
+  .vq-l1 { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; min-width: 0; line-height: 15px; }
+  .vq-t { color: var(--ed-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .vq-t small { font-size: 11px; color: var(--ed-text-secondary); margin-left: 6px; }
+  .pm { font-style: normal; }
+  .pm::after { content: "+"; margin-left: 7px; font-family: var(--ed-font-mono); font-size: 11px; font-weight: 400; color: var(--ed-text-secondary); }
+  details[open] > summary .pm::after { content: "\2212"; }
+  summary:hover .pm::after { color: var(--ed-accent); }
+  .vq.me .vq-t { color: var(--ed-text-primary); font-weight: 600; }
+  .vq-n { font-family: var(--ed-font-mono); font-variant-numeric: tabular-nums; font-size: 12px; white-space: nowrap; color: var(--ed-text-secondary); }
+  .vq-l1 { flex-wrap: wrap; }
+  .vq-w3 { flex-basis: 100%; text-align: right; margin: 0; font-family: var(--ed-font-mono); font-size: 11px; color: var(--ed-text-muted); white-space: nowrap; }
+  .vq-n b { color: var(--ed-text-primary); font-weight: 600; }
+  .vq-c { font-family: var(--ed-font-mono); font-variant-numeric: tabular-nums; font-size: 11px; line-height: 15px; text-align: right; white-space: nowrap; color: var(--ed-text-secondary); }
+  .vq-c b { color: var(--ed-text-secondary); font-weight: 500; }
+  .vq.me .vq-c b { color: var(--ed-text-primary); font-weight: 600; }
+  /* The lane: a 14px plot row. Marks are positioned in % of .vq-plot, inset so edge marks are not clipped. */
+  .vq-lane { position: relative; display: block; height: 14px; padding: 0 6px; }
+  .vq-lane::before { content: ""; position: absolute; left: 0; right: 0; top: 50%; border-top: 1px solid var(--ed-chart-grid); }
+  .vq-plot { position: relative; display: block; height: 100%;
+    background-image: linear-gradient(to right, var(--ed-chart-grid) 1px, transparent 1px); background-size: calc((100% - 1px) / var(--dec)) 100%; background-repeat: repeat-x; }
+  .vq-plot > i, .vq-key .g > i { position: absolute; display: block; }
+  .eb { top: 0; bottom: 0; background: var(--vq-band); border-left: 2px solid var(--ed-accent); border-right: 2px solid var(--ed-accent); border-radius: 1px; }
+  .vq-plot .flr { top: -3px; bottom: -3px; border-left: 1px dashed var(--ed-text-secondary); }
+  .rng { top: 6px; height: 2px; background: var(--ed-text-secondary); }
+  .dot { top: 2px; width: 10px; height: 10px; margin-left: -5px; border-radius: 50%; background: var(--ed-surface); border: 2px solid var(--ed-text-secondary); }
+  .tick { top: 1px; height: 12px; width: 2px; margin-left: -1px; background: var(--ed-text-secondary); }
+  .vq .vr-bar { height: 8px; border-radius: 2px; }
+  .vq-more { margin: 3px 6px 6px; padding: 7px 9px; border-radius: 4px; background: var(--ed-surface-raised); font-size: 12px; line-height: 1.5; color: var(--ed-text-secondary); font-weight: 400; }
+  .vq-more b { font-weight: 500; color: var(--ed-text-primary); }
+  .vq-more .mono { font-family: var(--ed-font-mono); font-size: 11.5px; color: var(--ed-text-primary); white-space: nowrap; }
+  .vq-more .pop { color: var(--ed-text-primary); }
+  .vq-axis { margin-top: 1px; }
+  summary .vq-axis { margin-top: 3px; }
+  .vq-axis .ax { position: relative; height: 20px; margin: 0 6px; border-top: 1px solid var(--ed-text-muted); font-family: var(--ed-font-mono); font-size: 11px; color: var(--ed-text-secondary);
+    background-image: linear-gradient(to right, var(--ed-text-muted) 1px, transparent 1px); background-size: calc((100% - 1px) / var(--dec)) 4px; background-repeat: repeat-x; }
+  .vq-axis .ax span { position: absolute; top: 6px; white-space: nowrap; line-height: 13px; transform: translateX(-50%); }
+  .vq-axis .ax span.lo { transform: none; }
+  .vq-axis .ax.two { height: 34px; }
+  .vq-axis .ax span.fl { top: 20px; font-family: var(--ed-font-body); color: var(--ed-text-secondary); }
+  /* The key: the two marks drawn one above the other, their ends labelled once. */
+  .vq-card footer { align-items: flex-end; }
+  .vq-key { display: grid; grid-template-columns: auto 60px auto; justify-content: start; column-gap: 8px; row-gap: 1px; align-items: center; flex: none; white-space: nowrap; font-size: 12px; line-height: 14px; color: var(--ed-text-secondary); }
+  .vq-key .ends { display: flex; justify-content: space-between; margin: 0 -9px 0 -12px; font-size: 11px; line-height: 13px; }
+  .vq-key .g { position: relative; display: block; height: 14px; margin: 0 1px 0 5px; }
+  /* Orbit determination: what was and was not compared with JPL */
+  .vq-null { margin: 4px 0 0; font-size: 12px; line-height: 1.4; color: var(--ed-text-secondary); font-weight: 400; }
+  .vq-sec.first { margin: 0 0 -14px; padding: 0; border: 0; }
+  .vq-sec { margin: 10px 0 6px; padding-top: 9px; border-top: 1px solid var(--ed-chart-grid); font-size: 11px; line-height: 14px; font-weight: 500; color: var(--ed-text-primary); }
+  @media (min-width: 701px) { .vq-fits .vr-row { grid-template-columns: 96px minmax(0, 1fr) auto; margin-bottom: 4px; } .vq-fits .vr-v { min-width: 9ch; } }
+  .vr-key .knc { width: 14px; height: 6px; border-radius: 2px; background: var(--ed-text-secondary); opacity: 0.55; }
+  .vq-fits .vr-bar { height: 8px; border-radius: 2px; }
+  .vq-fold { margin: 6px -6px 0; }
+  .vq-fold > summary { display: block; list-style: none; cursor: pointer; padding: 2px 6px; border-radius: 4px; font-size: 12px; color: var(--ed-text-secondary); }
+  .vq-fold > summary::-webkit-details-marker { display: none; }
+  .vq-fold > summary:hover { background: var(--vq-hover); }
+  .vq-fold > summary:focus-visible { outline: 2px solid var(--ed-focus-ring); outline-offset: 1px; }
+  .vq-fold .in { padding: 4px 6px 0; }
+  .vq-fold .vq-null { margin: 0 0 6px; }
+  .vq-fold .vq-axis + .vq-null { margin: 2px 0 8px; }
+  .vq-fold .vq-key { margin-bottom: 4px; }
+  /* The grid: accuracy over timing, one column per product; the two remaining cards below. */
+  .vr-cards.g6 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .vr-cards.g2 { margin-top: 12px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .vr-cards.g2 > .w2 { grid-column: span 2; }
+  @media (max-width: 1100px) {
+    .vr-cards.g6 { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(3, auto); grid-auto-flow: column; }
+    .vr-cards.g2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .vr-cards.g2 > .w2 { grid-column: auto; }
+  }
+  @media (max-width: 700px) {
+    .vr-cards.g6 { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-auto-flow: row; }
+    .vr-cards.g2 { grid-template-columns: minmax(0, 1fr); }
+  }
+  /* Phone: nothing on the page scrolls sideways. The Part 1 compare bar's two selects
+     share the line and shrink with it. */
+  @media (max-width: 700px) {
+    .part1-bar select { max-width: 34vw; padding: 6px 6px; font-size: 13px; text-overflow: ellipsis; }
+    .p1b-compare { gap: 6px; min-width: 0; }
+    .p1b-topline { gap: 8px; }
+    .lfl { min-width: 0; }
+  }
+  /* The correction line of a corrected report: one line, what changed behind it. */
+  .vr-correction { margin: 0 0 14px; padding: 8px 12px; border: 1px solid var(--ed-border); border-radius: 8px; background: var(--ed-surface); font-family: var(--ed-font-body); font-size: 13px; color: var(--ed-text-secondary); }
+  .vr-correction > summary { cursor: pointer; list-style: none; }
+  .vr-correction > summary::-webkit-details-marker { display: none; }
+  .vr-correction > summary:focus-visible { outline: 2px solid var(--ed-focus-ring); outline-offset: 2px; }
+  .vr-correction ul { margin: 8px 0 0; padding-left: 18px; line-height: 1.5; }
+  .vr-catalog { margin: 0 0 14px; padding: 8px 12px; border: 1px solid var(--ed-border); border-radius: 8px; background: var(--ed-surface); font-family: var(--ed-font-body); font-size: 13px; color: var(--ed-text-secondary); }
+  .vr-catalog > summary { cursor: pointer; list-style: none; }
+  .vr-catalog > summary::-webkit-details-marker { display: none; }
+  .vr-catalog > summary:focus-visible { outline: 2px solid var(--ed-focus-ring); outline-offset: 2px; }
+  .vr-catalog table { margin-top: 8px; border-collapse: collapse; width: 100%; font-family: var(--ed-font-mono); font-size: 12px; }
+  .vr-catalog th, .vr-catalog td { text-align: left; padding: 3px 10px 3px 0; border-bottom: 1px solid var(--ed-border); }

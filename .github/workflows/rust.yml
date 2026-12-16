@@ -80,6 +80,14 @@ jobs:
     name: Test
     needs: build-lint
     runs-on: ubuntu-latest
+    # No token and no kernel set here, by the owner's rule (only validation.yml's prep and reduce hold
+    # `id-token`). `cargo test` runs without the `kernel-tests` feature, so every test that needs no
+    # kernels runs on every PR; the tests that build an engine context (frame, origin and time-scale
+    # conversions, the catalog-state and JPL-fit comparisons) run in the validation runs, in the
+    # `prep` job, NOT on every PR. A test that needs the kernel set and is not behind the feature
+    # fails here by name (there is no kernel set and no EMPYREAN_OFFLINE), never skips.
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -125,5 +133,5 @@ jobs:
             fixtures/snapshot-manifest.json
           key: inputs-${{ steps.inputs-id.outputs.id }}
 
-      - name: Unit tests
+      - name: Unit tests (no kernel set; the kernel-tests feature runs in validation prep)
         run: cargo test --verbose

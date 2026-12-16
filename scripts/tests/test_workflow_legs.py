@@ -89,3 +89,102 @@ def test_external_legs_come_from_the_schedule_with_their_own_timeouts():
     assert "name: channel-${{ matrix.tool }}-${{ matrix.leg }}" in x
     assert 'mv "$f" "${f%.json}.leg${{ matrix.leg }}.json"' in x
     assert "make schedule-external" in JOBS["assemble"] and "validate-external" in JOBS["assemble"]
+
+
+def test_the_tool_inputs_sidecar_travels_wherever_the_plan_artifact_goes():
+    """`strip-plan` writes validation_tool_inputs.json beside the plan: the inputs oorb, OrbFit
+    and adam-core take, prepared by empyrean. A runner that cannot find it fails, so every
+    upload of the plan carries it, and every job that reads the plan downloads the artifact
+    whole (by name), never the plan file alone."""
+    sidecar = "empyrean-validation/results/validation_tool_inputs.json"
+    plan = "empyrean-validation/results/validation_plan.json"
+    for artifact in ("plan", "prep-plan-and-rust"):
+        uploads = re.findall(
+            rf"upload-artifact@v4\n\s+with:\n\s+name: {re.escape(artifact)}\n\s+path: \|\n((?:[ ]+empyrean-validation/results/\S+\n)+)",
+            code(VALIDATION),
+        )
+        assert uploads, artifact
+        for block in uploads:
+            assert plan in block and sidecar in block, f"the {artifact} upload drops the sidecar"
+    # Every consumer downloads those artifacts whole: no `pattern:` or file-named download.
+    steps = re.split(r"\n      - ", code(VALIDATION))
+    downloads = [st for st in steps if "download-artifact@v4" in st and re.search(r"name: (plan|prep-plan-and-rust)\b", st)]
+    assert len(downloads) >= 4, "the plan is downloaded by prep's consumers, the legs and reduce"
+    for st in downloads:
+        assert "pattern:" not in st and "files:" not in st, st
+
+
+# Commands that build an engine context in a job: strip-plan (and the make targets that run it),
+# merge-external and report-side merges, every channel and external leg.
+ENGINE_COMMANDS = ("make plan", "make assemble-final", "make reduce", "strip-plan")
+
+
+def test_every_job_that_builds_an_engine_context_restores_the_kernel_set():
+    """`strip-plan` prepares each tool's input with the engine, so assemble and assemble-final
+    need the registered data like the legs and reduce do. A job running an engine command
+    without the engine-data step fails at runtime with 'Missing data files'."""
+    for name, body in JOBS.items():
+        if any(cmd in body for cmd in ENGINE_COMMANDS):
+            assert ".github/actions/engine-data" in body or ".github/actions/engine-setup" in body, (
+                f"job {name} runs an engine command but never restores the kernel set"
+            )
+
+
+def test_rust_ci_holds_no_token_and_no_kernel_set_and_prep_runs_the_kernel_tests():
+    """Owner's rule: only validation.yml's prep and reduce hold `id-token`. rust.yml's per-PR
+    `cargo test` runs without the `kernel-tests` feature (no kernels, no token); the kernel tests
+    run in prep, which already holds the read-only token and the restored kernel set."""
+    rust = (ROOT / ".github" / "workflows" / "rust.yml").read_text()
+    rbody = code(rust)
+    assert "id-token" not in rbody, "rust.yml must not hold id-token"
+    assert "empyrean-data.py" not in rbody and "gcloud" not in rbody and "google-github-actions/auth" not in rbody
+    assert "kernel-tests" not in rbody.replace("kernel-tests feature", ""), "rust.yml runs cargo test WITHOUT the feature"
+    assert "cargo test --verbose" in rbody
+    # It says plainly that kernel tests run in validation runs, not on every PR.
+    assert "NOT on every PR" in rust
+    prep = jobs(VALIDATION)["prep"]
+    pbody = code(prep)
+    assert "cargo test --features kernel-tests" in pbody
+    step = pbody.split("run: cargo test --features kernel-tests")[0].rsplit("- name:", 1)[1]
+    assert 'EMPYREAN_OFFLINE: "1"' in step
+    # No permission was added to prep for it: it holds exactly what it held (read + id-token).
+    assert pbody.count("id-token: write") == 1
+    # The tests run after the kernel set is restored (engine setup) and the harness is built.
+    assert pbody.index("Engine setup") < pbody.index("run: cargo test --features kernel-tests")
+    # No other job runs the kernel tests, and no job other than prep and reduce holds id-token.
+    others = {n: b for n, b in jobs(VALIDATION).items() if n != "prep"}
+    assert not any("--features kernel-tests" in code(b) for b in others.values())
+
+
+def test_a_python_ci_workflow_runs_scripts_tests_and_the_runner_suites():
+    py = (ROOT / ".github" / "workflows" / "python-tests.yml").read_text()
+    assert "pytest -q scripts/tests" in py
+    for tool in ("toolinputs", "orbfit", "oorb", "findorb", "sigmafill", "layup", "kete", "jorbit", "assist"):
+        assert tool in py, tool
+    # The tool-installed suites run in the external legs and a skip there fails the leg.
+    assert "make test-runner TOOL=${{ matrix.tool }}" in VALIDATION
+
+
+def test_the_mint_workflow_takes_horizons_from_the_suites_own_client_not_the_engines():
+    """Every Horizons reference comes from the suite's client, one object per leg; the engine's
+    client is never run in the mint (the legs call `plan --sbdb-only`); the assemble job seals the
+    job before the all-cache-hits re-plan and fails on any new or changed file."""
+    mint = (ROOT / ".github" / "workflows" / "mint-inputs.yml").read_text()
+    body = code(mint)
+    assert "scripts/horizons_mint.py mint --mint-list" in body
+    assert "--only-object" in body
+    # The legs fetch SBDB only through the engine: no `plan` without --sbdb-only runs in a leg.
+    leg = body[body.index("Mint SBDB"):body.index("Mint Horizons")]
+    assert "--sbdb-only" in leg and "--output" not in leg
+    # The suite's client runs in the leg, before the shard is uploaded; the assemble job no longer
+    # mints Horizons.
+    assert body.index("horizons_mint.py mint") < body.index("Upload input shard")
+    assem = body[body.index("Seal the job from JPL"):]
+    assert "horizons_mint.py" not in assem
+    # Sealed, then the re-plan, then the before/after comparison of the tree.
+    assert body.index("seal-upstream.sh") < body.index("Verify the plan builds from the merged tree")
+    assert "tree-before.sha" in body and "tree-after.sha" in body and "diff " in body
+    # pyerfa is installed from the pinned requirements.
+    assert "pip install -r scripts/requirements-mint.txt" in body
+    # Throughput: at most 3 legs at once (Horizons asks for no parallel hammering).
+    assert "max-parallel: 3" in body
