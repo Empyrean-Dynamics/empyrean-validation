@@ -26,10 +26,14 @@
 //!   degrees, comma-separated values, an Earth centre. The columns `delta` (au) and
 //!   `1-way_down_LT` (minutes) are read and cross-checked against each other (light time is
 //!   `delta / c`).
-//! * **Epochs**: the printed epoch equals the instant requested, within half the printed step
-//!   (the printed Julian date has nine decimals). A vector's instant is the key's TDB epoch; an
-//!   observer table's is its TT instant. A printed JDTT that equals the TDB value instead is the
-//!   old convention and is refused as an epoch scale mismatch.
+//! * **Epochs**: the printed epoch equals the instant requested, within [`epoch_bound_days`]: half
+//!   the print step (the printed Julian date has nine decimals) plus half the binary64 spacing of
+//!   that Julian date (Horizons computes at, and prints, a double) plus the rounding of the sent
+//!   string and of the requested instant. A vector's instant is the key's TDB epoch; an observer
+//!   table's is its TT instant. A printed JDTT that equals the TDB value instead is the old
+//!   convention and is refused as an epoch scale mismatch. The mint sends every epoch as an MJD
+//!   (`TLIST_TYPE=MJD`); the earlier mints (rehearsal 1) sent Julian dates, which Horizons
+//!   quantizes to the binary64 grid, and they satisfy the same bound.
 //!
 //! Anything else is refused by name: file, key, field, what was expected and what was found. A file
 //! that is absent is [`RefError::Missing`], which the callers report as a gap in the pinned inputs.
@@ -41,16 +45,75 @@ use crate::inputs::{InputProduct, cache_file_name, jd_key_string, missing_input,
 
 /// Julian date minus modified Julian date.
 const MJD_TO_JD: f64 = 2_400_000.5;
-/// Units of an epoch comparison: 1e-10 day (8.64 us), the mint's key resolution.
-const UNIT_DAYS: f64 = 1.0e-10;
-/// The JD-MJD offset in epoch units.
-const MJD_OFFSET_UNITS: i128 = 24_000_005_000_000_000;
-/// Half of the printed step: Horizons prints a Julian date to nine decimals (1e-9 d), so a printed
-/// epoch is within 5e-10 d (43.2 us) of the instant requested.
-const HALF_PRINTED_STEP_UNITS: f64 = 5.0;
-/// The mint sends a TT Julian date to ten decimals: the instant it asks for is within 5e-11 d of
-/// the engine's TT instant, which adds to the printed half step for an observer table.
-const SENT_ROUNDING_UNITS: f64 = 0.5;
+/// Picodays (1e-12 day, 86 ns): the exact integer unit of an epoch comparison.
+const PICODAY_DAYS: f64 = 1.0e-12;
+/// Picodays per 1e-10-day unit.
+const PICO_PER_UNIT: i128 = 100;
+/// The JD-MJD offset in picodays.
+const MJD_OFFSET_PICO: i128 = 2_400_000_500_000_000_000;
+/// Horizons prints a Julian date to nine decimals: a print step of 1e-9 day (86.4 us).
+const PRINT_STEP_DAYS: f64 = 1.0e-9;
+/// The mint sends an MJD to twelve decimals (1e-12 day, 86 ns): the sent string's own rounding is
+/// half of that.
+const SENT_STRING_STEP_DAYS: f64 = 1.0e-12;
+
+/// The spacing of binary64 numbers at `x` (the distance to the next double up), exactly.
+fn ulp(x: f64) -> f64 {
+    let x = x.abs();
+    f64::from_bits(x.to_bits() + 1) - x
+}
+
+/// The largest distance, in days, a printed epoch (a Julian date, `printed_jd`) may lie from the
+/// instant requested (a modified Julian date, `requested_mjd`). Derived, for vector tables and
+/// observer tables alike:
+///
+/// * half the print step: Horizons prints the Julian date to nine decimals (1e-9 d = 86.4 us), so
+///   the printed value is up to half of it, 43.2 us, from the double it computed at;
+/// * half the binary64 spacing of the Julian date: Horizons computes at the double nearest the
+///   instant sent, and a Julian date between 2^21 and 2^22 days has doubles 2^-31 d = 40.23 us
+///   apart, so the instant computed is up to 20.1 us from the one sent;
+/// * half a step of the sent string (1e-12 d at twelve decimals, 43 ns) and half the spacing of the
+///   binary64 MJD the instant requested arrives as (0.3 us at MJD 6e4): the requested instant here
+///   is an `f64`, the mint's was an exact decimal.
+///
+/// Total 63.7 us at JD 2.46e6. The spacings are computed from the numbers (`ulp`), never a hand
+/// constant. Evidence: rehearsal 2 (run 49902876909) refused JD 2460652.500000008 for a JD sent as
+/// 2460652.5000000086 (-51.8 us), which is 18.8 us of quantization plus 33 us of print rounding; a
+/// live probe (`fixtures/known-answers/horizons-probe/`) held the model on 10 of 10 rows in both
+/// input modes. The mint client's `epoch_bound_days` is the same derivation in Python.
+pub fn epoch_bound_days(printed_jd: f64, requested_mjd: f64) -> f64 {
+    0.5 * PRINT_STEP_DAYS
+        + 0.5 * ulp(printed_jd)
+        + 0.5 * SENT_STRING_STEP_DAYS
+        + 0.5 * ulp(requested_mjd)
+}
+
+/// An MJD in picodays, exact: the decimal expansion of the double, rounded to twelve decimals.
+fn mjd_picodays(mjd: f64) -> i128 {
+    let text = format!("{mjd:.12}");
+    let (int, frac) = text
+        .split_once('.')
+        .expect("twelve decimals were requested");
+    let neg = int.starts_with('-');
+    let int: i128 = int
+        .trim_start_matches('-')
+        .parse()
+        .expect("an integer part");
+    let frac: i128 = frac.parse().expect("a fraction part");
+    let v = int * 1_000_000_000_000 + frac;
+    if neg { -v } else { v }
+}
+
+/// The printed Julian date as picodays of MJD (exact), or `None` as [`jd_units`].
+fn printed_jd_as_mjd_picodays(printed: &str) -> Option<i128> {
+    Some(jd_units(printed)? * PICO_PER_UNIT - MJD_OFFSET_PICO)
+}
+
+/// The offset of a printed Julian date from a requested MJD, in days (exact in picodays).
+fn printed_offset_days(printed: &str, requested_mjd: f64) -> Option<f64> {
+    let off = printed_jd_as_mjd_picodays(printed)? - mjd_picodays(requested_mjd);
+    Some(off as f64 * PICODAY_DAYS)
+}
 /// Kilometres per au (IAU 2012, the value the table header's unit line states).
 const AU_KM: f64 = 149_597_870.7;
 /// Speed of light in km/s (exact).
@@ -158,7 +221,7 @@ fn refuse(
 pub fn read_vectors(dir: &Path, command: &str, mjd_tdb: f64) -> Result<VectorRef, RefError> {
     let key = vectors_key(command, mjd_tdb);
     let (file, entry) = open_entry(dir, &key)?;
-    parse_vectors(&file, &key, &entry, &jd_key_string(mjd_tdb))
+    parse_vectors(&file, &key, &entry, mjd_tdb)
 }
 
 /// The observer-table reference for `command` seen from `observer` at `mjd_tdb`. The table was
@@ -320,13 +383,13 @@ fn jd_units(s: &str) -> Option<i128> {
     Some(int * 10_000_000_000 + frac)
 }
 
-/// Parse a vector table's text into a reference at `sent_jd` (the exact Julian date string of the
-/// key's TDB epoch). Public for the tests that feed it recorded responses.
+/// Parse a vector table's text into a reference at the TDB epoch `mjd_tdb` (the instant the mint
+/// sent). Public for the tests that feed it recorded responses.
 pub fn parse_vectors(
     file: &str,
     key: &str,
     result: &str,
-    sent_jd: &str,
+    mjd_tdb: f64,
 ) -> Result<VectorRef, RefError> {
     let (head, lines) = split_table(file, key, result)?;
     need_value(
@@ -381,7 +444,7 @@ pub fn parse_vectors(
     }
     // The epoch line: `<JD> = A.D. <calendar> TDB`.
     let printed = lines[0].split_whitespace().next().unwrap_or("");
-    check_epoch_tdb(file, key, printed, sent_jd)?;
+    check_epoch_tdb(file, key, printed, mjd_tdb)?;
     if !lines[0].trim_end().ends_with("TDB") {
         return Err(refuse(
             file,
@@ -423,25 +486,30 @@ fn labelled3(file: &str, key: &str, line: &str, labels: [&str; 3]) -> Result<[f6
     Ok(out)
 }
 
-fn check_epoch_tdb(file: &str, key: &str, printed: &str, sent_jd: &str) -> Result<(), RefError> {
-    let want = jd_units(sent_jd).expect("the key's own Julian date string parses");
-    let Some(got) = jd_units(printed) else {
+fn check_epoch_tdb(file: &str, key: &str, printed: &str, mjd_tdb: f64) -> Result<(), RefError> {
+    let sent = jd_key_string(mjd_tdb);
+    let Some(off) = printed_offset_days(printed, mjd_tdb) else {
         return Err(refuse(
             file,
             key,
             "epoch",
-            format!("a JDTDB printed to at most ten decimals near {sent_jd}"),
+            format!("a JDTDB printed to at most ten decimals near {sent}"),
             format!("`{printed}`"),
         ));
     };
-    let off = (got - want) as f64;
-    if off.abs() > HALF_PRINTED_STEP_UNITS {
+    let jd: f64 = printed.parse().unwrap_or(f64::NAN);
+    let bound = epoch_bound_days(jd, mjd_tdb);
+    if off.abs() > bound {
         return Err(refuse(
             file,
             key,
             "epoch",
-            format!("JDTDB {sent_jd} within half the printed step (43.2 us)"),
-            format!("JDTDB {printed} ({:+.1} us)", off * UNIT_DAYS * 86_400.0e6),
+            format!(
+                "JDTDB {sent} within {:.1} us (half the printed step plus half the binary64 \
+                 spacing of a Julian date)",
+                bound * 86_400.0e6
+            ),
+            format!("JDTDB {printed} ({:+.1} us)", off * 86_400.0e6),
         ));
     }
     Ok(())
@@ -536,7 +604,7 @@ pub fn parse_observer(
         ));
     }
 
-    // Epoch: JDTT within half the printed step of the TT instant of the TDB epoch.
+    // Epoch: JDTT within `epoch_bound_days` of the TT instant of the TDB epoch.
     let printed = fields[0];
     let got = jd_units(printed).ok_or_else(|| {
         refuse(
@@ -547,35 +615,32 @@ pub fn parse_observer(
             format!("`{printed}`"),
         )
     })?;
-    let got_mjd_units = (got - MJD_OFFSET_UNITS) as f64;
-    let tt_units = mjd_tt / UNIT_DAYS;
-    let tdb_units = mjd_tdb / UNIT_DAYS;
-    let tol = HALF_PRINTED_STEP_UNITS + SENT_ROUNDING_UNITS;
-    let off_tt = got_mjd_units - tt_units;
-    if off_tt.abs() > tol {
-        let off_tdb = got_mjd_units - tdb_units;
-        let found = if off_tdb.abs() <= tol {
+    let off_tt =
+        (got * PICO_PER_UNIT - MJD_OFFSET_PICO - mjd_picodays(mjd_tt)) as f64 * PICODAY_DAYS;
+    let bound = epoch_bound_days(printed.parse().unwrap_or(f64::NAN), mjd_tt);
+    if off_tt.abs() > bound {
+        let off_tdb =
+            (got * PICO_PER_UNIT - MJD_OFFSET_PICO - mjd_picodays(mjd_tdb)) as f64 * PICODAY_DAYS;
+        let found = if off_tdb.abs() <= bound {
             format!(
                 "JDTT {printed}: epoch scale mismatch: printed JDTT equals the TDB value \
                  (JD {}), not the TT instant of the TDB epoch ({:+.1} us from it); the table \
                  was minted with a TDB value labelled TT",
                 jd_key_string(mjd_tdb),
-                off_tt * UNIT_DAYS * 86_400.0e6
+                off_tt * 86_400.0e6
             )
         } else {
-            format!(
-                "JDTT {printed} ({:+.1} us from it)",
-                off_tt * UNIT_DAYS * 86_400.0e6
-            )
+            format!("JDTT {printed} ({:+.1} us from it)", off_tt * 86_400.0e6)
         };
         return Err(refuse(
             file,
             key,
             "epoch",
             format!(
-                "JDTT {:.10} (the TT instant of the TDB epoch) within half the printed step \
-                 (43.2 us)",
-                mjd_tt + MJD_TO_JD
+                "JDTT {:.10} (the TT instant of the TDB epoch) within {:.1} us (half the printed \
+                 step plus half the binary64 spacing of a Julian date)",
+                mjd_tt + MJD_TO_JD,
+                bound * 86_400.0e6
             ),
             found,
         ));
@@ -637,7 +702,7 @@ pub fn parse_observer(
         dec_deg,
         rho_au,
         light_time_days: lt_min / 1440.0,
-        epoch_offset_us: off_tt * UNIT_DAYS * 86_400.0e6,
+        epoch_offset_us: off_tt * 86_400.0e6,
     })
 }
 
@@ -648,6 +713,9 @@ mod tests {
     use crate::catalog::filter_by_name;
     use crate::jpl_fit::{FitFrame, FitOrigin};
 
+    /// The rehearsal-1 mints, which sent every epoch as a Julian date (JD input; see
+    /// `fixtures/known-answers/README.md`). They stay for the parse tests until MJD-input mints
+    /// replace them.
     const KNOWN: &str = "fixtures/known-answers/horizons";
     const OLD: &str = "fixtures/known-answers/horizons-old-engine";
 
@@ -693,6 +761,57 @@ mod tests {
         fn tdb_minus_tt_seconds(&self, _: f64) -> Result<f64, String> {
             Ok(self.0)
         }
+    }
+
+    /// The derived bound: half the print step, half the binary64 spacing of the Julian date, the
+    /// sent string's rounding and the requested double's. Computed, not a constant.
+    #[test]
+    fn the_epoch_bound_is_derived_from_the_print_step_and_the_binary64_spacing() {
+        // A Julian date in [2^21, 2^22) has doubles 2^-31 d (40.23 us) apart; an MJD in [2^15, 2^16),
+        // 2^-37 d (0.63 us).
+        assert_eq!(ulp(2_460_652.5), 2.0f64.powi(-31));
+        assert_eq!(ulp(60_652.0), 2.0f64.powi(-37));
+        assert_eq!(
+            ulp(1_500_000.5),
+            2.0f64.powi(-32),
+            "the spacing follows the number"
+        );
+        let us = epoch_bound_days(2_460_652.5, 60_652.0) * 86_400.0e6;
+        // 43.2 + 20.1165 + 0.0432 + 0.3145
+        assert!((us - 63.674).abs() < 0.01, "{us}");
+        assert!(epoch_bound_days(1_500_000.5, 0.0) < epoch_bound_days(2_460_652.5, 0.0));
+    }
+
+    /// An MJD is compared with a printed Julian date exactly, in picodays.
+    #[test]
+    fn a_requested_mjd_is_compared_with_a_printed_julian_date_exactly() {
+        assert_eq!(mjd_picodays(60_652.0), 60_652_000_000_000_000);
+        // The double nearest 60652.000000008 is within half a spacing (3.6e-12 d) of it.
+        assert!((mjd_picodays(60_652.000000008) - 60_652_000_000_008_000).abs() <= 4_000);
+        let off = printed_offset_days("2460652.500000008", 60_652.0).unwrap();
+        assert!((off * 86_400.0e6 - 691.2).abs() < 1e-6, "{off}");
+        assert_eq!(printed_offset_days("2460652", 60_652.0), None);
+    }
+
+    /// Rehearsal 2 (run 49902876909) refused this: Horizons printed JD 2460652.500000008 for a Julian
+    /// date sent as 2460652.5000000086, 51.8 us off (18.8 us of quantization, 33 us of print
+    /// rounding). It is inside the derived bound; a table a print step and a half off is not.
+    #[test]
+    fn the_rehearsal_2_refusal_is_inside_the_bound_and_a_real_miss_is_not() {
+        let mjd = 60_652.000000008_6;
+        assert!(check_epoch_tdb("f", "k", "2460652.500000008", mjd).is_ok());
+        assert!(check_epoch_tdb("f", "k", "2460652.500000009", mjd).is_ok());
+        let e = check_epoch_tdb("f", "k", "2460652.500000010", mjd).unwrap_err();
+        let msg = e.to_string();
+        assert!(
+            msg.contains("file f,") && msg.contains("key `k`"),
+            "names file and key: {msg}"
+        );
+        assert!(
+            msg.contains("field `epoch`") && msg.contains("2460652.500000010"),
+            "{msg}"
+        );
+        assert!(check_epoch_tdb("f", "k", "2460652.500001000", mjd).is_err());
     }
 
     #[test]
@@ -749,8 +868,8 @@ mod tests {
         let file = "99942__59215.00000000.json";
         let (key, result) = result_text(KNOWN, file);
         assert_eq!(key, "99942;|59215.00000000");
-        let sent = jd_key_string(59215.0);
-        assert!(parse_vectors(file, &key, &result, &sent).is_ok());
+        let sent = 59215.0;
+        assert!(parse_vectors(file, &key, &result, sent).is_ok());
         for (from, to, field) in [
             (
                 "Reference frame : ICRF",
@@ -778,7 +897,7 @@ mod tests {
         ] {
             assert!(result.contains(from), "the fixture lacks `{from}`");
             let mutated = result.replacen(from, to, 1);
-            let e = parse_vectors(file, &key, &mutated, &sent)
+            let e = parse_vectors(file, &key, &mutated, sent)
                 .unwrap_err()
                 .to_string();
             assert!(e.contains(&format!("field `{field}`")), "{field}: {e}");
@@ -787,18 +906,18 @@ mod tests {
                 "names file and key: {e}"
             );
         }
-        let e = parse_vectors(file, &key, "Target body name: x", &sent)
+        let e = parse_vectors(file, &key, "Target body name: x", sent)
             .unwrap_err()
             .to_string();
         assert!(e.contains("field `table`"), "{e}");
         // The right file asked at another instant is refused as an epoch mismatch.
-        let e = parse_vectors(file, &key, &result, &jd_key_string(59216.0)).unwrap_err();
+        let e = parse_vectors(file, &key, &result, 59216.0).unwrap_err();
         assert!(e.to_string().contains("field `epoch`"), "{e}");
     }
 
     /// The three objects' observer tables parse: RA, Dec, range, light time. The values are
     /// those printed in the files (checked by eye against the response rows), and the epoch is
-    /// within half a printed step of the TT instant the mint asked for.
+    /// within the derived bound of the TT instant the mint asked for.
     #[test]
     fn real_observer_tables_parse_to_the_printed_values() {
         let d = dir(KNOWN);
@@ -847,7 +966,7 @@ mod tests {
                 "{name} {obs}"
             );
             assert!(
-                r.epoch_offset_us.abs() < 47.3,
+                r.epoch_offset_us.abs() < epoch_bound_days(mjd + 2_400_000.5, mjd) * 86_400.0e6,
                 "{name}: {} us",
                 r.epoch_offset_us
             );
@@ -1054,8 +1173,7 @@ mod tests {
         }
 
         /// With the registered engine's TDB - TT, every observer table of the three objects lies
-        /// within half a printed step (and the allowance for the mint's ten-decimal request) of
-        /// the TT instant of its TDB epoch. The largest offset is printed for the report.
+        /// within the derived epoch bound of the TT instant of its TDB epoch. The largest offset is printed for the report.
         #[test]
         fn observer_epochs_match_the_requested_tt_instants_with_the_engines_conversion() {
             let ctx = ctx();
@@ -1074,8 +1192,11 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{name} {obs} {mjd}: {e}"));
                 worst = worst.max(r.epoch_offset_us.abs());
             }
-            eprintln!("largest printed-JDTT minus engine TT instant: {worst:.2} us (limit 47.3)");
-            assert!(worst < 47.3, "{worst} us");
+            let limit = epoch_bound_days(2_460_000.0, 60_000.0) * 86_400.0e6;
+            eprintln!(
+                "largest printed-JDTT minus engine TT instant: {worst:.2} us (limit {limit:.1})"
+            );
+            assert!(worst < limit, "{worst} us");
         }
 
         /// The old engine-minted tables are refused with the registered engine too.

@@ -181,8 +181,13 @@ jobs:
           set -o pipefail
           # The mint list (this object's catalog epoch from its SBDB covariance block, its dt grid,
           # the observers) drives the requests; the Sun is requested at this object's epochs. No
-          # `held` entries: a mint starts from an empty cache. Each response's header (frame, scale,
-          # units) and printed epoch are checked by name; an existing file is never overwritten.
+          # `held` entries: a mint starts from an empty cache. Every epoch is sent as an MJD
+          # (TLIST_TYPE=MJD; Horizons quantizes a Julian-date input to a 40 us grid). Before any
+          # entry the client runs the resolution canary (two MJD instants 30 us apart; the leg fails
+          # by name unless Horizons resolves them within 1 us) and writes its measured value to
+          # --canary-report. Each response's header (frame, scale, units) and printed epoch (within
+          # the derived bound of the instant sent) are checked by name; an existing file is never
+          # overwritten.
           mkdir -p "$RUNNER_TEMP/no-horizons"
           ./target/release/empyrean-validation mint-list \
             --sbdb-dir "$GITHUB_WORKSPACE/mint/cache/sbdb" \
@@ -192,7 +197,25 @@ jobs:
             --only-object "${{ matrix.object.name }}"
           python3 scripts/horizons_mint.py mint --mint-list "$RUNNER_TEMP/mint-list.json" \
             --only-object "${{ matrix.object.name }}" \
+            --canary-report "$GITHUB_WORKSPACE/mint/canary/canary-${{ matrix.object.slug }}.json" \
             --out "$GITHUB_WORKSPACE/mint/cache/horizons" 2>&1 | tee "$RUNNER_TEMP/mint-timing.txt"
+      - name: Canary report — ${{ matrix.object.name }}
+        if: always()
+        run: |
+          f="$GITHUB_WORKSPACE/mint/canary/canary-${{ matrix.object.slug }}.json"
+          if [ -f "$f" ]; then
+            { echo "### Resolution canary — ${{ matrix.object.name }}"; echo '```'; cat "$f"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::no canary report: the leg stopped before the resolution canary ran"
+          fi
+      - name: Upload the canary report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: canary-${{ matrix.object.slug }}
+          path: mint/canary
+          retention-days: 7
+          if-no-files-found: warn
       - name: Upload input shard (sbdb/ from the engine, horizons/ from the suite's client)
         uses: actions/upload-artifact@v4
         with:
@@ -242,6 +265,11 @@ jobs:
         with:
           pattern: inputs-shard-*
           path: shards-in
+      - name: Download the legs' resolution-canary reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: canary-*
+          path: canary-in
       - name: Merge input shards into one tree (payload-identical collision check)
         working-directory: empyrean-validation
         run: |
@@ -368,6 +396,8 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/mint/report"
           cp "$GITHUB_WORKSPACE/mint/tree/MANIFEST.json" "$GITHUB_WORKSPACE/mint/report/"
           cp "$GITHUB_WORKSPACE/mint/summary.txt" "$GITHUB_WORKSPACE/mint/report/"
+          mkdir -p "$GITHUB_WORKSPACE/mint/report/canary"
+          cp "$GITHUB_WORKSPACE"/canary-in/*/*.json "$GITHUB_WORKSPACE/mint/report/canary/"
           cp "$GITHUB_WORKSPACE/mint/pin.json" "$GITHUB_WORKSPACE/mint/report/"
           if [ -f "$GITHUB_WORKSPACE/mint/diff.txt" ]; then
             cp "$GITHUB_WORKSPACE/mint/diff.txt" "$GITHUB_WORKSPACE/mint/report/"

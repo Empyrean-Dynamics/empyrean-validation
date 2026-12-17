@@ -6,26 +6,37 @@ value labelled TT for observer ephemerides (bead empyrean-uod9g) and rounds epoc
 a snapshot minted through it holds references at an instant 1.6 ms off the one the key names, in a
 tool the suite is validating. This client forms its own requests:
 
-- vectors: the epoch is sent as a TDB Julian date, `TIME_TYPE=TDB`, written from the exact decimal
-  MJD (no float rounding), 10 decimals (8.6 us); `REF_PLANE=FRAME` (the Horizons default is the
-  ecliptic) with `REF_SYSTEM=ICRF`;
+- every epoch is sent as a MODIFIED Julian date (`TLIST_TYPE=MJD`), written from the exact decimal
+  to 12 decimals (86 ns), never through a float. Horizons parses a Julian-date TLIST into a binary64
+  float and computes at the nearest double, which lies on a 40.2 us grid at JD 2.46e6 (the instant
+  computed is up to 20.1 us from the one sent); an MJD input is not quantized that way (a live probe
+  measured it within 0.7 us, see `fixtures/known-answers/horizons-probe/`). Vectors: the TDB epoch,
+  `TIME_TYPE=TDB`; `REF_PLANE=FRAME` (the Horizons default is the ecliptic) with `REF_SYSTEM=ICRF`;
 - observer ephemerides: the epoch is converted from TDB to TT with the IAU SOFA `erfa.dtdb` (pyerfa,
   pinned in `scripts/requirements-mint.txt`; independent of the engine and of the harness's own
-  series) and sent as `TIME_TYPE=TT`, the same way; `CAL_FORMAT=JD`, `EXTRA_PREC=YES`, `OBJ_DATA=NO`;
+  series) and sent as `TIME_TYPE=TT`, as an MJD the same way; `CAL_FORMAT=JD`, `EXTRA_PREC=YES`,
+  `OBJ_DATA=NO`;
 - every request's parameters are the engine's own (see `tests/test_horizons_mint.py`, which builds
   the request and compares it with the header of a recorded response);
 - every response's header is checked by name: the reference frame (`Reference frame : ICRF` for
   vectors, `(ICRF)` columns for observer tables), the time-scale label (`JDTDB` for vectors, `JDTT`
   for observer tables), the units and formats the request asked for;
-- every response's first epoch is read back and compared with the exact string sent; Horizons prints
-  a Julian date to 9 decimals, so a printed value is within half a printed step (43.2 us) of the
-  instant asked for, and a difference beyond that refuses the entry by name. This checks that Horizons
-  evaluated the instant asked for, to the printed digit; it cannot resolve below it.
+- every response's first epoch is read back and compared with the exact string sent. The printed
+  epoch is the binary64 Julian date Horizons computed at, rounded to 9 decimals, so it is within
+  `epoch_bound_days` of the instant sent: half the print step (43.2 us) plus half the binary64 spacing
+  of a Julian date (20.1 us) plus the sent string's own rounding, 63.4 us in all. A difference beyond
+  that refuses the entry by name. This checks that Horizons evaluated the instant asked for, to the
+  printed digit; it cannot resolve below it, which is what the canary is for;
+- at the start of every mint leg, before any entry, the resolution canary requests Earth about the SSB
+  at two MJD instants 30 us apart, in one TLIST, and measures their separation from the returned
+  states (displacement projected on velocity). A leg whose measured spacing is not within 1 us of
+  the 30 us sent stops there: "Horizons does not resolve MJD input below 1 us". The measured value
+  is printed and written to `--canary-report`.
 
 It writes exactly the snapshot format the runs read (`horizons/<sanitized key>.json` holding
 `{"key", "response": {"result", "signature"}}`), under the key the engine's cache looks up at run
 time (vectors `<command>|<mjd:.8f>`, ephemerides `<command>|<observer>|<jd:.10f>`, both from the
-TDB epoch), so a run that asks for an instant finds the entry. The queries come from the mint list
+logical TDB epoch, whatever the input type), so a run that asks for an instant finds the entry. The queries come from the mint list
 (`empyrean-validation mint-list`): each object's catalog epoch plus its dt grid, the observers, and
 the Sun at every distinct epoch.
 
@@ -50,9 +61,35 @@ API = "https://ssd.jpl.nasa.gov/api/horizons.api"
 MJD_TO_JD = Decimal("2400000.5")
 # Horizons prints a table epoch as a Julian date to nine decimals.
 PRINTED_JD_DECIMALS = 9
-# Half of the printed step (10^-9 d = 86.4 us): a printed epoch rounds to within half a step of the
-# instant sent, 43.2 us. A tiny allowance covers the decimal arithmetic's own last digit.
-EPOCH_TOLERANCE = Decimal(5) * Decimal(10) ** -(PRINTED_JD_DECIMALS + 1) + Decimal(10) ** -15
+# Every epoch is sent as an exact decimal MJD with this many decimals (1e-12 d = 86 ns).
+SENT_MJD_DECIMALS = 12
+# The canary's two instants are this far apart (30 us), and must be measured within the tolerance.
+CANARY_SPACING_DAYS = Decimal("0.000000000347222")  # 29.999981 us, from 30 us / 86400 s
+CANARY_TOLERANCE_US = 1.0
+CANARY_STRING_DECIMALS = 15
+
+
+def epoch_bound_days(printed_jd: Decimal, sent_decimals: int = SENT_MJD_DECIMALS) -> Decimal:
+    """The largest distance, in days, a printed epoch may lie from the instant sent. Derived:
+
+    - half the print step: Horizons prints the JD to 9 decimals (a step of 1e-9 d = 86.4 us), so the
+      print rounds by up to half of it, 43.2 us;
+    - half the binary64 spacing of the JD: Horizons computes at the double nearest the input, and a JD
+      between 2^21 and 2^22 days (2 097 152 to 4 194 304, the years 1100 to 5200 or so) has doubles
+      2^-31 d = 40.23 us apart, so the instant computed is up to 20.1 us from the one sent;
+    - half a step of the sent string (1e-12 d = 86 ns at 12 decimals).
+
+    Total 63.4 us at JD 2.46e6. The spacing is `math.ulp` of the printed JD, never a constant.
+    Evidence: rehearsal 2 (run 49902876909) printed JD 2460652.500000008 for a JD sent as
+    2460652.5000000086, 51.8 us off, which is 18.8 us of binary64 quantization plus 33 us of print
+    rounding; the live probe in `fixtures/known-answers/horizons-probe/` held the model on 10 of 10
+    rows, in both input modes."""
+    print_half = Decimal(10) ** -PRINTED_JD_DECIMALS / 2
+    spacing_half = Decimal(math.ulp(float(printed_jd))) / 2  # a float's decimal expansion is exact
+    sent_half = Decimal(10) ** -sent_decimals / 2
+    return print_half + spacing_half + sent_half
+
+
 QUANTITIES = "1,3,9,19,20,21,23,24"  # the columns the runs read (RA/Dec, rates, range, light time)
 
 
@@ -89,6 +126,11 @@ def tdb_to_tt_mjd(mjd_tdb: Decimal) -> Decimal:
     return tt
 
 
+def mjd_string(mjd: Decimal, decimals: int = SENT_MJD_DECIMALS) -> str:
+    """An MJD as the exact decimal string sent in a TLIST, to `decimals` places (never via a float)."""
+    return str(mjd.quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_HALF_EVEN))
+
+
 def jd_string(mjd: Decimal, decimals: int = 10) -> str:
     """The Julian date of an MJD, in exact decimal arithmetic, to `decimals` places."""
     q = Decimal(1).scaleb(-decimals)
@@ -115,7 +157,7 @@ def ephemeris_key(command: str, observer: str, mjd_tdb: Decimal) -> str:
 
 
 def vectors_request(command: str, mjd_tdb: Decimal) -> dict[str, str]:
-    """The barycentric (SSB-centred) ICRF vector table at one TDB instant."""
+    """The barycentric (SSB-centred) ICRF vector table at one TDB instant, sent as an MJD."""
     return {
         "format": "json",
         "COMMAND": f"'{command}'",
@@ -132,13 +174,13 @@ def vectors_request(command: str, mjd_tdb: Decimal) -> dict[str, str]:
         "VEC_LABELS": "YES",
         "CSV_FORMAT": "NO",
         "TIME_TYPE": "TDB",
-        "TLIST_TYPE": "JD",
-        "TLIST": f"'{jd_string(mjd_tdb)}'",
+        "TLIST_TYPE": "MJD",
+        "TLIST": f"'{mjd_string(mjd_tdb)}'",
     }
 
 
 def ephemeris_request(command: str, observer: str, mjd_tdb: Decimal) -> dict[str, str]:
-    """The astrometric observer table at one instant, sent as the TT instant of a TDB epoch."""
+    """The astrometric observer table at one instant, sent as the TT instant of a TDB epoch, as an MJD."""
     return {
         "format": "json",
         "COMMAND": f"'{command}'",
@@ -154,17 +196,18 @@ def ephemeris_request(command: str, observer: str, mjd_tdb: Decimal) -> dict[str
         "EXTRA_PREC": "YES",
         "CSV_FORMAT": "YES",
         "TIME_TYPE": "TT",
-        "TLIST_TYPE": "JD",
-        "TLIST": f"'{jd_string(tdb_to_tt_mjd(mjd_tdb))}'",
+        "TLIST_TYPE": "MJD",
+        "TLIST": f"'{mjd_string(tdb_to_tt_mjd(mjd_tdb))}'",
     }
 
 
 def requests_for(mint_list: dict, only_object: str | None = None) -> list[dict]:
-    """Every request the mint list asks for, as {key, params, kind, epoch, sent_jd, held}, in a
+    """Every request the mint list asks for, as {key, params, kind, epoch, sent_mjd, held}, in a
     stable order. Each (command, epoch) vector is listed once, whichever objects share it.
 
-    `sent_jd` is the exact Julian-date string in the request's TLIST, which the read-back compares
-    with; `held` is the mint list's flag that the pinned snapshot already holds the entry.
+    `sent_mjd` is the exact MJD string in the request's TLIST (the TDB epoch for vectors, its TT
+    instant for observer tables), which the read-back compares with; `held` is the mint list's flag
+    that the pinned snapshot already holds the entry.
     """
     out: list[dict] = []
     seen: set[str] = set()
@@ -179,7 +222,7 @@ def requests_for(mint_list: dict, only_object: str | None = None) -> list[dict]:
                     "params": params,
                     "epoch_mjd_tdb": str(epoch),
                     "observer": observer,
-                    "sent_jd": params["TLIST"].strip("'"),
+                    "sent_mjd": params["TLIST"].strip("'"),
                     "held": bool(held),
                 }
             )
@@ -260,16 +303,136 @@ def returned_epoch_jd(kind: str, result: str) -> Decimal:
     return Decimal(m.group(1))
 
 
-def check_epoch(kind: str, sent_jd: str, result: str) -> None:
-    """Refuse a response whose printed epoch is not the instant sent: the printed Julian date
-    (9 decimals) must be within half a printed step (43.2 us) of the exact string sent."""
+def sent_instant_jd(sent_mjd: str) -> Decimal:
+    """The Julian date, exactly, of the MJD string sent."""
+    return Decimal(sent_mjd) + MJD_TO_JD
+
+
+def check_epoch(kind: str, sent_mjd: str, result: str) -> None:
+    """Refuse a response whose printed epoch is not the instant sent: the printed Julian date must be
+    within `epoch_bound_days` of the exact MJD string sent (print rounding, binary64 spacing, the
+    string's own rounding)."""
     got = returned_epoch_jd(kind, result)
-    off = got - Decimal(sent_jd)
-    if abs(off) > EPOCH_TOLERANCE:
+    sent_jd = sent_instant_jd(sent_mjd)
+    decimals = max(0, -Decimal(sent_mjd).as_tuple().exponent)
+    bound = epoch_bound_days(got, decimals)
+    off = got - sent_jd
+    if abs(off) > bound:
         raise MintError(
-            f"Horizons returned epoch JD {got} but JD {sent_jd} was sent "
-            f"({float(off) * 86400e6:+.1f} us; limit {float(EPOCH_TOLERANCE) * 86400e6:.1f} us): refusing the entry"
+            f"Horizons returned epoch JD {got} but MJD {sent_mjd} (JD {sent_jd}) was sent "
+            f"({float(off) * 86400e6:+.1f} us; limit {float(bound) * 86400e6:.1f} us): refusing the entry"
         )
+
+
+# ── the resolution canary ──────────────────────────────────────────────────────────────────
+
+
+def canary_request(t0: Decimal) -> dict:
+    """Earth about the SSB (ICRF, km and km/s, CSV) at two MJD instants `CANARY_SPACING_DAYS` (30 us)
+    apart, in one TLIST: `t0` and `t0` plus the spacing, both written to 15 decimals."""
+    t1 = t0 + CANARY_SPACING_DAYS
+    return {
+        "format": "json",
+        "COMMAND": "'399'",
+        "OBJ_DATA": "NO",
+        "MAKE_EPHEM": "YES",
+        "EPHEM_TYPE": "VECTORS",
+        "CENTER": "'500@0'",
+        "REF_PLANE": "FRAME",
+        "REF_SYSTEM": "ICRF",
+        "OUT_UNITS": "KM-S",
+        "VEC_TABLE": "2",
+        "CSV_FORMAT": "YES",
+        "TIME_TYPE": "TDB",
+        "TLIST_TYPE": "MJD",
+        "TLIST": f"'{mjd_string(t0, CANARY_STRING_DECIMALS)}' '{mjd_string(t1, CANARY_STRING_DECIMALS)}'",
+    }
+
+
+def table_rows(result: str) -> list[list[str]]:
+    """The comma-separated rows between `$$SOE` and `$$EOE`, fields stripped."""
+    if "$$SOE" not in result or "$$EOE" not in result:
+        raise MintError("the response has no $$SOE ... $$EOE table: " + result[:200].replace("\n", " "))
+    body = result.split("$$SOE", 1)[1].split("$$EOE", 1)[0].strip()
+    return [[c.strip() for c in line.split(",")] for line in body.splitlines() if line.strip()]
+
+
+def measured_spacing_us(row_a: list[str], row_b: list[str]) -> float:
+    """The time between two vector-table rows (`JDTDB, calendar, X, Y, Z, VX, VY, VZ`, km and km/s),
+    in microseconds, measured from the states themselves: the displacement projected on the mean
+    velocity, |dx . v| / |v|^2. The absolute value makes it independent of the order the rows are
+    given in: rows are matched to instants by this physical value, never by position (Horizons sorts
+    a TLIST by time, and the printed epoch, a step of 86.4 us, cannot tell two instants 30 us apart)."""
+    fa = [Decimal(c) for c in row_a[2:8]]
+    fb = [Decimal(c) for c in row_b[2:8]]
+    dx = [fb[i] - fa[i] for i in range(3)]
+    v = [(fa[3 + i] + fb[3 + i]) / 2 for i in range(3)]
+    dt = sum(dx[i] * v[i] for i in range(3)) / sum(c * c for c in v)  # seconds
+    return abs(float(dt)) * 1e6
+
+
+def canary_evaluate(params: dict, result: str, *, tolerance_us: float = CANARY_TOLERANCE_US) -> dict:
+    """Evaluate a canary response: the header shows what the request asked for, the table has the two
+    rows, each printed epoch is within `epoch_bound_days` of the instants sent, and the measured spacing
+    is within `tolerance_us` of the spacing sent. Refuses by name with the measured value otherwise.
+    Returns the report entry."""
+    if params.get("TLIST_TYPE") != "MJD":
+        raise MintError(f"canary: the request's TLIST_TYPE is {params.get('TLIST_TYPE')!r}, not MJD")
+    check_header("vectors", params, result)
+    # Horizons returns a TLIST sorted by time, whatever order it was sent in: the instants are sorted
+    # by value to line up with the rows.
+    sent = sorted((s_.strip("'") for s_ in params["TLIST"].split()), key=Decimal)
+    rows = table_rows(result)
+    if len(rows) != len(sent):
+        raise MintError(f"canary: {len(sent)} instants were sent but the response has {len(rows)} rows")
+    for row in rows:  # each printed epoch is within the bound of one of the instants sent (by value)
+        got = Decimal(row[0])
+        off = min(abs(got - sent_instant_jd(s_)) for s_ in sent)
+        if off > epoch_bound_days(got, CANARY_STRING_DECIMALS):
+            raise MintError(
+                f"canary: Horizons returned epoch JD {got}, {float(off) * 86400e6:.1f} us from the nearest "
+                f"instant sent ({', '.join(sent)}): refusing the leg"
+            )
+    sent_us = float((Decimal(sent[1]) - Decimal(sent[0])) * 86400 * 10**6)
+    measured = measured_spacing_us(rows[0], rows[1])
+    report = {
+        "sent_mjd": sent,
+        "sent_spacing_us": sent_us,
+        "measured_spacing_us": measured,
+        "error_us": measured - sent_us,
+        "tolerance_us": tolerance_us,
+    }
+    if abs(measured - sent_us) > tolerance_us:
+        raise MintError(
+            f"Horizons does not resolve MJD input below {tolerance_us:g} us: measured {measured:.3f} us "
+            f"for {sent_us:.0f} us sent (error {measured - sent_us:+.3f} us)"
+        )
+    return report
+
+
+def canary_epoch(mint_list: dict, only_object: str | None = None) -> Decimal:
+    """The leg's catalog epoch (MJD TDB), exactly: the first selected object's, as the mint list gives
+    it (`catalog_epoch_mjd_tdb`, which the harness's mint list always writes). An object without one
+    is refused by name: nothing falls back to another epoch."""
+    objects = mint_list["objects"]
+    if only_object is not None:
+        objects = [o for o in objects if o["object"] == only_object]
+    if not objects:
+        raise MintError("the canary has no object to take a catalog epoch from")
+    o = objects[0]
+    epoch = o.get("catalog_epoch_mjd_tdb")
+    if epoch is None:
+        raise MintError(f"the canary: {o.get('object')!r} has no catalog_epoch_mjd_tdb in the mint list")
+    return Decimal(repr(epoch)).quantize(Decimal(1).scaleb(-SENT_MJD_DECIMALS), rounding=ROUND_HALF_EVEN)
+
+
+def run_canary(t0: Decimal, send=None) -> dict:
+    """Send the canary and evaluate it (`send` defaults to `fetch`; tests pass a recorded response)."""
+    params = canary_request(t0)
+    resp = (send or fetch)({"key": "resolution-canary", "params": params})
+    report = canary_evaluate(params, resp["result"])
+    report["epoch_mjd_tdb"] = str(t0)
+    return report
 
 
 def entry(key: str, response: dict) -> dict:
@@ -279,7 +442,7 @@ def entry(key: str, response: dict) -> dict:
 
 def write_entry(out_dir: Path, req: dict, response: dict) -> Path:
     check_header(req["kind"], req["params"], response["result"])
-    check_epoch(req["kind"], req["sent_jd"], response["result"])
+    check_epoch(req["kind"], req["sent_mjd"], response["result"])
     path = out_dir / cache_file_name(req["key"])
     try:
         # Exclusive: an existing entry is never overwritten (a re-mint into a tree that already has
@@ -320,10 +483,12 @@ def main(argv: list[str] | None = None) -> int:
     m.add_argument("--mint-list", type=Path, required=True)
     m.add_argument("--out", type=Path, required=True)
     m.add_argument("--skip-held", action="store_true", help="skip entries the mint list marks as held")
+    m.add_argument("--canary-report", type=Path, help="write the resolution canary's measured value (JSON) here")
     for sp in (r, m):
         sp.add_argument("--only-object", help="one object's shard: its requests and the Sun at its epochs")
     a = ap.parse_args(argv)
-    reqs = requests_for(json.loads(a.mint_list.read_text()), a.only_object)
+    mint_list = json.loads(a.mint_list.read_text())
+    reqs = requests_for(mint_list, a.only_object)
     if getattr(a, "skip_held", False):
         n_held = sum(1 for q in reqs if q["held"])
         reqs = [q for q in reqs if not q["held"]]
@@ -334,6 +499,25 @@ def main(argv: list[str] | None = None) -> int:
             counts[q["kind"]] = counts.get(q["kind"], 0) + 1
         print(json.dumps({"total": len(reqs), "by_kind": counts, "first": reqs[:2]}, indent=1))
         return 0
+    # The canary comes first, before any entry is minted: a leg that cannot show Horizons resolves
+    # MJD input below 1 us mints nothing.
+    try:
+        canary = run_canary(canary_epoch(mint_list, a.only_object))
+    except MintError as e:
+        print(f"CANARY FAILED {e}", file=sys.stderr)
+        if a.canary_report:
+            a.canary_report.parent.mkdir(parents=True, exist_ok=True)
+            a.canary_report.write_text(json.dumps({"failed": str(e)}, indent=1) + "\n")
+        return 1
+    print(
+        f"canary: Horizons resolved MJD input: measured {canary['measured_spacing_us']:.3f} us for "
+        f"{canary['sent_spacing_us']:.0f} us sent (error {canary['error_us']:+.3f} us; limit "
+        f"{canary['tolerance_us']:g} us)",
+        file=sys.stderr,
+    )
+    if a.canary_report:
+        a.canary_report.parent.mkdir(parents=True, exist_ok=True)
+        a.canary_report.write_text(json.dumps(canary, indent=1) + "\n")
     a.out.mkdir(parents=True, exist_ok=True)
     bad = []
     t_start = time.monotonic()

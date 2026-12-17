@@ -40,6 +40,42 @@ Owner-approved exemption (2026-12-15): `scripts/horizons_mint.py` is exempt from
 The Horizons mint uses the suite's own client (`scripts/horizons_mint.py`, tests
 `scripts/tests/test_horizons_mint.py`), never the engine under test.
 
+Horizons input and printed epochs (owner's ruling 2026-12-16, after rehearsal 2 run 49902876909 refused 5
+of 119 Encke entries). Horizons parses a Julian-date TLIST into a binary64 float and computes at the
+nearest double, which lies on a 40.23 microsecond grid at JD 2.46e6, so a JD input is computed up to 20.1
+microseconds from the instant sent. A modified-Julian-date input is not quantized so (measured within
+0.7 microseconds, live probe 2026-12-16; recorded in `fixtures/known-answers/horizons-probe/`). So the mint
+client sends EVERY epoch as an MJD (`TLIST_TYPE=MJD`) written from the exact decimal to 12 decimals (86 ns):
+the TDB epoch for vectors (`TIME_TYPE=TDB`), the TT instant of the TDB epoch (pyerfa) for observer tables
+(`TIME_TYPE=TT`). The snapshot keys and file names still name the logical TDB epoch. There is no MJD output
+(`CAL_FORMAT` takes CAL, JD or BOTH): the printed epoch is the computed binary64 Julian date rounded to 9
+decimals (an 86.4 microsecond step). Nothing is "unrounded": every printed epoch, vector or observer table,
+is checked against the instant sent within a DERIVED bound, in the mint client (`epoch_bound_days`,
+`scripts/horizons_mint.py`) and in the reader (`epoch_bound_days`, `src/horizons_ref.rs`):
+
+    |printed JD - instant sent| <= half the print step (43.2 us)
+                                  + half the binary64 spacing of that JD (20.1 us, `ulp`: a JD in [2^21, 2^22)
+                                    has doubles 2^-31 d apart)
+                                  + the rounding of the sent string (43 ns), and in the reader also half the
+                                    spacing of the requested binary64 MJD (0.3 us)
+
+63.4 microseconds in the client, 63.7 in the reader, at JD 2.46e6; the spacings are computed from the number,
+never a hand constant. Rehearsal 2's refusal (printed 2460652.500000008 for a JD sent as 2460652.5000000086,
+-51.8 us = 18.8 us quantization + 33 us print rounding) is inside it; the old-engine tables (a TDB value
+labelled TT, 1.6 ms off) still refuse as an epoch scale mismatch. The bound checks that Horizons evaluated
+the instant asked for to the printed digit; it cannot resolve below it. The RESOLUTION CANARY does: at the
+start of every mint leg, before any entry, the client requests Earth about the SSB (`399`, `500@0`, vectors,
+TDB, `REF_PLANE=FRAME`, km and km/s) at two MJD instants 30 microseconds apart near the leg's catalog epoch
+in one TLIST, measures their separation from the returned states (displacement projected on velocity,
+|dx . v| / |v|^2; rows are matched by this physical value, never by position, because Horizons sorts a TLIST by
+time and the printed epoch cannot tell the two apart), and requires it within 1 microsecond of 30. Otherwise
+the leg fails by name: "Horizons does not resolve MJD input below 1 us: measured ... for 30 us sent". The
+measured value is printed in the leg's log and written to its canary report (`--canary-report`, uploaded as
+`canary-<slug>` and gathered into the mint report). The canary's evaluation is unit-tested on the probe's
+recorded responses: the MJD rows pass and the same instants as Julian dates (30.24 us apart, measured 0.000 us)
+fail by name. The rehearsal-1 fixtures in `fixtures/known-answers/horizons/` are JD-input mints, kept for the
+reader's parse tests (README there) until MJD-input mints replace them.
+
 TT and TDB (owner's list 2026-12-15): the harness holds no series. A TT or UTC epoch is moved to TDB by the
 engine (`Engine::tdb_minus_tt_seconds`: the engine's UTC-TDB minus the exact TAI offset and 32.184 s, the
 integer TAI-UTC recovered from the engine's own output, residual under 2 ms or refused by name); the

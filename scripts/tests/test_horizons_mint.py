@@ -3,6 +3,7 @@ pinned snapshot (no network, ever) and synthetic responses for the checks."""
 
 import importlib.util
 import json
+import math
 import pathlib
 import random
 import re
@@ -27,7 +28,7 @@ ENGINE_VECTORS = {
     "VEC_TABLE": "2", "VEC_LABELS": "YES", "CSV_FORMAT": "NO", "OUT_UNITS": "AU-D",
 }
 ENGINE_OBSERVER = {
-    "OBJ_DATA": "NO", "MAKE_EPHEM": "YES", "EPHEM_TYPE": "OBSERVER", "TLIST_TYPE": "JD", "CAL_FORMAT": "JD",
+    "OBJ_DATA": "NO", "MAKE_EPHEM": "YES", "EPHEM_TYPE": "OBSERVER", "CAL_FORMAT": "JD",
     "TIME_TYPE": "TT", "ANG_FORMAT": "DEG", "EXTRA_PREC": "YES", "CSV_FORMAT": "YES",
     "QUANTITIES": "'1,3,9,19,20,21,23,24'",
 }
@@ -58,7 +59,9 @@ def test_the_requests_carry_every_parameter_the_engine_sends_with_the_same_value
     assert v["REF_PLANE"] == "FRAME" and v["REF_SYSTEM"] == "ICRF"
     # The extras are the mint's own explicit statements of Horizons defaults, checked by header.
     assert set(v) - set(ENGINE_VECTORS) == {"format", "COMMAND", "REF_SYSTEM", "TIME_TYPE", "TLIST_TYPE", "TLIST"}
-    assert set(e) - set(ENGINE_OBSERVER) == {"format", "COMMAND", "CENTER", "TLIST"}
+    assert set(e) - set(ENGINE_OBSERVER) == {"format", "COMMAND", "CENTER", "TLIST", "TLIST_TYPE"}
+    # Every epoch is sent as an MJD, never a Julian date (the engine's own client sends JD).
+    assert v["TLIST_TYPE"] == e["TLIST_TYPE"] == "MJD"
 
 
 def test_the_requests_built_here_match_the_header_of_a_recorded_response():
@@ -92,28 +95,50 @@ def test_a_response_in_the_wrong_frame_or_scale_or_units_is_refused_by_name():
         H.check_header("vectors", req, "nothing")
 
 
-def test_the_epoch_is_compared_with_the_exact_string_sent_within_half_a_printed_step():
-    sent = "2455562.6234567894"
-    page = lambda jd: f"header\n$$SOE\n{jd} = A.D. x TDB \n X = 1\n$$EOE\n"
-    H.check_epoch("vectors", sent, page("2455562.623456789"))  # 0.4 printed step off: Horizons printed it
-    for bad in ("2455562.623456790", "2455562.623456788", "2455562.623500000"):
-        with pytest.raises(H.MintError, match="refusing the entry"):
-            H.check_epoch("vectors", sent, page(bad))
-    # Half a printed step is 43.2 us, not 1 us: no false claim of finer resolution.
-    assert abs(float(H.EPOCH_TOLERANCE) * 86400e6 - 43.2) < 0.01
+def _page(jd):
+    return f"header\n$$SOE\n{jd} = A.D. x TDB \n X = 1\n$$EOE\n"
 
 
-def test_no_epoch_is_refused_spuriously_when_horizons_prints_the_instant_sent():
-    """The 4.5% of entries the old check refused: it compared the printed 9 decimals with the round-9
-    of the unrounded TT while the request sent 10 decimals. Horizons rounds the instant sent to 9
-    decimals for printing; every such entry is accepted."""
+def test_the_epoch_bound_is_derived_from_the_print_step_and_the_binary64_spacing():
+    jd = Decimal("2460652.5")
+    bound_us = float(H.epoch_bound_days(jd)) * 86400e6
+    # 43.2 (half the 9-decimal print step) + 20.1 (half the binary64 spacing of a JD in [2^21, 2^22))
+    # + 0.043 (half a step of a 12-decimal string).
+    assert abs(bound_us - (43.2 + 20.1165 + 0.0432)) < 0.001, bound_us
+    assert math.ulp(2460652.5) * 86400e6 == pytest.approx(40.2328, abs=1e-3)
+    # The spacing is computed from the JD, not a constant: a JD in [2^20, 2^21) has half the spacing.
+    assert H.epoch_bound_days(Decimal("1500000.5")) < H.epoch_bound_days(jd)
+    # The string's decimals enter: 15 decimals add less than 12.
+    assert H.epoch_bound_days(jd, 15) < H.epoch_bound_days(jd, 12)
+
+
+def test_the_epoch_is_compared_with_the_exact_mjd_string_sent_within_the_derived_bound():
+    sent = "60652.000000008600"  # JD 2460652.5000000086
+    H.check_epoch("vectors", sent, _page("2460652.500000009"))  # the print, 0.4 of a step off
+    # Rehearsal 2's refusal is now accepted: JD 2460652.500000008 for 2460652.5000000086 (-51.8 us).
+    H.check_epoch("vectors", sent, _page("2460652.500000008"))
+    # 63.4 us is the limit; a step and a half is refused, by name, with expected and found.
+    for bad in ("2460652.500000010", "2460652.500000007", "2460652.500001000"):
+        with pytest.raises(H.MintError, match=r"refusing the entry.*") as ei:
+            H.check_epoch("vectors", sent, _page(bad))
+        assert f"JD {bad}" in str(ei.value) and "MJD 60652.000000008600" in str(ei.value) and "limit 63.4 us" in str(ei.value)
+
+
+def test_no_epoch_is_refused_spuriously_when_horizons_prints_the_instant_computed():
+    """Horizons computes at the binary64 JD nearest the input and prints it to 9 decimals. Simulate that
+    model (the live probe held it on 10 of 10 rows, in both input modes) over many instants, for both
+    request kinds: every one is accepted, and the worst case approaches but stays inside the bound."""
     rnd = random.Random(7)
+    worst = 0.0
     for _ in range(3000):
         mjd = Decimal(repr(50000 + rnd.random() * 20000))
         for kind, req in (("vectors", H.vectors_request("1;", mjd)), ("ephemeris", H.ephemeris_request("1;", "500", mjd))):
             sent = req["TLIST"].strip("'")
-            printed = Decimal(sent).quantize(Decimal("1e-9"), rounding=ROUND_HALF_UP)
+            computed = Decimal(float(Decimal(sent) + H.MJD_TO_JD))  # the nearest binary64 JD, exactly
+            printed = computed.quantize(Decimal("1e-9"), rounding=ROUND_HALF_UP)
             H.check_epoch(kind, sent, f"h\n$$SOE\n{printed}, x\n$$EOE\n")
+            worst = max(worst, abs(float(printed - H.sent_instant_jd(sent))) * 86400e6)
+    assert 55 < worst < 63.4, worst
 
 
 def test_tdb_minus_tt_is_the_sofa_standard_and_the_two_term_series_is_gone():
@@ -136,7 +161,7 @@ def test_tdb_minus_tt_is_the_sofa_standard_and_the_two_term_series_is_gone():
 
 def test_pyerfa_is_pinned_the_same_in_the_requirements_and_the_mint_workflow():
     req = (ROOT / "scripts" / "requirements-mint.txt").read_text()
-    pin = re.search(r"^pyerfa==([0-9.]+)", req, re.M).group(1)
+    pin = re.search(r"^pyerfa==([0-9.]+)", req, re.MULTILINE).group(1)
     wf = (ROOT / ".github" / "workflows" / "mint-inputs.yml").read_text()
     assert "scripts/requirements-mint.txt" in wf, "the mint workflow installs the pinned requirements"
     import erfa
@@ -147,19 +172,27 @@ def test_pyerfa_is_pinned_the_same_in_the_requirements_and_the_mint_workflow():
 def test_requests_are_written_from_exact_decimals_with_the_right_time_scale():
     t = Decimal("55562.123456789012")
     v = H.vectors_request("101955;", t)
-    assert v["TIME_TYPE"] == "TDB" and v["TLIST"] == "'2455562.6234567890'", v
+    assert v["TIME_TYPE"] == "TDB" and v["TLIST_TYPE"] == "MJD" and v["TLIST"] == "'55562.123456789012'", v
     e = H.ephemeris_request("101955;", "500", t)
-    assert e["TIME_TYPE"] == "TT"
+    assert e["TIME_TYPE"] == "TT" and e["TLIST_TYPE"] == "MJD"
     tt = H.tdb_to_tt_mjd(t)
     assert 0 < abs(float(t - tt)) * 86400 < 1.7e-3
-    assert e["TLIST"] == f"'{H.jd_string(tt)}'" and e["TLIST"] != v["TLIST"]
+    assert e["TLIST"] == f"'{H.mjd_string(tt)}'" and e["TLIST"] != v["TLIST"]
+    # At least 12 decimals, written from the exact Decimal (a float would carry 11 here).
+    assert len(v["TLIST"].strip("'").split(".")[1]) == len(e["TLIST"].strip("'").split(".")[1]) == 12
+    assert H.mjd_string(Decimal("60652.1")) == "60652.100000000000"
+    # The snapshot key still names the logical TDB epoch, in the unchanged format.
+    assert H.vectors_key("101955;", t) == "101955;|55562.12345679"
+    assert H.ephemeris_key("101955;", "500", t) == "101955;|500|2455562.6234567890"
 
 
 ML = {
     "objects": [
-        {"horizons_command": "101955;", "vectors": [{"epoch_mjd_tdb": 55562.0, "held": True}, {"epoch_mjd_tdb": 55592.0}],
+        {"object": "Bennu", "catalog_epoch_mjd_tdb": 55562.0, "horizons_command": "101955;",
+         "vectors": [{"epoch_mjd_tdb": 55562.0, "held": True}, {"epoch_mjd_tdb": 55592.0}],
          "ephemeris": [{"observer": "500", "epoch_mjd_tdb": 55562.0}, {"observer": "W84", "epoch_mjd_tdb": 55562.0, "held": True}]},
-        {"horizons_command": "433;", "vectors": [{"epoch_mjd_tdb": 55562.0}], "ephemeris": []},
+        {"object": "Eros", "catalog_epoch_mjd_tdb": 55562.0, "horizons_command": "433;", "vectors": [{"epoch_mjd_tdb": 55562.0}],
+         "ephemeris": []},
     ],
     "sun_vectors": [{"epoch_mjd_tdb": 55562.0, "held": True}, {"epoch_mjd_tdb": 55592.0}],
 }
@@ -173,11 +206,16 @@ def test_the_request_list_has_each_instant_once_and_the_sun_at_every_epoch():
     assert "10|55562.00000000" in keys and "10|55592.00000000" in keys
     assert [q["held"] for q in reqs].count(True) == 3
     for q in reqs:
-        assert q["sent_jd"] == q["params"]["TLIST"].strip("'")
+        assert q["sent_mjd"] == q["params"]["TLIST"].strip("'") and q["params"]["TLIST_TYPE"] == "MJD"
+        assert len(q["sent_mjd"].split(".")[1]) == 12
+
+
+CANARY_OK = {"measured_spacing_us": 30.2, "sent_spacing_us": 30.0, "error_us": 0.2, "tolerance_us": 1.0}
 
 
 def test_skip_held_skips_exactly_the_held_entries(tmp_path, monkeypatch):
     sent = []
+    monkeypatch.setattr(H, "run_canary", lambda t0, send=None: dict(CANARY_OK))
     monkeypatch.setattr(H, "fetch", lambda q: sent.append(q["key"]) or {"result": "x"})
     monkeypatch.setattr(H, "write_entry", lambda out, q, resp: out / "x")
     ml = tmp_path / "ml.json"
@@ -192,7 +230,7 @@ def test_skip_held_skips_exactly_the_held_entries(tmp_path, monkeypatch):
 def _good_response(kind, mjd):
     req = H.vectors_request("101955;", mjd) if kind == "vectors" else H.ephemeris_request("101955;", "500", mjd)
     src = recorded(VEC_FILE if kind == "vectors" else EPH_FILE)["response"]["result"]
-    printed = Decimal(req["TLIST"].strip("'")).quantize(Decimal("1e-9"), rounding=ROUND_HALF_UP)
+    printed = (Decimal(req["TLIST"].strip("'")) + H.MJD_TO_JD).quantize(Decimal("1e-9"), rounding=ROUND_HALF_UP)
     head, tail = src.split("$$SOE", 1)
     row, rest = tail.split("\n", 2)[1], tail.split("\n", 2)[2]
     body = re.sub(r"^[0-9]+\.[0-9]+", str(printed), row, count=1)
@@ -204,7 +242,7 @@ def test_an_entry_is_written_in_the_snapshot_format_once_and_a_wrong_epoch_is_no
     for kind in ("vectors", "ephemeris"):
         req, resp = _good_response(kind, mjd)
         q = {"kind": kind, "params": req, "key": H.vectors_key("101955;", mjd) if kind == "vectors" else H.ephemeris_key("101955;", "500", mjd),
-             "sent_jd": req["TLIST"].strip("'")}
+             "sent_mjd": req["TLIST"].strip("'")}
         p = H.write_entry(tmp_path, q, resp)
         assert json.loads(p.read_text()) == {"key": q["key"], "response": {"result": resp["result"], "signature": resp["signature"]}}
         # Never overwritten.
@@ -214,7 +252,7 @@ def test_an_entry_is_written_in_the_snapshot_format_once_and_a_wrong_epoch_is_no
         other = tmp_path / "other"
         other.mkdir(exist_ok=True)
         with pytest.raises(H.MintError, match="refusing the entry"):
-            H.write_entry(other, dict(q, sent_jd="2450088.5000000000"), resp)
+            H.write_entry(other, dict(q, sent_mjd="50088.000000000000"), resp)
         assert not list(other.iterdir())
 
 
@@ -230,3 +268,159 @@ def test_a_shard_holds_one_objects_requests_and_the_sun_at_its_epochs_only():
     # The shards of every object together are the whole mint.
     whole = {q["key"] for q in H.requests_for(named)}
     assert {q["key"] for n in ("Bennu", "Eros") for q in H.requests_for(named, n)} == whole
+
+
+# ── the resolution canary, on the live probe's recorded responses (real Horizons output) ──────
+
+PROBE = ROOT / "fixtures" / "known-answers" / "horizons-probe"
+
+
+def probe(name):
+    """(params, result text) of a recorded probe response."""
+    doc = json.loads((PROBE / f"{name}.json").read_text())
+    return doc["params"], json.loads(doc["body"])["result"]
+
+
+def probe_pair(name, i, j):
+    """A canary-shaped (params, result) for rows i and j of a probe response: the request is the MJD
+    request of the probe (for `V_JD` too: the canary only ever sends MJD, and the JD rows are what
+    Horizons answers if it quantizes the input), its TLIST holds the two instants sent for those rows (the probe sent its instants unsorted; Horizons returned the
+    rows sorted by time, so index i is the i-th smallest instant), the table holds only those rows."""
+    params, result = probe(name)
+    params = probe("V_MJD")[0]
+    sent = sorted(params["TLIST"].split(), key=lambda x: Decimal(x.strip("'")))  # the rows come back sorted
+    head, tail = result.split("$$SOE", 1)
+    rows = tail.split("$$EOE", 1)[0].strip().splitlines()
+    pair = dict(params, TLIST=f"{sent[i]} {sent[j]}")
+    return pair, f"{head}$$SOE\n{rows[i]}\n{rows[j]}\n$$EOE\n"
+
+
+# Probe instants (fractions of a day after MJD 60652.0, ascending: 8.0, 8.6, 8.65, 8.6504, 9.0 e-9)
+# in microseconds after the anchor: the row pairs 2 and 4 are 30.2 us apart, the canary's shape.
+PROBE_PAIR = (2, 4)
+
+
+def test_the_probe_responses_are_what_the_tests_assume():
+    mjd, res = probe("V_MJD")
+    jd, _ = probe("V_JD")
+    assert mjd["TLIST_TYPE"] == "MJD" and jd["TLIST_TYPE"] == "JD" and probe("V0_anchor")[0]["TLIST"] == "'60652.0'"
+    assert len(H.table_rows(res)) == 5
+    # Spacing of the instants sent, from the strings: rows 2 and 4 are 30.24 us apart.
+    sent = sorted(Decimal(x.strip("'")) for x in mjd["TLIST"].split())
+    assert float((sent[4] - sent[2]) * 86400 * 10**6) == pytest.approx(30.24, abs=1e-3)
+
+
+def test_the_canary_passes_on_the_mjd_rows_and_measures_what_was_sent():
+    params, result = probe_pair("V_MJD", *PROBE_PAIR)
+    rep = H.canary_evaluate(params, result)
+    # Probe: 29.564 us measured for 30.24 us sent (error -0.68 us), inside 1 us.
+    assert rep["sent_spacing_us"] == pytest.approx(30.24, abs=1e-3)
+    assert rep["measured_spacing_us"] == pytest.approx(29.564, abs=0.01)
+    assert abs(rep["error_us"]) <= 1.0 and rep["tolerance_us"] == 1.0
+    # Other MJD pairs of the probe pass too, each measured within 1 us of what was sent.
+    for i, j in ((0, 1), (1, 4), (0, 4), (1, 2)):
+        p, r = probe_pair("V_MJD", i, j)
+        assert abs(H.canary_evaluate(p, r)["error_us"]) <= 1.0, (i, j)
+
+
+def test_the_canary_fails_by_name_on_the_jd_rows_so_it_can_fail():
+    """The same instants sent as Julian dates land on the 40.2 us grid of the binary64 JD: the pair
+    30.24 us apart comes back at 0.0 us (both snap to one double), and the canary refuses it."""
+    for pair in ((2, 4), (3, 4), (1, 2), (0, 1)):
+        params, result = probe_pair("V_JD", *pair)
+        with pytest.raises(H.MintError, match=r"Horizons does not resolve MJD input below 1 us: measured [0-9.]+ us for [0-9]+ us sent"):
+            H.canary_evaluate(params, result)
+    params, result = probe_pair("V_JD", 2, 4)
+    with pytest.raises(H.MintError, match=r"measured 0\.000 us for 30 us sent"):
+        H.canary_evaluate(params, result)
+    params, result = probe_pair("V_JD", 0, 1)  # 51.84 us sent, 40.2 us measured
+    with pytest.raises(H.MintError, match=r"measured 40\.17[0-9] us for 52 us sent"):
+        H.canary_evaluate(params, result)
+
+
+def test_the_canary_refuses_a_request_that_was_not_sent_as_mjd():
+    params, result = probe_pair("V_MJD", *PROBE_PAIR)
+    with pytest.raises(H.MintError, match="TLIST_TYPE is 'JD', not MJD"):
+        H.canary_evaluate(dict(params, TLIST_TYPE="JD"), result)
+
+
+def test_the_canary_matches_rows_by_value_not_position():
+    """Rows given in the opposite order measure the same spacing: the separation is the displacement
+    projected on the velocity, in absolute value; a canary reading it by position would flip sign."""
+    params, result = probe_pair("V_MJD", *PROBE_PAIR)
+    head, tail = result.split("$$SOE", 1)
+    r0, r1 = tail.split("$$EOE", 1)[0].strip().splitlines()
+    swapped = f"{head}$$SOE\n{r1}\n{r0}\n$$EOE\n"
+    assert H.canary_evaluate(params, swapped)["measured_spacing_us"] == pytest.approx(
+        H.canary_evaluate(params, result)["measured_spacing_us"], abs=1e-9
+    )
+
+
+def test_the_canary_refuses_a_malformed_or_mismatched_response_by_name():
+    params, result = probe_pair("V_MJD", *PROBE_PAIR)
+    one_row = result.replace(result.split("$$SOE")[1].strip().splitlines()[1], "")
+    with pytest.raises(H.MintError, match="2 instants were sent but the response has 1 rows"):
+        H.canary_evaluate(params, one_row)
+    with pytest.raises(H.MintError, match="ICRF reference frame"):
+        H.canary_evaluate(params, result.replace("Reference frame : ICRF", "Reference frame : Ecliptic of J2000.0"))
+    far = result.replace("2460652.500000009", "2460652.500001500")
+    with pytest.raises(H.MintError, match="refusing the leg"):
+        H.canary_evaluate(params, far)
+
+
+def test_the_canary_request_is_two_mjd_instants_30_us_apart_near_the_catalog_epoch():
+    t0 = Decimal("60735.000000012345")
+    req = H.canary_request(t0)
+    assert req["COMMAND"] == "'399'" and req["CENTER"] == "'500@0'" and req["EPHEM_TYPE"] == "VECTORS"
+    assert (req["TIME_TYPE"], req["TLIST_TYPE"], req["REF_PLANE"], req["OUT_UNITS"], req["VEC_TABLE"], req["CSV_FORMAT"]) == (
+        "TDB", "MJD", "FRAME", "KM-S", "2", "YES")
+    a, b = (Decimal(x.strip("'")) for x in req["TLIST"].split())
+    assert float((b - a) * 86400 * 10**6) == pytest.approx(30.0, abs=1e-4)
+    assert len(req["TLIST"].split()[0].strip("'").split(".")[1]) == 15
+    ml = {"objects": [{"object": "A", "catalog_epoch_mjd_tdb": 60735.0, "vectors": [{"epoch_mjd_tdb": 60700.0}]},
+                      {"object": "B", "catalog_epoch_mjd_tdb": 59215.5, "vectors": []}]}
+    assert H.canary_epoch(ml) == Decimal("60735.000000000000")
+    assert H.canary_epoch(ml, "B") == Decimal("59215.500000000000")
+    with pytest.raises(H.MintError, match="'C' has no catalog_epoch_mjd_tdb"):
+        H.canary_epoch({"objects": [{"object": "C", "vectors": [{"epoch_mjd_tdb": 55562.0}]}]})
+    with pytest.raises(H.MintError, match="no object"):
+        H.canary_epoch(ml, "Nobody")
+
+
+def test_a_mint_leg_runs_the_canary_first_and_a_failed_canary_mints_nothing(tmp_path, monkeypatch):
+    ml = tmp_path / "ml.json"
+    ml.write_text(json.dumps(ML))
+    sent = []
+    monkeypatch.setattr(H, "fetch", lambda q: sent.append(q["key"]) or {"result": "x"})
+    monkeypatch.setattr(H, "write_entry", lambda out, q, resp: out / "x")
+    order = []
+    monkeypatch.setattr(H, "run_canary", lambda t0, send=None: order.append(("canary", sent[:])) or dict(CANARY_OK, epoch_mjd_tdb=str(t0)))
+    rep = tmp_path / "r" / "canary.json"
+    assert H.main(["mint", "--mint-list", str(ml), "--out", str(tmp_path / "o"), "--canary-report", str(rep)]) == 0
+    assert order == [("canary", [])], "the canary ran before any entry was requested"
+    assert json.loads(rep.read_text())["measured_spacing_us"] == 30.2 and len(sent) == 7
+
+    def fail(t0, send=None):
+        raise H.MintError("Horizons does not resolve MJD input below 1 us: measured 0.000 us for 30 us sent")
+
+    sent.clear()
+    monkeypatch.setattr(H, "run_canary", fail)
+    assert H.main(["mint", "--mint-list", str(ml), "--out", str(tmp_path / "o2"), "--canary-report", str(rep)]) == 1
+    assert sent == [] and "measured 0.000 us" in json.loads(rep.read_text())["failed"]
+
+
+def test_run_canary_sends_the_request_and_reports_the_measured_value():
+    params, result = probe_pair("V_MJD", *PROBE_PAIR)
+    got = []
+
+    def send(q):
+        got.append(q)
+        # the recorded rows stand in for Horizons' answer to whatever instants the client asked for
+        return {"result": result}
+
+    # The response was recorded for other instants: take the instants it was sent for, so the printed
+    # epochs agree with what this call sent.
+    t0 = Decimal(params["TLIST"].split()[0].strip("'"))  # the pair's earlier instant
+    rep = H.run_canary(t0, send)
+    assert got[0]["params"]["TLIST_TYPE"] == "MJD" and rep["epoch_mjd_tdb"] == str(t0)
+    assert rep["measured_spacing_us"] == pytest.approx(29.564, abs=0.01)
