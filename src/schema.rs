@@ -310,6 +310,90 @@ pub struct InputCovariance {
     pub srp_amrat: Option<f64>,
 }
 
+/// The prefix of the reason a row is dropped for want of a JPL reference: Horizons has no ephemeris
+/// for the object at that instant (`RefError::OutsideSpan`, sealed in the snapshot). The report and
+/// `ci-check` recognise dropped rows by it.
+pub const NO_JPL_REFERENCE_PREFIX: &str = "no JPL reference: ";
+
+/// The reason for a row Horizons declined: `no JPL reference: Horizons has no ephemeris for 2020 CD3
+/// before 2014-12-31 23:59:07 TDB`. `boundary` is Horizons' own `2014-DEC-31 23:59:07.1839`; the
+/// reason names it in ISO date order, to the whole second.
+pub fn no_jpl_reference(target: &str, boundary: &str, scale: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+    ];
+    // `YYYY-MON-DD HH:MM:SS.ffff`, validated by the reader that builds a boundary; an unexpected
+    // shape is echoed as is rather than reformatted wrongly.
+    let iso = (|| {
+        let (date, time) = boundary.split_once(' ')?;
+        let mut d = date.split('-');
+        let (y, m, day) = (d.next()?, d.next()?, d.next()?);
+        let month = MONTHS.iter().position(|x| *x == m)? + 1;
+        Some(format!("{y}-{month:02}-{day} {}", time.split('.').next()?))
+    })()
+    .unwrap_or_else(|| boundary.to_string());
+    format!("{NO_JPL_REFERENCE_PREFIX}Horizons has no ephemeris for {target} before {iso} {scale}")
+}
+
+/// A row dropped for want of a JPL reference, as the plan and the rust runner name it: Horizons
+/// declined the ephemeris at that instant (a sealed `RefError::OutsideSpan`). One entry per
+/// (object, test type, horizon, observer): the uncertainty methods and force models that would
+/// have run at it are not listed separately. Read back from a dropped-row file
+/// (`<output>.dropped.json`, whose entries carry further identity fields this ignores) by
+/// [`no_reference_rows_in`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoReferenceRow {
+    pub object: String,
+    /// `propagation` (a Horizons vector) or `ephemeris` (an observer table).
+    pub test_type: String,
+    pub dt_days: f64,
+    /// The observer of an ephemeris row; `None` for a propagation row.
+    #[serde(default)]
+    pub observer: Option<String>,
+    /// Starts with [`NO_JPL_REFERENCE_PREFIX`] and names Horizons' boundary.
+    pub reason: String,
+}
+
+/// The no-reference rows of dropped-row JSON files (the rust runner's `<output>.dropped.json`
+/// shape: a list of objects with `object`, `test_type`, `dt_days`, `observer`, `reason`, and more
+/// identity fields): every entry whose reason starts with [`NO_JPL_REFERENCE_PREFIX`], once per
+/// (object, test type, horizon, observer), in object, test-type, horizon, observer order. Entries
+/// dropped for another reason are not no-reference rows and are left alone. A file that is not such
+/// a list is an error by name.
+pub fn no_reference_rows_in(files: &[std::path::PathBuf]) -> Result<Vec<NoReferenceRow>, String> {
+    let mut out: Vec<NoReferenceRow> = Vec::new();
+    for f in files {
+        let raw = std::fs::read_to_string(f).map_err(|e| format!("read {}: {e}", f.display()))?;
+        let entries: Vec<serde_json::Value> = serde_json::from_str(&raw)
+            .map_err(|e| format!("{} is not a list of dropped rows: {e}", f.display()))?;
+        for (i, v) in entries.into_iter().enumerate() {
+            let is_no_ref = v["reason"]
+                .as_str()
+                .is_some_and(|r| r.starts_with(NO_JPL_REFERENCE_PREFIX));
+            if !is_no_ref {
+                continue;
+            }
+            let row: NoReferenceRow = serde_json::from_value(v)
+                .map_err(|e| format!("{}: entry {i}: not a no-reference row: {e}", f.display()))?;
+            out.push(row);
+        }
+    }
+    out.sort_by(|a, b| {
+        a.object
+            .cmp(&b.object)
+            .then_with(|| a.test_type.cmp(&b.test_type))
+            .then_with(|| a.dt_days.total_cmp(&b.dt_days))
+            .then_with(|| a.observer.cmp(&b.observer))
+    });
+    out.dedup_by(|a, b| {
+        a.object == b.object
+            && a.test_type == b.test_type
+            && a.dt_days == b.dt_days
+            && a.observer == b.observer
+    });
+    Ok(out)
+}
+
 /// The values of [`ValidationResult::input_cov_source`].
 ///
 /// A source is the object's own SBDB covariance (`sbdb:<orbit_id>`) or the
@@ -2709,6 +2793,50 @@ pub struct OrbitComparison {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn no_reference_rows_are_read_from_dropped_files_by_their_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let reason = no_jpl_reference("2020 CD3", "2014-DEC-31 23:59:07.1839", "TDB");
+        assert_eq!(
+            reason,
+            "no JPL reference: Horizons has no ephemeris for 2020 CD3 before 2014-12-31 23:59:07 TDB"
+        );
+        let f = dir.path().join("dropped.json");
+        // The runner's entries carry more identity fields (ignored), repeat per uncertainty
+        // method (deduplicated), and other reasons (not read).
+        let entry = |method: &str, why: &str| {
+            serde_json::json!({
+                "object": "2020 CD3", "test_type": "propagation", "dt_days": -5475.0,
+                "observer": null, "propagation_uncertainty": method, "force_model": "standard",
+                "reason": why,
+            })
+        };
+        std::fs::write(
+            &f,
+            serde_json::json!([
+                entry("none_detection_on", &reason),
+                entry("first_order_detection_on", &reason),
+                entry("none_detection_on", "no published covariance"),
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let rows = no_reference_rows_in(&[f.clone(), f.clone()]).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            (rows[0].object.as_str(), rows[0].dt_days),
+            ("2020 CD3", -5475.0)
+        );
+        assert_eq!(rows[0].reason, reason);
+        assert!(no_reference_rows_in(&[]).unwrap().is_empty());
+        std::fs::write(&f, "{}").unwrap();
+        assert!(
+            no_reference_rows_in(&[f])
+                .unwrap_err()
+                .contains("not a list")
+        );
+    }
+
     use super::*;
 
     #[test]

@@ -21,6 +21,7 @@ use serde::Serialize;
 
 use super::summary::{GAIA_FLOOR_MAS, axis_text};
 use super::*;
+use crate::schema::NoReferenceRow;
 
 /// The cards' style: the dot-and-band lanes, the coverage column, the disclosure
 /// rows and the 3 by 2 grid.
@@ -222,6 +223,38 @@ pub struct LflCard {
     /// Tools whose rows are shown but not compared: they do not start from JPL's state
     /// (label, why).
     pub not_compared: Vec<(String, String)>,
+    /// Rows no tool was asked to run because JPL Horizons has no ephemeris there, by object
+    /// (`2020 CD3: 10 rows have no JPL reference (Horizons gives no ephemeris before
+    /// 2014-12-31)`). The plan holds none of them, so they are in no tool's numerator and in
+    /// every tool's denominator alike; this is where the page names them.
+    pub no_reference: Vec<String>,
+}
+
+/// The lines naming the rows with no JPL reference of one test type (`propagation` or
+/// `ephemeris`), one per object, in object order. Empty when the run dropped none.
+pub fn no_reference_lines(rows: &[NoReferenceRow], test_type: &str) -> Vec<String> {
+    let mut by_object: BTreeMap<&str, (usize, BTreeSet<String>)> = BTreeMap::new();
+    for r in rows.iter().filter(|r| r.test_type == test_type) {
+        let e = by_object.entry(r.object.as_str()).or_default();
+        e.0 += 1;
+        // The boundary's date, from the reason (`... before 2014-12-31 23:59:07 TDB`).
+        let date = r
+            .reason
+            .split_once(" before ")
+            .and_then(|(_, t)| t.split_whitespace().next())
+            .unwrap_or("its span's start");
+        e.1.insert(date.to_string());
+    }
+    by_object
+        .into_iter()
+        .map(|(object, (n, dates))| {
+            format!(
+                "{object}: {n} {} no JPL reference (Horizons gives no ephemeris before {})",
+                if n == 1 { "row has" } else { "rows have" },
+                dates.into_iter().collect::<Vec<_>>().join(", ")
+            )
+        })
+        .collect()
 }
 
 /// Tools that propagate their own orbit fit instead of JPL's catalog state. find_orb's
@@ -499,6 +532,7 @@ fn build_card(
         empyrean,
         tools: rows,
         not_compared,
+        no_reference: Vec::new(),
     }
 }
 
@@ -1205,14 +1239,22 @@ pub struct LflCards {
     pub orbit_determination_timing: LflCard,
 }
 
-pub(super) fn build_cards(results: &[ValidationResult], od: &OdPanelSet<'_>) -> LflCards {
+pub(super) fn build_cards(
+    results: &[ValidationResult],
+    od: &OdPanelSet<'_>,
+    no_reference: &[NoReferenceRow],
+) -> LflCards {
     let pops = populations(results);
+    let named = |mut card: LflCard, test_type: &str| {
+        card.no_reference = no_reference_lines(no_reference, test_type);
+        card
+    };
     LflCards {
-        propagation: propagation_card(results, &pops),
-        ephemeris: ephemeris_card(results, &pops),
+        propagation: named(propagation_card(results, &pops), "propagation"),
+        ephemeris: named(ephemeris_card(results, &pops), "ephemeris"),
         orbit_determination: od_card(results, od, &pops),
-        propagation_timing: propagation_timing_card(results, &pops),
-        ephemeris_timing: ephemeris_timing_card(results, &pops),
+        propagation_timing: named(propagation_timing_card(results, &pops), "propagation"),
+        ephemeris_timing: named(ephemeris_timing_card(results, &pops), "ephemeris"),
         orbit_determination_timing: od_timing_card(results, &pops),
     }
 }
@@ -1486,6 +1528,12 @@ pub fn lfl_card_html(card: &LflCard) -> String {
             esc(why)
         ));
     }
+    for line in &card.no_reference {
+        h.push_str(&format!(
+            "<p class=\"vq-null\">{}; counted against no tool</p>",
+            esc(line)
+        ));
+    }
     h.push_str(&format!(
         "</div><footer>{KEY_HTML}<a href=\"#{}\">Details</a></footer></article>",
         esc(&card.anchor)
@@ -1610,6 +1658,12 @@ pub fn details_table_html(card: &LflCard) -> String {
         ));
     }
     h.push_str("</tbody></table></div>");
+    for line in &card.no_reference {
+        h.push_str(&format!(
+            "<div class=\"grid-summary\">{}; no tool was asked to run them and none counts them, so every tool's coverage is over the same rows</div>",
+            esc(line)
+        ));
+    }
     h
 }
 
@@ -1840,6 +1894,74 @@ mod tests {
         // GRSS ran everything: no hatch, no list.
         let g = c.tools.iter().find(|t| t.slug == "grss").unwrap();
         assert!(g.not_run.is_empty());
+    }
+
+    /// Rows with no JPL reference are in no tool's numerator and no tool's denominator: the plan
+    /// holds none of them, so no tool has a row there and none shows a gap, and the card's counts
+    /// are the same with or without the list. The list is what names them. Mutation: count the
+    /// named rows in `total` or in a tool's `not_run` and the first block goes red.
+    #[test]
+    fn rows_with_no_jpl_reference_count_against_no_tool_and_are_named() {
+        let rows = lfl_rows();
+        let p = pops(&rows);
+        let none = propagation_card(&rows, &p);
+        let named = vec![
+            NoReferenceRow {
+                object: "A".into(),
+                test_type: "propagation".into(),
+                dt_days: -5475.0,
+                observer: None,
+                reason: "no JPL reference: Horizons has no ephemeris for A before 2014-12-31 23:59:07 TDB".into(),
+            },
+            NoReferenceRow {
+                object: "A".into(),
+                test_type: "propagation".into(),
+                dt_days: -3650.0,
+                observer: None,
+                reason: "no JPL reference: Horizons has no ephemeris for A before 2014-12-31 23:59:07 TDB".into(),
+            },
+            NoReferenceRow {
+                object: "A".into(),
+                test_type: "ephemeris".into(),
+                dt_days: -5475.0,
+                observer: Some("500".into()),
+                reason: "no JPL reference: Horizons has no ephemeris for A before 2014-12-31 23:59:07 TT".into(),
+            },
+        ];
+        let mut with = propagation_card(&rows, &p);
+        with.no_reference = no_reference_lines(&named, "propagation");
+        // The same for every tool, and for empyrean: counts, cells, gaps.
+        assert_eq!(with.total, none.total);
+        for (a, b) in std::iter::once((&with.empyrean, &none.empyrean))
+            .chain(with.tools.iter().zip(none.tools.iter()))
+        {
+            assert_eq!((a.objects, a.cells), (b.objects, b.cells), "{}", a.slug);
+            assert_eq!(a.not_run, b.not_run, "{}", a.slug);
+        }
+        // Named, per object, for this card's test type only.
+        assert_eq!(
+            with.no_reference,
+            ["A: 2 rows have no JPL reference (Horizons gives no ephemeris before 2014-12-31)"]
+        );
+        assert_eq!(
+            no_reference_lines(&named, "ephemeris"),
+            ["A: 1 row has no JPL reference (Horizons gives no ephemeris before 2014-12-31)"]
+        );
+        assert!(no_reference_lines(&[], "propagation").is_empty());
+        let html = lfl_card_html(&with);
+        assert!(
+            html.contains("A: 2 rows have no JPL reference (Horizons gives no ephemeris before 2014-12-31); counted against no tool"),
+            "{html}"
+        );
+        let details = details_table_html(&with);
+        assert!(
+            details.contains("A: 2 rows have no JPL reference"),
+            "{details}"
+        );
+        assert!(
+            !lfl_card_html(&none).contains("no JPL reference"),
+            "no list, no line"
+        );
     }
 
     #[test]

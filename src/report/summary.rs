@@ -260,6 +260,8 @@ pub struct RunFacts<'a> {
     pub run_date: &'a str,
     /// The date of a correction to the published report, `None` for a first render.
     pub correction_date: Option<&'a str>,
+    /// Rows no tool ran because JPL Horizons has no ephemeris there (named on the cards).
+    pub no_reference: &'a [crate::schema::NoReferenceRow],
 }
 
 /// The registry tools the run carries (JPL excluded): every tool with a row, or
@@ -786,7 +788,7 @@ pub fn build_summary(
     facts: &RunFacts<'_>,
 ) -> SummaryData {
     let od = od_panel_set(results, orbit_comparisons);
-    let tool_cards = super::cards::build_cards(results, &od);
+    let tool_cards = super::cards::build_cards(results, &od, facts.no_reference);
     let cards = Cards {
         propagation: tool_cards.propagation,
         ephemeris: tool_cards.ephemeris,
@@ -1528,6 +1530,7 @@ mod tests {
             epoch_mjd_tdb: 61200.0,
             run_date: "2026-11-21",
             correction_date: None,
+            no_reference: &[],
         }
     }
 

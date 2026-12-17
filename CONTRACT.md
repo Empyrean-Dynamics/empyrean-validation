@@ -76,6 +76,26 @@ recorded responses: the MJD rows pass and the same instants as Julian dates (30.
 fail by name. The rehearsal-1 fixtures in `fixtures/known-answers/horizons/` are JD-input mints, kept for the
 reader's parse tests (README there) until MJD-input mints replace them.
 
+A reference may be absent, and only in one way (owner's ruling 2026-12-16: "We still want to compare what we can
+for 2020 CD3"). Horizons can decline an ephemeris before the start of an object's span, as it now does for
+2020 CD3 before 2014-12-31 (`No ephemeris for target "(2020 CD3)" prior to A.D. 2014-DEC-31 23:59:07.1839 TDB`;
+observer tables answer `... 23:59:07.1840 TT`). The mint client seals that exact refusal as the entry, in the
+unchanged file format, and the reader returns `RefError::OutsideSpan`, when three checks hold: the scale label
+is the request's (`TIME_TYPE`: TDB for vectors, TT for observer tables), the target is the object requested
+(`DES=<designation>;`), and the instant sent lies before the boundary (exact arithmetic, in the boundary's own
+scale). Any other response without a table ("after A.D.", another wording, a failed check) still refuses by name
+and fails the leg; nothing broader is accepted until a real example is seen. The rows at such a horizon (the
+propagation row, and each site's ephemeris row, under every force model and uncertainty method) are DROPPED BY
+NAME before any tool runs, with the reason `no JPL reference: Horizons has no ephemeris for <object> before
+<boundary>`: the plan holds none of them, so every tool is treated alike (none is asked to run them, none is
+scored on them), and the rust runner lists them in its dropped-row file. Every other row of the object, its
+initial state at the catalog epoch and its orbit-determination rows included, is planned and compared as usual
+(an absent initial state is not droppable and fails the plan by name). The report names the rows beside the
+cards and in the summary, counted against no tool, and `ci-check` counts and names them as a note, not an
+invariant failure. The mint report lists every sealed refusal by key with its boundary (`--sealed-report`).
+Tests: `scripts/tests/test_horizons_mint.py`, `src/horizons_ref.rs`, `src/plan.rs`, `src/report.rs`,
+`src/report/cards.rs`, `src/bin/cli.rs`; real responses in `fixtures/known-answers/horizons-span/`.
+
 TT and TDB (owner's list 2026-12-15): the harness holds no series. A TT or UTC epoch is moved to TDB by the
 engine (`Engine::tdb_minus_tt_seconds`: the engine's UTC-TDB minus the exact TAI offset and 32.184 s, the
 integer TAI-UTC recovered from the engine's own output, residual under 2 ms or refused by name); the

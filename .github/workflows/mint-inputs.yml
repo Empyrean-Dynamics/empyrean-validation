@@ -198,6 +198,7 @@ jobs:
           python3 scripts/horizons_mint.py mint --mint-list "$RUNNER_TEMP/mint-list.json" \
             --only-object "${{ matrix.object.name }}" \
             --canary-report "$GITHUB_WORKSPACE/mint/canary/canary-${{ matrix.object.slug }}.json" \
+            --sealed-report "$GITHUB_WORKSPACE/mint/canary/sealed-${{ matrix.object.slug }}.json" \
             --out "$GITHUB_WORKSPACE/mint/cache/horizons" 2>&1 | tee "$RUNNER_TEMP/mint-timing.txt"
       - name: Canary report — ${{ matrix.object.name }}
         if: always()
@@ -207,6 +208,17 @@ jobs:
             { echo "### Resolution canary — ${{ matrix.object.name }}"; echo '```'; cat "$f"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           else
             echo "::error::no canary report: the leg stopped before the resolution canary ran"
+          fi
+      - name: Sealed no-reference entries — ${{ matrix.object.name }}
+        if: always()
+        run: |
+          # Horizons declining an ephemeris before an object's span start is sealed as an entry
+          # (the client checks scale, target and instant); each is listed by key with its boundary.
+          f="$GITHUB_WORKSPACE/mint/canary/sealed-${{ matrix.object.slug }}.json"
+          if [ -f "$f" ]; then
+            { echo "### Sealed no-reference entries — ${{ matrix.object.name }}"; echo '```'; cat "$f"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::no sealed-entry report: the leg stopped before its entries were minted"
           fi
       - name: Upload the canary report
         if: always()

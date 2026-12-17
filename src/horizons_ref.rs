@@ -35,6 +35,16 @@
 //!   (`TLIST_TYPE=MJD`); the earlier mints (rehearsal 1) sent Julian dates, which Horizons
 //!   quantizes to the binary64 grid, and they satisfy the same bound.
 //!
+//! * **A span refusal**: Horizons declines an ephemeris before the start of an object's span, in
+//!   exactly one form, `No ephemeris for target "(2020 CD3)" prior to A.D. 2014-DEC-31
+//!   23:59:07.1839 TDB` (observer tables: `... 23:59:07.1840 TT`). The mint seals it as the entry.
+//!   The reader returns [`RefError::OutsideSpan`] when the scale label equals the table's scale
+//!   (TDB for vectors, TT for observer tables), the target is the object the key names
+//!   (`DES=<designation>;`), and the instant requested lies before the boundary, compared as exact
+//!   integers (picodays against ten-thousandths of a second) in the boundary's own scale. A refusal
+//!   failing any of the three is [`RefError::Refused`], by name, as is every other wording ("after
+//!   A.D." included): no real example of those has been seen.
+//!
 //! Anything else is refused by name: file, key, field, what was expected and what was found. A file
 //! that is absent is [`RefError::Missing`], which the callers report as a gap in the pinned inputs.
 
@@ -163,6 +173,20 @@ pub enum RefError {
         expected: String,
         found: String,
     },
+    /// Horizons declined, and the sealed entry says so: it has no ephemeris for the target before
+    /// the boundary, and the instant asked for lies before it (the three checks of the module
+    /// docs held). Not a gap in the snapshot and not a refusal: the object has no JPL reference
+    /// there, and the plan drops the row by name.
+    OutsideSpan {
+        file: String,
+        key: String,
+        /// The designation Horizons names, `2020 CD3`.
+        target: String,
+        /// Horizons' boundary as printed, `2014-DEC-31 23:59:07.1839`.
+        boundary: String,
+        /// The boundary's time scale, `TDB` (vectors) or `TT` (observer tables).
+        scale: &'static str,
+    },
 }
 
 impl std::fmt::Display for RefError {
@@ -182,6 +206,13 @@ impl std::fmt::Display for RefError {
                 "Horizons reference refused: file {file}, key `{key}`, field `{field}`: \
                  expected {expected}; found {found}"
             ),
+            RefError::OutsideSpan { key, .. } => {
+                write!(
+                    f,
+                    "key `{key}`: {}",
+                    self.no_reference_reason().unwrap_or_default()
+                )
+            }
         }
     }
 }
@@ -190,13 +221,34 @@ impl std::error::Error for RefError {}
 
 impl RefError {
     /// The error a plan or run raises for an object: a missing file is a gap in the pinned inputs
-    /// ([`missing_input`]), a refused one carries its own full account.
+    /// ([`missing_input`]), a refused one carries its own full account. An [`RefError::OutsideSpan`]
+    /// is an error only where a reference is indispensable (an initial state at the catalog epoch):
+    /// the rows of a horizon without one are dropped by name instead ([`Self::no_reference_reason`]).
     pub fn for_object(self, object: &str, product: InputProduct) -> String {
         match self {
             RefError::Missing {
                 key, dir, cause, ..
             } => missing_input(object, product, &key, &dir, &cause),
             refused @ RefError::Refused { .. } => format!("{object}: {refused}"),
+            span @ RefError::OutsideSpan { .. } => format!(
+                "{object}: {}; an initial reference cannot be dropped",
+                span.no_reference_reason().unwrap_or_default()
+            ),
+        }
+    }
+
+    /// For an [`RefError::OutsideSpan`], the reason the rows it affects are dropped, naming
+    /// Horizons' boundary: `no JPL reference: Horizons has no ephemeris for 2020 CD3 before
+    /// 2014-12-31 23:59:07 TDB` (whole seconds; the sealed entry holds the exact boundary).
+    pub fn no_reference_reason(&self) -> Option<String> {
+        match self {
+            RefError::OutsideSpan {
+                target,
+                boundary,
+                scale,
+                ..
+            } => Some(crate::schema::no_jpl_reference(target, boundary, scale)),
+            _ => None,
         }
     }
 }
@@ -214,6 +266,190 @@ fn refuse(
         field,
         expected: expected.into(),
         found: found.into(),
+    }
+}
+
+/// The text a span refusal starts with. A response beginning with it is held to the one accepted
+/// form; any other response without a table is refused as before.
+const NO_EPHEMERIS_PREFIX: &str = "No ephemeris for target";
+
+/// A parsed span refusal: the target, the boundary as printed, its scale, and the boundary in
+/// ten-thousandths of a second since MJD 0 (exact).
+struct SpanRefusal {
+    target: String,
+    boundary: String,
+    scale: &'static str,
+    units: i128,
+}
+
+/// Days from 1858-11-17 (MJD 0) to a Gregorian calendar date, exactly (the civil-days algorithm).
+fn mjd_of_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    // Days since 1970-01-01, then 1970-01-01 is MJD 40587.
+    (era * 146_097 + doe - 719_468) + 40_587
+}
+
+const MONTHS: [&str; 12] = [
+    "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+];
+
+/// `text` as a run of exactly `n` ASCII digits, as a number.
+fn digits(text: &str, n: usize) -> Option<i64> {
+    (text.len() == n && text.bytes().all(|b| b.is_ascii_digit())).then(|| text.parse().ok())?
+}
+
+/// The one accepted form, whole, and nothing else: `No ephemeris for target "(<target>)" prior to
+/// A.D. <YYYY-MON-DD> <HH:MM:SS.ffff> <TT|TDB>`. `None` for anything that is not exactly that, or
+/// whose boundary is not a calendar instant.
+fn parse_span_refusal(result: &str) -> Option<SpanRefusal> {
+    let rest = result
+        .trim()
+        .strip_prefix(NO_EPHEMERIS_PREFIX)?
+        .strip_prefix(" \"(")?;
+    let (target, rest) = rest.split_once(")\" prior to A.D. ")?;
+    if target.is_empty() || target.contains(['"', '(', ')', '\n']) {
+        return None;
+    }
+    let parts: Vec<&str> = rest.split(' ').collect();
+    let [date, time, scale] = parts[..] else {
+        return None;
+    };
+    let scale: &'static str = match scale {
+        "TDB" => "TDB",
+        "TT" => "TT",
+        _ => return None,
+    };
+    let d: Vec<&str> = date.split('-').collect();
+    let [year, mon, day] = d[..] else {
+        return None;
+    };
+    let t: Vec<&str> = time.split([':', '.']).collect();
+    let [hh, mm, ss, ffff] = t[..] else {
+        return None;
+    };
+    let (year, day) = (digits(year, 4)?, digits(day, 2)?);
+    let month = MONTHS.iter().position(|m| *m == mon)? as i64 + 1;
+    let (h, mi, sec, frac) = (
+        digits(hh, 2)?,
+        digits(mm, 2)?,
+        digits(ss, 2)?,
+        digits(ffff, 4)?,
+    );
+    if h > 23 || mi > 59 || sec > 59 {
+        return None;
+    }
+    // A real calendar date: the day must exist in that month (leap years included).
+    let days = mjd_of_civil(year, month, day);
+    let next = if month == 12 {
+        mjd_of_civil(year + 1, 1, 1)
+    } else {
+        mjd_of_civil(year, month + 1, 1)
+    };
+    if day < 1 || days >= next || days < mjd_of_civil(year, month, 1) {
+        return None;
+    }
+    let units =
+        days as i128 * 864_000_000 + ((h * 3600 + mi * 60 + sec) as i128) * 10_000 + frac as i128;
+    Some(SpanRefusal {
+        target: target.to_string(),
+        boundary: format!("{year:04}-{mon}-{day:02} {hh}:{mm}:{ss}.{ffff}"),
+        scale,
+        units,
+    })
+}
+
+/// The designation a key's command names: the key is `<command>|...` and the command
+/// `DES=<designation>;`. `None` for any other command form.
+fn designation_of_key(key: &str) -> Option<&str> {
+    let command = key.split_once('|')?.0;
+    command
+        .strip_prefix("DES=")?
+        .strip_suffix(';')
+        .filter(|d| !d.is_empty())
+}
+
+/// What a response that begins `No ephemeris for target` is: [`RefError::OutsideSpan`] when the
+/// whole text is the accepted form and its three checks hold, otherwise [`RefError::Refused`] naming
+/// the check. `table_scale` is the scale of the table the key asks for (`TDB` for vectors, `TT` for
+/// observer tables) and `sent_pico` the instant requested in that scale, in picodays of MJD.
+fn span_outcome(
+    file: &str,
+    key: &str,
+    result: &str,
+    table_scale: &'static str,
+    sent_pico: i128,
+) -> RefError {
+    let Some(r) = parse_span_refusal(result) else {
+        return refuse(
+            file,
+            key,
+            "table",
+            "a `$$SOE` ... `$$EOE` table, or the one accepted span refusal \
+             (`No ephemeris for target \"(<target>)\" prior to A.D. <YYYY-MON-DD HH:MM:SS.ffff> <TT|TDB>`)",
+            format!("no `$$SOE`: {}", excerpt(result)),
+        );
+    };
+    if r.scale != table_scale {
+        return refuse(
+            file,
+            key,
+            "span refusal scale",
+            format!("a boundary labelled {table_scale}, the scale of this table"),
+            format!("{} (boundary {} {})", r.scale, r.boundary, r.scale),
+        );
+    }
+    match designation_of_key(key) {
+        None => {
+            return refuse(
+                file,
+                key,
+                "span refusal target",
+                "a key whose command is `DES=<designation>;`, to check the target against",
+                format!(
+                    "the key's command `{}`",
+                    key.split('|').next().unwrap_or("")
+                ),
+            );
+        }
+        Some(des) if des != r.target => {
+            return refuse(
+                file,
+                key,
+                "span refusal target",
+                format!("target ({des}), the object the key names"),
+                format!("target ({})", r.target),
+            );
+        }
+        Some(_) => {}
+    }
+    // sent < boundary, exactly: sent_pico / 1e12 days < units / 864e6 days.
+    if sent_pico * 864_000_000 >= r.units * 1_000_000_000_000 {
+        return refuse(
+            file,
+            key,
+            "span refusal instant",
+            format!(
+                "an instant requested before the boundary {} {}",
+                r.boundary, r.scale
+            ),
+            format!(
+                "MJD {:.12} {} (not before it)",
+                sent_pico as f64 * PICODAY_DAYS,
+                r.scale
+            ),
+        );
+    }
+    RefError::OutsideSpan {
+        file: file.to_string(),
+        key: key.to_string(),
+        target: r.target,
+        boundary: r.boundary,
+        scale: r.scale,
     }
 }
 
@@ -391,6 +627,15 @@ pub fn parse_vectors(
     result: &str,
     mjd_tdb: f64,
 ) -> Result<VectorRef, RefError> {
+    if result.trim_start().starts_with(NO_EPHEMERIS_PREFIX) && !result.contains("$$SOE") {
+        return Err(span_outcome(
+            file,
+            key,
+            result,
+            "TDB",
+            mjd_picodays(mjd_tdb),
+        ));
+    }
     let (head, lines) = split_table(file, key, result)?;
     need_value(
         file,
@@ -524,6 +769,9 @@ pub fn parse_observer(
     mjd_tdb: f64,
     mjd_tt: f64,
 ) -> Result<ObserverRef, RefError> {
+    if result.trim_start().starts_with(NO_EPHEMERIS_PREFIX) && !result.contains("$$SOE") {
+        return Err(span_outcome(file, key, result, "TT", mjd_picodays(mjd_tt)));
+    }
     let (head, lines) = split_table(file, key, result)?;
     need_value(file, key, head, "Time format", |v| v == "JD", "`JD`")?;
     need_value(file, key, head, "RA format", |v| v == "DEG", "`DEG`")?;
@@ -1127,6 +1375,173 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("field `file`"), "{e}");
+    }
+
+    // ── Horizons declining an ephemeris before the start of an object's span ───────────────
+
+    /// Real Horizons responses for 2020 CD3 (see `fixtures/known-answers/README.md`).
+    const SPAN: &str = "fixtures/known-answers/horizons-span";
+    const CD3: &str = "DES=2020 CD3;";
+
+    /// The reader's TT offset for these reads: TT - TDB in days is -1.75e-8 near 2004 (the sent
+    /// instant of the real request was MJD 53438.999999982496).
+    fn tt_engine() -> FixedOffset {
+        FixedOffset(1.5e-3)
+    }
+
+    fn outside(e: RefError) -> (String, String, &'static str) {
+        match e {
+            RefError::OutsideSpan {
+                target,
+                boundary,
+                scale,
+                ..
+            } => (target, boundary, scale),
+            other => panic!("expected OutsideSpan, got {other}"),
+        }
+    }
+
+    fn refused_field(e: RefError) -> &'static str {
+        match e {
+            RefError::Refused { field, .. } => field,
+            other => panic!("expected Refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_real_span_refusals_are_outside_span_and_the_tables_parse() {
+        let d = dir(SPAN);
+        let v = read_vectors(&d, CD3, 53439.0).unwrap_err();
+        assert_eq!(
+            outside(v.clone()),
+            ("2020 CD3".into(), "2014-DEC-31 23:59:07.1839".into(), "TDB")
+        );
+        assert_eq!(
+            v.no_reference_reason().unwrap(),
+            "no JPL reference: Horizons has no ephemeris for 2020 CD3 before 2014-12-31 23:59:07 TDB"
+        );
+        for (obs, mjd) in [("W84", 53439.0), ("500", 55264.0)] {
+            let e = read_observer(&tt_engine(), &d, CD3, obs, mjd).unwrap_err();
+            let (t, b, s) = outside(e);
+            assert_eq!(
+                (t.as_str(), b.as_str(), s),
+                ("2020 CD3", "2014-DEC-31 23:59:07.1840", "TT"),
+                "{obs}"
+            );
+        }
+        // A distinct error from a missing file and from a refusal, and never a table's values.
+        assert!(!matches!(
+            v,
+            RefError::Missing { .. } | RefError::Refused { .. }
+        ));
+        // The tables on the other side of the boundary parse as before (2015 and 2099).
+        for mjd in [57089.0, 88000.0] {
+            let r = read_vectors(&d, CD3, mjd).unwrap();
+            assert!(r.pos_au.iter().all(|x| x.is_finite()), "{mjd}");
+        }
+        // The plan's error for an initial state that is outside the span names the boundary.
+        let msg = v.for_object("2020 CD3", InputProduct::HorizonsVectors);
+        assert!(
+            msg.contains("2020 CD3: ")
+                && msg.contains("before 2014-12-31 23:59:07 TDB")
+                && msg.contains("cannot be dropped"),
+            "{msg}"
+        );
+    }
+
+    /// Each check on its own, by mutating the real refusal: the scale label, the instant, the
+    /// target, and a message in another form. Each must be refused by name, and the unmutated
+    /// real refusal is accepted (so the checks can fail).
+    #[test]
+    fn a_span_refusal_failing_any_check_is_refused_by_name() {
+        let (key_v, vec_text) = result_text(SPAN, "DES_2020_CD3__53439.00000000.json");
+        let (key_e, eph_text) = result_text(SPAN, "DES_2020_CD3__W84_2453439.5000000000.json");
+        let tt = 53439.0 - 1.75e-8;
+        // The unmutated pair is accepted.
+        assert!(matches!(
+            parse_vectors("f", &key_v, &vec_text, 53439.0),
+            Err(RefError::OutsideSpan { .. })
+        ));
+        assert!(matches!(
+            parse_observer("f", &key_e, &eph_text, 53439.0, tt),
+            Err(RefError::OutsideSpan { .. })
+        ));
+        // The scale label is not the table's.
+        let e = parse_vectors("f", &key_v, &eph_text, 53439.0).unwrap_err();
+        assert_eq!(refused_field(e), "span refusal scale");
+        let e = parse_observer("f", &key_e, &vec_text, 53439.0, tt).unwrap_err();
+        assert_eq!(refused_field(e), "span refusal scale");
+        // The instant lies after the boundary (a 2015 epoch asked of a 2014 boundary).
+        let e = parse_vectors("f", &key_v, &vec_text, 57089.0).unwrap_err();
+        assert_eq!(refused_field(e), "span refusal instant");
+        let e = parse_observer("f", &key_e, &eph_text, 57089.0, 57089.0).unwrap_err();
+        assert_eq!(refused_field(e), "span refusal instant");
+        // The target is another object.
+        let other = key_v.replace("2020 CD3", "2020 XX1");
+        let e = parse_vectors("f", &other, &vec_text, 53439.0).unwrap_err();
+        assert_eq!(refused_field(e), "span refusal target");
+        // A key that is not a `DES=...;` command has no target to check against.
+        let e = parse_vectors("f", "101955;|53439.00000000", &vec_text, 53439.0).unwrap_err();
+        assert_eq!(refused_field(e), "span refusal target");
+        // Any other message, or the accepted one with a change, is a refusal of the table.
+        for bad in [
+            vec_text.replace("prior to", "after"),
+            vec_text.replace("23:59:07.1839", "23:59:07.18"),
+            vec_text.replace("TDB", "UTC"),
+            vec_text.replace("DEC", "XXX"),
+            vec_text.replace("DEC-31", "DEC-32"),
+            format!("{} and more", vec_text.trim()),
+            "No such object".to_string(),
+        ] {
+            let e = parse_vectors("f", &key_v, &bad, 53439.0).unwrap_err();
+            assert_eq!(refused_field(e), "table", "{bad:?}");
+        }
+        // A response with a table is held to the table checks whatever else it says.
+        let sneaky = format!("{}\n$$SOE\n$$EOE", vec_text.trim());
+        assert_eq!(
+            refused_field(parse_vectors("f", &key_v, &sneaky, 53439.0).unwrap_err()),
+            "Reference frame",
+            "a table is held to the table checks"
+        );
+    }
+
+    /// The boundary is exact integers: the picoday just below the 2014-12-31 23:59:07.1839 TDB
+    /// boundary is inside the span refusal, the instant at the boundary and one picoday after are
+    /// not, and the calendar-to-MJD step is right at the epochs that matter.
+    #[test]
+    fn the_boundary_is_compared_as_exact_integers_in_its_own_scale() {
+        assert_eq!(mjd_of_civil(1858, 11, 17), 0);
+        assert_eq!(mjd_of_civil(2000, 1, 1), 51_544);
+        assert_eq!(mjd_of_civil(2014, 12, 31), 57_022);
+        assert_eq!(mjd_of_civil(2024, 2, 29), 60_369);
+        let r = parse_span_refusal(
+            "No ephemeris for target \"(2020 CD3)\" prior to A.D. 2014-DEC-31 23:59:07.1839 TDB",
+        )
+        .unwrap();
+        assert_eq!(r.units, 57_022 * 864_000_000 + 86_347_1839);
+        let key = "DES=2020 CD3;|x";
+        let text =
+            "No ephemeris for target \"(2020 CD3)\" prior to A.D. 2014-DEC-31 23:59:07.1839 TDB";
+        // The boundary in picodays is units * 1e12 / 864e6, which is not an integer: the last
+        // picoday strictly below it is floor(units * 1e12 / 864e6) (the remainder is nonzero).
+        let exact = r.units * 1_000_000_000_000;
+        assert_ne!(
+            exact % 864_000_000,
+            0,
+            "the boundary is not on the picoday grid"
+        );
+        let below = exact / 864_000_000;
+        assert!(matches!(
+            span_outcome("f", key, text, "TDB", below),
+            RefError::OutsideSpan { .. }
+        ));
+        assert!(matches!(
+            span_outcome("f", key, text, "TDB", below + 1),
+            RefError::Refused {
+                field: "span refusal instant",
+                ..
+            }
+        ));
     }
 
     /// `NoEngine` has no time conversion: the reader names the failure, it does not fall back.

@@ -192,6 +192,17 @@ channel_reps = $(if $(LEG),--reps-override $(RESULTS_DIR)/validation_plan.leg-$(
 RUST_PROPEPH := $(RESULTS_DIR)/validation_rust_propeph.json
 RUST_OD := $(RESULTS_DIR)/validation_rust_od.json
 RUST := $(RESULTS_DIR)/validation_rust.json
+# The rust reference's dropped-row files, from which the report names the rows with no JPL
+# reference (Horizons has no ephemeris at that horizon). Every one is REQUIRED: a reduce of a
+# prebuilt plan reads the two lists assemble-final ships (light and heavy legs); a local run reads
+# the runner's own `<output>.dropped.json`. A missing file fails the report by name, so a row can
+# never drop off the page unnamed. Reasons other than `no JPL reference: ` are the engine's own
+# refusals and are not read.
+ifeq ($(PLAN_PREBUILT),1)
+NO_REFERENCE_DROPPED = $(RESULTS_DIR)/validation_rust_dropped.json,$(RESULTS_DIR)/validation_rust_heavy_dropped.json
+else
+NO_REFERENCE_DROPPED = $(RUST).dropped.json
+endif
 PYTHON := $(RESULTS_DIR)/validation_python.json
 C_OUT := $(RESULTS_DIR)/validation_c.json
 CLI_OUT := $(RESULTS_DIR)/validation_cli.json
@@ -1631,6 +1642,7 @@ report: $(RUST) $(PYTHON) $(C_OUT) $(CLI_OUT) $(if $(WITH_CORE),$(CORE_MERGED),$
 	    --summary $(SUMMARY) \
 	    --sbdb-dir $(CACHE_DIR)/sbdb \
 	    --od-compare $(CATALOG_OD_COMPARE) \
+	    --dropped $(NO_REFERENCE_DROPPED) \
 	    $(if $(wildcard $(WALK_AGG)),--predict-agg $(WALK_AGG),)
 	@echo
 	@echo "Report: $(REPORT)"
@@ -1701,6 +1713,7 @@ reduce: build-empyrean-validation check-data-dir
 	    --summary $(SUMMARY) \
 	    --sbdb-dir $(CACHE_DIR)/sbdb \
 	    --od-compare $(CATALOG_OD_COMPARE) \
+	    --dropped $(NO_REFERENCE_DROPPED) \
 	    $(if $(wildcard $(WALK_AGG)),--predict-agg $(WALK_AGG),) \
 	    $(if $(ARCHIVE_TIMESTAMP),--archive-timestamp $(ARCHIVE_TIMESTAMP),)
 	@echo "Report: $(REPORT)"

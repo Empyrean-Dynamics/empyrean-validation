@@ -31,7 +31,15 @@ tool the suite is validating. This client forms its own requests:
   at two MJD instants 30 us apart, in one TLIST, and measures their separation from the returned
   states (displacement projected on velocity). A leg whose measured spacing is not within 1 us of
   the 30 us sent stops there: "Horizons does not resolve MJD input below 1 us". The measured value
-  is printed and written to `--canary-report`.
+  is printed and written to `--canary-report`;
+- a response with no table is accepted in ONE form and no other: Horizons declining an ephemeris
+  before the start of an object's span (`No ephemeris for target "(2020 CD3)" prior to A.D.
+  2014-DEC-31 23:59:07.1839 TDB`). It is sealed as an entry, in the same file format and holding the
+  full response, when the scale label equals the request's `TIME_TYPE`, the target names the object
+  requested, and the instant sent lies before the boundary (exact rational arithmetic, in the
+  boundary's own scale). Every sealed refusal is listed by key with its boundary on stderr and in
+  `--sealed-report`. Any other response without a table (other wording, "after A.D.", a failed
+  check) refuses the entry and fails the leg by name.
 
 It writes exactly the snapshot format the runs read (`horizons/<sanitized key>.json` holding
 `{"key", "response": {"result", "signature"}}`), under the key the engine's cache looks up at run
@@ -54,7 +62,9 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+from datetime import date
 from decimal import ROUND_HALF_EVEN, Decimal
+from fractions import Fraction
 from pathlib import Path
 
 API = "https://ssd.jpl.nasa.gov/api/horizons.api"
@@ -324,6 +334,108 @@ def check_epoch(kind: str, sent_mjd: str, result: str) -> None:
         )
 
 
+# ── Horizons declining an ephemeris before the start of an object's span ───────────────────
+
+# The one observed form, in full: `No ephemeris for target "(2020 CD3)" prior to A.D.
+# 2014-DEC-31 23:59:07.1839 TDB` (vectors, TDB label) and `... 23:59:07.1840 TT` (observer
+# tables, TT label). Nothing broader is accepted: "after A.D." and every other wording fail loudly
+# until a real example of them is seen.
+SPAN_REFUSAL = re.compile(
+    r'No ephemeris for target "\((?P<target>[^"()]+)\)" prior to A\.D\. '
+    r"(?P<year>\d{4})-(?P<mon>[A-Z]{3})-(?P<day>\d{2}) "
+    r"(?P<h>\d{2}):(?P<m>\d{2}):(?P<s>\d{2})\.(?P<f>\d{4}) (?P<scale>TT|TDB)"
+)
+MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
+MJD_EPOCH_ORDINAL = date(1858, 11, 17).toordinal()
+NO_EPHEMERIS_PREFIX = "No ephemeris for target"
+
+
+def boundary_mjd(m: re.Match) -> Fraction:
+    """The boundary's calendar instant as an MJD, exactly (a rational; the calendar-to-MJD step is
+    scale-free arithmetic, so the boundary stays in its own scale)."""
+    mon = MONTHS.index(m["mon"]) + 1 if m["mon"] in MONTHS else None
+    h, mi, sec = int(m["h"]), int(m["m"]), int(m["s"])
+    if mon is None or h > 23 or mi > 59 or sec > 59:
+        raise MintError(f"the span refusal's boundary is not a calendar instant: {m.group(0)!r}")
+    try:
+        days = date(int(m["year"]), mon, int(m["day"])).toordinal() - MJD_EPOCH_ORDINAL
+    except ValueError as e:
+        raise MintError(f"the span refusal's boundary is not a calendar date: {m.group(0)!r}: {e}") from None
+    seconds = Fraction(h * 3600 + mi * 60 + sec) + Fraction(int(m["f"]), 10_000)
+    return Fraction(days) + seconds / 86400
+
+
+def designation_of(command: str) -> str | None:
+    """The designation a `DES=<designation>;` command names, `None` for any other command form."""
+    c = command.strip("'")
+    if c.startswith("DES=") and c.endswith(";") and len(c) > 5:
+        return c[4:-1]
+    return None
+
+
+def span_refusal(req: dict, result: str) -> dict:
+    """The sealed no-reference record of a response that is Horizons declining an ephemeris before an
+    object's span, or a `MintError` by name when it is anything else. Every check must hold:
+
+    - the whole response is the one observed form (`SPAN_REFUSAL`, nothing before or after it);
+    - the scale label equals the request's `TIME_TYPE` (TDB for vectors, TT for observer tables);
+    - the target is the object requested (`COMMAND` is `DES=<designation>;` and the target is
+      `(<designation>)`);
+    - the instant sent (the request's `TLIST`) lies strictly before the boundary, compared as exact
+      rationals in the boundary's own scale (the request is in that scale: the check above)."""
+    key = req["key"]
+    m = SPAN_REFUSAL.fullmatch(result.strip())
+    if m is None:
+        raise MintError(
+            f"{key}: the response has no $$SOE table and is not the one accepted span refusal "
+            f"(`{NO_EPHEMERIS_PREFIX} \"(<target>)\" prior to A.D. <YYYY-MON-DD HH:MM:SS.ffff> <TT|TDB>`): "
+            + result[:200].replace("\n", " ")
+        )
+    want_scale = req["params"]["TIME_TYPE"]
+    if m["scale"] != want_scale:
+        raise MintError(
+            f"{key}: the span refusal is labelled {m['scale']} but the request's TIME_TYPE is "
+            f"{want_scale}: refusing the entry"
+        )
+    designation = designation_of(req["params"]["COMMAND"])
+    if designation is None:
+        raise MintError(
+            f"{key}: cannot check the span refusal's target: COMMAND {req['params']['COMMAND']!r} is not "
+            "`DES=<designation>;`"
+        )
+    if m["target"] != designation:
+        raise MintError(
+            f"{key}: the span refusal names target ({m['target']}) but the request is for "
+            f"({designation}): refusing the entry"
+        )
+    try:
+        boundary = boundary_mjd(m)
+    except MintError as e:
+        raise MintError(f"{key}: {e}") from None
+    sent = Fraction(Decimal(req["sent_mjd"]))
+    if not sent < boundary:
+        raise MintError(
+            f"{key}: the instant sent (MJD {req['sent_mjd']} {want_scale}) is not before the span "
+            f"refusal's boundary ({m['year']}-{m['mon']}-{m['day']} {m['h']}:{m['m']}:{m['s']}.{m['f']} "
+            f"{m['scale']}): Horizons should have answered: refusing the entry"
+        )
+    return {
+        "key": key,
+        "target": m["target"],
+        "boundary": f"{m['year']}-{m['mon']}-{m['day']} {m['h']}:{m['m']}:{m['s']}.{m['f']}",
+        "scale": m["scale"],
+        "sent_mjd": req["sent_mjd"],
+    }
+
+
+def sealed_refusal(req: dict, result: str) -> dict | None:
+    """The span-refusal record of an accepted no-table response, `None` for a table (or for text that
+    is not the accepted form, which `write_entry` has already refused by name)."""
+    if "$$SOE" in result or SPAN_REFUSAL.fullmatch(result.strip()) is None:
+        return None
+    return span_refusal(req, result)
+
+
 # ── the resolution canary ──────────────────────────────────────────────────────────────────
 
 
@@ -441,8 +553,14 @@ def entry(key: str, response: dict) -> dict:
 
 
 def write_entry(out_dir: Path, req: dict, response: dict) -> Path:
-    check_header(req["kind"], req["params"], response["result"])
-    check_epoch(req["kind"], req["sent_mjd"], response["result"])
+    if "$$SOE" in response["result"]:
+        check_header(req["kind"], req["params"], response["result"])
+        check_epoch(req["kind"], req["sent_mjd"], response["result"])
+    elif response["result"].strip().startswith(NO_EPHEMERIS_PREFIX):
+        # Horizons declining before the span's start: sealed as an entry when every check holds.
+        span_refusal(req, response["result"])
+    else:
+        raise MintError(f"{req['key']}: the response has no $$SOE table: " + response["result"][:200].replace("\n", " "))
     path = out_dir / cache_file_name(req["key"])
     try:
         # Exclusive: an existing entry is never overwritten (a re-mint into a tree that already has
@@ -484,6 +602,7 @@ def main(argv: list[str] | None = None) -> int:
     m.add_argument("--out", type=Path, required=True)
     m.add_argument("--skip-held", action="store_true", help="skip entries the mint list marks as held")
     m.add_argument("--canary-report", type=Path, help="write the resolution canary's measured value (JSON) here")
+    m.add_argument("--sealed-report", type=Path, help="write the sealed no-reference entries (JSON, by key with the boundary) here")
     for sp in (r, m):
         sp.add_argument("--only-object", help="one object's shard: its requests and the Sun at its epochs")
     a = ap.parse_args(argv)
@@ -520,13 +639,25 @@ def main(argv: list[str] | None = None) -> int:
         a.canary_report.write_text(json.dumps(canary, indent=1) + "\n")
     a.out.mkdir(parents=True, exist_ok=True)
     bad = []
+    sealed = []
     t_start = time.monotonic()
     for q in reqs:
         try:
-            write_entry(a.out, q, fetch(q))
+            resp = fetch(q)
+            write_entry(a.out, q, resp)
+            if (s_ := sealed_refusal(q, resp["result"])) is not None:
+                sealed.append(s_)
+                print(
+                    f"SEALED NO-REFERENCE {s_['key']}: Horizons has no ephemeris for ({s_['target']}) "
+                    f"before {s_['boundary']} {s_['scale']}",
+                    file=sys.stderr,
+                )
         except MintError as e:
             bad.append(str(e))
             print(f"REFUSED {e}", file=sys.stderr)
+    if a.sealed_report:
+        a.sealed_report.parent.mkdir(parents=True, exist_ok=True)
+        a.sealed_report.write_text(json.dumps({"sealed_no_reference": sealed}, indent=1) + "\n")
     # The measured per-request time (pause and round trip included), for sizing the next mint.
     elapsed = time.monotonic() - t_start
     if reqs:
@@ -537,7 +668,7 @@ def main(argv: list[str] | None = None) -> int:
     if bad:
         print(f"{len(bad)} of {len(reqs)} entries refused (above); nothing is silently skipped", file=sys.stderr)
         return 1
-    print(f"wrote {len(reqs)} entries to {a.out}")
+    print(f"wrote {len(reqs)} entries to {a.out} ({len(sealed)} sealed no-reference, listed above)")
     return 0
 
 

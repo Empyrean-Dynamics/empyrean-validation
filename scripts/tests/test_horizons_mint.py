@@ -8,6 +8,8 @@ import pathlib
 import random
 import re
 from decimal import ROUND_HALF_UP, Decimal
+from fractions import Fraction
+from pathlib import Path
 
 import pytest
 
@@ -424,3 +426,148 @@ def test_run_canary_sends_the_request_and_reports_the_measured_value():
     rep = H.run_canary(t0, send)
     assert got[0]["params"]["TLIST_TYPE"] == "MJD" and rep["epoch_mjd_tdb"] == str(t0)
     assert rep["measured_spacing_us"] == pytest.approx(29.564, abs=0.01)
+
+
+# ── Horizons declining an ephemeris before the start of an object's span ───────────────────
+# Real responses for 2020 CD3 (JPL began restricting its span after the first mint): refusals for the
+# -15 y rung (vectors, TDB label; observer tables, TT label) and normal tables on both sides of the
+# boundary's end. See fixtures/known-answers/README.md.
+
+SPAN = ROOT / "fixtures" / "known-answers" / "horizons-span"
+CD3 = "DES=2020 CD3;"
+SPAN_VEC_REFUSED = SPAN / "DES_2020_CD3__53439.00000000.json"
+SPAN_EPH_REFUSED = SPAN / "DES_2020_CD3__W84_2453439.5000000000.json"
+SPAN_EPH_REFUSED_500 = SPAN / "DES_2020_CD3__500_2455264.5000000000.json"
+SPAN_VEC_2015 = SPAN / "DES_2020_CD3__57089.00000000.json"
+SPAN_VEC_2099 = SPAN / "DES_2020_CD3__88000.00000000.json"
+
+
+def span_req(kind, mjd, observer="W84", command=CD3):
+    """The request the client builds, in the dict form `requests_for` lists."""
+    mjd = Decimal(mjd)
+    if kind == "vectors":
+        params, key = H.vectors_request(command, mjd), H.vectors_key(command, mjd)
+    else:
+        params, key = H.ephemeris_request(command, observer, mjd), H.ephemeris_key(command, observer, mjd)
+    return {"kind": kind, "key": key, "params": params, "sent_mjd": params["TLIST"].strip("'")}
+
+
+def span_text(path):
+    return recorded(path)["response"]["result"]
+
+
+def test_the_real_span_refusals_are_accepted_and_sealed_as_entries(tmp_path):
+    for path, req in (
+        (SPAN_VEC_REFUSED, span_req("vectors", "53439.0")),
+        (SPAN_EPH_REFUSED, span_req("ephemeris", "53439.0", "W84")),
+        (SPAN_EPH_REFUSED_500, span_req("ephemeris", "55264.0", "500")),
+    ):
+        rec = recorded(path)
+        assert rec["key"] == req["key"], "the fixture is under the key the client asks for"
+        sealed = H.span_refusal(req, rec["response"]["result"])
+        assert sealed["target"] == "2020 CD3" and sealed["scale"] == req["params"]["TIME_TYPE"]
+        assert sealed["boundary"].startswith("2014-DEC-31 23:59:07.18")
+        out = tmp_path / path.stem
+        out.mkdir()
+        p = H.write_entry(out, req, rec["response"])
+        # The unchanged file format, holding Horizons' full response.
+        assert json.loads(p.read_text()) == {"key": req["key"], "response": rec["response"]}
+        assert p.name == path.name
+        assert H.sealed_refusal(req, rec["response"]["result"]) == sealed
+
+
+def test_the_normal_tables_around_the_span_still_pass_the_table_checks(tmp_path):
+    for path, mjd in ((SPAN_VEC_2015, "57089.0"), (SPAN_VEC_2099, "88000.0")):
+        req, rec = span_req("vectors", mjd), recorded(path)
+        assert H.write_entry(tmp_path, req, rec["response"]).name == path.name
+        assert H.sealed_refusal(req, rec["response"]["result"]) is None, "a table is never a sealed refusal"
+
+
+def test_the_boundary_is_compared_as_an_exact_instant_in_its_own_scale():
+    # 2014-12-31 23:59:07.1839 = MJD 57022 + 86347.1839 / 86400, exactly (not a terminating decimal).
+    text = span_text(SPAN_VEC_REFUSED)
+    b = H.boundary_mjd(H.SPAN_REFUSAL.fullmatch(text.strip()))
+    assert b == 57022 + Fraction(863471839, 864000000)
+    req = span_req("vectors", "53439.0")
+    # The request's own twelve-decimal string just below and just above the boundary decides it.
+    scaled = b * 10**12
+    below = Decimal(scaled.numerator // scaled.denominator) / Decimal(10**12)
+    above = below + Decimal(1) / Decimal(10**12)
+    assert Fraction(below) < b < Fraction(above)
+    assert H.span_refusal(dict(req, sent_mjd=f"{below:.12f}"), text)["scale"] == "TDB"
+    with pytest.raises(H.MintError, match="not before"):
+        H.span_refusal(dict(req, sent_mjd=f"{above:.12f}"), text)
+
+
+def test_a_span_refusal_failing_any_check_is_refused_by_name_and_writes_nothing(tmp_path):
+    vec, eph = span_text(SPAN_VEC_REFUSED), span_text(SPAN_EPH_REFUSED)
+    cases = [
+        # the scale label is not the request's TIME_TYPE (a TT refusal for a TDB request, and back)
+        ("scale label", span_req("vectors", "53439.0"), eph, "labelled TT but the request's TIME_TYPE is TDB"),
+        ("scale label", span_req("ephemeris", "53439.0", "W84"), vec, "labelled TDB but the request's TIME_TYPE is TT"),
+        # the instant sent lies after the boundary (a 2015 epoch, which Horizons answers with a table)
+        ("instant", span_req("vectors", "57089.0"), vec, "not before"),
+        # the target is another object
+        ("target", span_req("vectors", "53439.0", command="DES=2020 XX1;"), vec, r"names target \(2020 CD3\) but the request is for \(2020 XX1\)"),
+        # a command that is not DES=<designation>; cannot be checked
+        ("command", span_req("vectors", "53439.0", command="101955;"), vec, "not `DES=<designation>;`"),
+        # unknown messages
+        ("unknown", span_req("vectors", "53439.0"), 'No ephemeris for target "(2020 CD3)" after A.D. 2014-DEC-31 23:59:07.1839 TDB', "not the one accepted span refusal"),
+        ("unknown", span_req("vectors", "53439.0"), vec.replace("23:59:07.1839", "23:59:07.18"), "not the one accepted span refusal"),
+        ("unknown", span_req("vectors", "53439.0"), vec.strip() + " and more", "not the one accepted span refusal"),
+        ("unknown", span_req("vectors", "53439.0"), "No such object", r"no \$\$SOE table"),
+        ("unknown", span_req("vectors", "53439.0"), vec.replace("DEC", "XXX"), "not a calendar instant"),
+    ]
+    for label, req, text, why in cases:
+        with pytest.raises(H.MintError, match=why) as ei:
+            H.write_entry(tmp_path, req, {"result": text, "signature": None})
+        assert req["key"] in str(ei.value), (label, str(ei.value))
+        assert not list(tmp_path.iterdir()), f"{label}: nothing is written"
+    # An impossible calendar boundary is refused by name too.
+    with pytest.raises(H.MintError, match="not a calendar"):
+        H.span_refusal(span_req("vectors", "53439.0"), vec.replace("DEC-31", "DEC-45"))
+
+
+def test_a_span_refusal_cannot_pass_as_a_table_and_a_table_cannot_be_sealed_as_a_refusal():
+    req = span_req("vectors", "53439.0")
+    # Text with a table is held to the table checks, whatever else it says.
+    sneaky = span_text(SPAN_VEC_REFUSED).strip() + "\n$$SOE\n$$EOE"
+    with pytest.raises(H.MintError):
+        H.write_entry(Path("/nonexistent"), req, {"result": sneaky, "signature": None})
+    assert H.sealed_refusal(req, sneaky) is None
+
+
+def test_the_mint_report_lists_every_sealed_entry_by_key_with_its_boundary(tmp_path, monkeypatch, capsys):
+    ml = {
+        "objects": [{
+            "object": "2020 CD3", "catalog_epoch_mjd_tdb": 58914.0, "horizons_command": CD3,
+            "vectors": [{"epoch_mjd_tdb": 53439.0}, {"epoch_mjd_tdb": 57089.0}],
+            "ephemeris": [{"observer": "W84", "epoch_mjd_tdb": 53439.0}],
+        }],
+        "sun_vectors": [],
+    }
+    answers = {
+        f"{CD3}|53439.00000000": recorded(SPAN_VEC_REFUSED)["response"],
+        f"{CD3}|57089.00000000": recorded(SPAN_VEC_2015)["response"],
+        f"{CD3}|W84|2453439.5000000000": recorded(SPAN_EPH_REFUSED)["response"],
+    }
+    monkeypatch.setattr(H, "run_canary", lambda t0, send=None: dict(CANARY_OK))
+    monkeypatch.setattr(H, "fetch", lambda q: answers[q["key"]])
+    mlp = tmp_path / "ml.json"
+    mlp.write_text(json.dumps(ml))
+    rep = tmp_path / "rep" / "sealed.json"
+    assert H.main(["mint", "--mint-list", str(mlp), "--out", str(tmp_path / "o"), "--sealed-report", str(rep)]) == 0
+    sealed = json.loads(rep.read_text())["sealed_no_reference"]
+    assert [(s["key"], s["boundary"], s["scale"]) for s in sealed] == [
+        (f"{CD3}|53439.00000000", "2014-DEC-31 23:59:07.1839", "TDB"),
+        (f"{CD3}|W84|2453439.5000000000", "2014-DEC-31 23:59:07.1840", "TT"),
+    ]
+    err = capsys.readouterr().err
+    assert err.count("SEALED NO-REFERENCE") == 2 and "2014-DEC-31 23:59:07.1839 TDB" in err
+    assert len(list((tmp_path / "o").iterdir())) == 3
+    # A leg with a bad refusal fails by name and still writes the report of what it sealed.
+    answers[f"{CD3}|53439.00000000"] = {"result": "No ephemeris for target \"(2020 CD3)\" after A.D. 2014-DEC-31 23:59:07.1839 TDB", "signature": None}
+    rep2 = tmp_path / "rep" / "sealed2.json"
+    assert H.main(["mint", "--mint-list", str(mlp), "--out", str(tmp_path / "o2"), "--sealed-report", str(rep2)]) == 1
+    assert len(json.loads(rep2.read_text())["sealed_no_reference"]) == 1
+    assert "REFUSED" in capsys.readouterr().err

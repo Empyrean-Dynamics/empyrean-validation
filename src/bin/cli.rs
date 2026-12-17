@@ -433,6 +433,16 @@ struct ReportArgs {
     /// records renders the panels as "none computed".
     #[arg(long)]
     od_compare: Option<PathBuf>,
+    /// The rust reference's dropped-row files (`validation_rust_dropped.json` and
+    /// `validation_rust_heavy_dropped.json` in a reduce, the runner's `<output>.dropped.json` in a
+    /// local run; repeat the flag or comma-separate). REQUIRED, and each file must exist: a report
+    /// rendered without them could not name the rows with no JPL reference, and they would leave
+    /// the page silently. Every entry whose reason starts `no JPL reference: ` (Horizons has no
+    /// ephemeris at that horizon, sealed in the snapshot) is a row no tool was asked to run: the
+    /// report names it and counts it against no tool, and the summary lists it for `ci-check`. The
+    /// other dropped rows are the engine's own refusals and are not read here.
+    #[arg(long, value_delimiter = ',', required = true)]
+    dropped: Vec<PathBuf>,
 }
 
 #[derive(Parser, Debug)]
@@ -716,7 +726,7 @@ fn plan(args: PlanArgs) -> Result<(), Box<dyn std::error::Error>> {
     // The engine converts time (the TT instant an observer table was requested at, contract
     // rule 2) and the catalog state; it reads no Horizons reference.
     let ctx = offline_context()?;
-    let mut plan = build_plan(
+    let (mut plan, no_reference) = build_plan(
         &selected,
         &config,
         &sbdb_cache_dir,
@@ -740,10 +750,18 @@ fn plan(args: PlanArgs) -> Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(&args.output, serde_json::to_string_pretty(&plan)?)?;
+    // The rows dropped for want of a JPL reference, by name, beside the plan (`<plan>.dropped.json`,
+    // the dropped-row file's name; an empty list when every reference exists).
+    let mut dropped_name = args.output.file_name().unwrap_or_default().to_os_string();
+    dropped_name.push(".dropped.json");
+    let dropped_path = args.output.with_file_name(dropped_name);
+    std::fs::write(&dropped_path, serde_json::to_string_pretty(&no_reference)?)?;
     eprintln!(
-        "Wrote {} plan rows to {}",
+        "Wrote {} plan rows to {} ({} rows dropped for want of a JPL reference, named in {})",
         plan.len(),
-        args.output.display()
+        args.output.display(),
+        no_reference.len(),
+        dropped_path.display()
     );
     Ok(())
 }
@@ -3935,6 +3953,14 @@ fn report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
     // The like-for-like cards read every tool's value off the reference channel's rows; without
     // it the report fails by name rather than rendering cards with no tools.
     empyrean_validation::report::cards::require_reference_channel(&all)?;
+    // The rows dropped for want of a JPL reference, from the reference's dropped-row files.
+    let no_reference = empyrean_validation::schema::no_reference_rows_in(&args.dropped)?;
+    if !no_reference.is_empty() {
+        eprintln!(
+            "{} rows have no JPL reference (Horizons gives no ephemeris there); named on the cards and in the summary, counted against no tool",
+            no_reference.len()
+        );
+    }
     empyrean_validation::report::generate_report_corrected(
         &all,
         &orbit_comparisons,
@@ -3945,6 +3971,7 @@ fn report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
         &comparator_outcomes,
         args.archive_timestamp.as_deref(),
         args.correction_date.as_deref(),
+        &no_reference,
     )
     .map_err(|e| format!("report: {e}"))?;
     eprintln!("Wrote report to {}", args.output.display());
@@ -4550,10 +4577,50 @@ fn reference_declined_outcome(summary: &serde_json::Value) -> GateOutcome {
     }
 }
 
+/// The rows no tool ran because JPL Horizons has no ephemeris there (`n_no_reference`,
+/// `no_reference_rows`), counted and named as a NOTE: they are not invariant failures (the plan
+/// holds none of them, for any tool, so every tool is measured over the same rows). A summary
+/// that predates the count has nothing to name.
+fn no_reference_outcome(summary: &serde_json::Value) -> GateOutcome {
+    let n = summary["n_no_reference"].as_u64().unwrap_or(0);
+    if n == 0 {
+        return GateOutcome::default();
+    }
+    let named: Vec<String> = summary["no_reference_rows"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|r| {
+                    format!(
+                        "{} {} dt={}{}",
+                        r["object"].as_str().unwrap_or("?"),
+                        r["test_type"].as_str().unwrap_or("?"),
+                        r["dt_days"],
+                        r["observer"]
+                            .as_str()
+                            .map(|o| format!(" {o}"))
+                            .unwrap_or_default()
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    GateOutcome {
+        failures: Vec::new(),
+        notes: vec![format!(
+            "ci-check: NOTE {n} row(s) have no JPL reference (Horizons gives no ephemeris there) and \
+             were dropped from the plan for every tool alike: counted against no tool, not an \
+             invariant failure [{}]",
+            named.join(", ")
+        )],
+    }
+}
+
 /// The summary-level checks `ci-check` makes beyond the per-channel ones: the
-/// declined reference radar rows, and the input-covariance gate.
+/// declined reference radar rows, the rows with no JPL reference, and the input-covariance gate.
 fn summary_level_outcome(summary: &serde_json::Value) -> GateOutcome {
     let declined = reference_declined_outcome(summary);
+    let no_reference = no_reference_outcome(summary);
     let input_cov = input_cov_outcome(summary);
     let fits = fits_scored_outcome(summary);
     GateOutcome {
@@ -4563,7 +4630,12 @@ fn summary_level_outcome(summary: &serde_json::Value) -> GateOutcome {
             .chain(input_cov.failures)
             .chain(fits.failures)
             .collect(),
-        notes: declined.notes.into_iter().chain(input_cov.notes).collect(),
+        notes: declined
+            .notes
+            .into_iter()
+            .chain(no_reference.notes)
+            .chain(input_cov.notes)
+            .collect(),
     }
 }
 
@@ -5065,6 +5137,20 @@ fn expand_tilde(p: &std::path::Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_report_command_requires_the_dropped_row_files() {
+        use clap::Parser;
+        let base = ["empyrean-validation", "report", "--results", "r.json"];
+        let err = Cli::try_parse_from(base).expect_err("a report without --dropped must not parse");
+        assert!(err.to_string().contains("--dropped"), "{err}");
+        let with: Vec<&str> = base
+            .iter()
+            .copied()
+            .chain(["--dropped", "d.json"])
+            .collect();
+        assert!(Cli::try_parse_from(with).is_ok());
+    }
+
     use super::*;
     use std::io::Write;
 
@@ -5301,6 +5387,7 @@ mod tests {
                 archive_timestamp: None,
                 correction_date: None,
                 od_compare: None,
+                dropped: Vec::new(),
             })
             .expect("report");
             let summary: serde_json::Value =
@@ -5836,6 +5923,44 @@ mod tests {
         assert!(old.failures[0].contains("no n_reference_declined"));
     }
 
+    /// The rows with no JPL reference are a NOTE that counts and names them, never a failure; a
+    /// summary with none (or one that predates the count) says nothing.
+    #[test]
+    fn rows_with_no_jpl_reference_are_a_note_naming_them_and_never_a_failure() {
+        let summary = serde_json::json!({
+            "n_no_reference": 2,
+            "no_reference_rows": [
+                {"object": "2020 CD3", "test_type": "propagation", "dt_days": -5475.0, "observer": null},
+                {"object": "2020 CD3", "test_type": "ephemeris", "dt_days": -5475.0, "observer": "W84"},
+            ],
+        });
+        let o = no_reference_outcome(&summary);
+        assert!(o.failures.is_empty(), "{:?}", o.failures);
+        assert_eq!(o.notes.len(), 1);
+        assert!(
+            o.notes[0].contains("NOTE 2 row(s) have no JPL reference")
+                && o.notes[0].contains("2020 CD3 propagation dt=-5475.0")
+                && o.notes[0].contains("2020 CD3 ephemeris dt=-5475.0 W84")
+                && o.notes[0].contains("not an invariant failure"),
+            "{:?}",
+            o.notes
+        );
+        let none = no_reference_outcome(&serde_json::json!({"n_no_reference": 0}));
+        assert!(none.failures.is_empty() && none.notes.is_empty());
+        let old = no_reference_outcome(&serde_json::json!({}));
+        assert!(old.failures.is_empty() && old.notes.is_empty());
+        // And it travels through the summary-level outcome beside the others.
+        let mut whole = serde_json::json!({"n_reference_declined": 0});
+        whole["n_no_reference"] = summary["n_no_reference"].clone();
+        whole["no_reference_rows"] = summary["no_reference_rows"].clone();
+        assert!(
+            summary_level_outcome(&whole)
+                .notes
+                .iter()
+                .any(|n| n.contains("no JPL reference"))
+        );
+    }
+
     // ── ci-check: the input-covariance gate ───────────────────────────
 
     /// `ci-check` fails each row `report` found without the SBDB covariance it
@@ -6047,6 +6172,7 @@ mod tests {
             archive_timestamp: None,
             correction_date: None,
             od_compare: None,
+            dropped: Vec::new(),
         })
         .expect("report");
         let summary: serde_json::Value =
@@ -6117,6 +6243,7 @@ mod tests {
             archive_timestamp: None,
             correction_date: None,
             od_compare: None,
+            dropped: Vec::new(),
         })
         .expect_err("no core rows");
         assert!(
@@ -6143,6 +6270,7 @@ mod tests {
             archive_timestamp: None,
             correction_date: None,
             od_compare: None,
+            dropped: Vec::new(),
         })
         .expect_err("absent sidecar must fail");
         let msg = err.to_string();
@@ -6169,6 +6297,7 @@ mod tests {
             archive_timestamp: None,
             correction_date: None,
             od_compare: None,
+            dropped: Vec::new(),
         })
         .expect_err("a runner sidecar must not stand in for the catalog comparison");
         assert!(err.to_string().contains("--od-compare"), "{err}");
@@ -6193,6 +6322,7 @@ mod tests {
             archive_timestamp: None,
             correction_date: None,
             od_compare: Some(cmp),
+            dropped: Vec::new(),
         })
         .expect("staged sidecar");
     }
@@ -6217,6 +6347,7 @@ mod tests {
             archive_timestamp: None,
             correction_date: None,
             od_compare: None,
+            dropped: Vec::new(),
         })
         .expect("prop-only run needs no sidecar");
     }
@@ -6589,6 +6720,7 @@ mod tests {
             archive_timestamp: None,
             correction_date: None,
             od_compare: None,
+            dropped: Vec::new(),
         })
         .unwrap();
         let html = std::fs::read_to_string(&out).unwrap();
@@ -7453,6 +7585,7 @@ mod tests {
             archive_timestamp: None,
             correction_date: None,
             od_compare: None,
+            dropped: Vec::new(),
         })
         .unwrap();
         let html = std::fs::read_to_string(&out).unwrap();
@@ -7492,6 +7625,7 @@ mod tests {
             archive_timestamp: None,
             correction_date: None,
             od_compare: None,
+            dropped: Vec::new(),
         })
         .unwrap();
         let sum: serde_json::Value =
@@ -7858,6 +7992,7 @@ mod tests {
             archive_timestamp: None,
             correction_date: None,
             od_compare: None,
+            dropped: Vec::new(),
         })
         .unwrap();
         let sum: serde_json::Value =

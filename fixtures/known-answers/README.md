@@ -12,3 +12,9 @@
   8.0, 8.6, 8.65, 8.6504 and 9.0 e-9), sent once as MJD (`TLIST_TYPE=MJD`) and once as the same
   numbers as Julian dates. The MJD rows land within 0.7 us of the instants sent; the JD rows land on a
   40.2 us grid. `scripts/tests/test_horizons_mint.py` evaluates the resolution canary on them.
+- `horizons-span/`: real Horizons responses for 2020 CD3 (fetched 2026-12-16 with the mint client's own
+  request builder), in the snapshot's entry format. After JPL restricted the object's span, vectors at MJD
+  53439.0 TDB and observer tables at the TT instant of 53439.0 (W84) and 55264.0 (500) are the exact
+  refusal `No ephemeris for target "(2020 CD3)" prior to A.D. 2014-DEC-31 23:59:07.1839 TDB` (observer
+  tables: `.1840 TT`); vectors at MJD 57089.0 (2015) and 88000.0 (2099) are normal tables, so the span is
+  limited only at its start. The mint client and the reader tests read them.

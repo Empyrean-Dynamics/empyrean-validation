@@ -815,6 +815,11 @@ struct ObjData {
     dt_list: &'static [f64],
     horizons_vectors: HashMap<i64, ([f64; 3], [f64; 3])>,
     horizons_ephemeris: HashMap<(&'static str, i64), ObserverRef>,
+    /// Horizons declined the vector at this horizon (a sealed span refusal): the reason, naming
+    /// its boundary. Those rows are dropped by name ([`propagation_row_inputs`]), never run.
+    no_reference_vectors: HashMap<i64, String>,
+    /// The same for an observer table, by (site, horizon).
+    no_reference_ephemeris: HashMap<(&'static str, i64), String>,
 }
 
 /// Read one object's sweep inputs from the pinned snapshot: its SBDB orbit, the
@@ -848,7 +853,7 @@ fn load_object_data(
     horizons_cache_dir: &std::path::Path,
     sbdb_cache_dir: &std::path::Path,
 ) -> Result<ObjData, String> {
-    use empyrean_validation::horizons_ref::{read_observer, read_vectors};
+    use empyrean_validation::horizons_ref::{RefError, read_observer, read_vectors};
     use empyrean_validation::inputs::{InputProduct, missing_input};
 
     let obs_codes = empyrean_validation::catalog::OBSERVER_CODES;
@@ -947,11 +952,16 @@ fn load_object_data(
 
     let dt_list = obj.dt_days.unwrap_or(DEFAULT_DT_DAYS);
     let mut horizons_vectors: HashMap<i64, ([f64; 3], [f64; 3])> = HashMap::new();
+    let mut no_reference_vectors: HashMap<i64, String> = HashMap::new();
     for &dt in dt_list {
         let target = epoch + dt;
         match read_vectors(horizons_cache_dir, obj.horizons_command, target) {
             Ok(h) => {
                 horizons_vectors.insert(dt as i64, (h.pos_au, h.vel_au_d));
+            }
+            // Horizons declines at this horizon: its rows are dropped by name below.
+            Err(e @ RefError::OutsideSpan { .. }) => {
+                no_reference_vectors.insert(dt as i64, e.no_reference_reason().unwrap_or_default());
             }
             Err(e) => return Err(e.for_object(obj.name, InputProduct::HorizonsVectors)),
         }
@@ -960,6 +970,7 @@ fn load_object_data(
     // Ephemeris (RA/Dec) is observer-dependent — fetch from every site so
     // the report can average the sky-plane separation over the sites.
     let mut horizons_ephemeris: HashMap<(&'static str, i64), ObserverRef> = HashMap::new();
+    let mut no_reference_ephemeris: HashMap<(&'static str, i64), String> = HashMap::new();
     let time_engine = empyrean_validation::adapter::ContextEngine(ctx);
     for &obs_code in obs_codes {
         for &dt in dt_list {
@@ -973,6 +984,12 @@ fn load_object_data(
             ) {
                 Ok(r) => {
                     horizons_ephemeris.insert((obs_code, dt as i64), r);
+                }
+                Err(e @ RefError::OutsideSpan { .. }) => {
+                    no_reference_ephemeris.insert(
+                        (obs_code, dt as i64),
+                        e.no_reference_reason().unwrap_or_default(),
+                    );
                 }
                 Err(e) => return Err(e.for_object(obj.name, InputProduct::HorizonsEphemeris)),
             }
@@ -1000,6 +1017,8 @@ fn load_object_data(
         dt_list,
         horizons_vectors,
         horizons_ephemeris,
+        no_reference_vectors,
+        no_reference_ephemeris,
     })
 }
 
@@ -1239,12 +1258,29 @@ struct RowInputs {
     excluded: Vec<Origin>,
 }
 
+/// Why an ephemeris row has no Horizons reference: Horizons declining it (named with its
+/// boundary), or a gap in the pinned snapshot.
+fn ephemeris_missing_reason(data: &ObjData, obs_code: &str, dt: f64) -> String {
+    match data
+        .no_reference_ephemeris
+        .iter()
+        .find(|((o, d), _)| *o == obs_code && *d == dt as i64)
+    {
+        Some((_, reason)) => reason.clone(),
+        None => "no Horizons ephemeris at this site and epoch in the pinned snapshot".to_string(),
+    }
+}
+
 /// The inputs a propagation row needs before any engine call: its Horizons
 /// reference vector and the perturbers it excludes. A row missing either is
 /// dropped with this reason, by the real run and the emit run alike.
 fn propagation_row_inputs(data: &ObjData, tier_str: &str, dt: f64) -> Result<RowInputs, String> {
     let Some(&hor) = data.horizons_vectors.get(&(dt as i64)) else {
-        return Err("no Horizons vector at this epoch in the pinned snapshot".to_string());
+        // Horizons declining here is named with its boundary; any other absence is a gap.
+        return Err(match data.no_reference_vectors.get(&(dt as i64)) {
+            Some(reason) => reason.clone(),
+            None => "no Horizons vector at this epoch in the pinned snapshot".to_string(),
+        });
     };
     // Take the body out of its own perturber set. This also takes the
     // engine's ephemeris-overlap short-circuit out of play, so the row measures
@@ -1550,8 +1586,7 @@ pub fn run_propagation_validation(
                     let Some(hor) = data.horizons_ephemeris.get(&(obs_code, dt as i64)) else {
                         dropped.push(DroppedRow {
                             id: row_id,
-                            reason: "no Horizons ephemeris at this site and epoch in the pinned snapshot"
-                                .to_string(),
+                            reason: ephemeris_missing_reason(data, obs_code, dt),
                         });
                         continue;
                     };
@@ -4874,6 +4909,65 @@ mod tests {
             input_cov_of(&data, um::SECOND_ORDER_DETECTION_ON).as_ref(),
             data.seed.as_ref()
         );
+    }
+
+    /// An `ObjData` with no references at all, to say which rows a horizon with no JPL reference
+    /// drops.
+    fn bare_data(dt_list: &'static [f64]) -> ObjData {
+        ObjData {
+            name: "2020 CD3".to_string(),
+            population: "TCO".to_string(),
+            notes: String::new(),
+            excluded_naif: Vec::new(),
+            epoch: 58914.0,
+            ic_pos: [1.0, 0.0, 0.0],
+            ic_vel: [0.0, 0.017, 0.0],
+            a1: 0.0,
+            a2: 0.0,
+            a3: 0.0,
+            ng_alpha: 1.0,
+            ng_r0: 1.0,
+            ng_m: 2.0,
+            ng_n: 0.0,
+            ng_k: 0.0,
+            ng_dt: None,
+            seed: None,
+            dt_list,
+            horizons_vectors: HashMap::new(),
+            horizons_ephemeris: HashMap::new(),
+            no_reference_vectors: HashMap::new(),
+            no_reference_ephemeris: HashMap::new(),
+        }
+    }
+
+    /// A horizon Horizons declined is dropped by name with its boundary, for the vector and for
+    /// every site's observer table, while a horizon that merely lacks its file keeps the
+    /// "pinned snapshot" gap reason; a horizon with a reference is not dropped.
+    /// Mutation: ignore `no_reference_*` in the reasons → the first assertion goes red.
+    #[test]
+    fn a_horizon_horizons_declined_is_dropped_by_name_with_its_boundary() {
+        static DTS: [f64; 3] = [-5475.0, -30.0, 0.0];
+        let mut data = bare_data(&DTS);
+        let reason = "no JPL reference: Horizons has no ephemeris for 2020 CD3 before 2014-12-31 23:59:07 TDB";
+        data.no_reference_vectors.insert(-5475, reason.to_string());
+        data.no_reference_ephemeris
+            .insert(("500", -5475), reason.replace("TDB", "TT"));
+        data.horizons_vectors.insert(0, ([1.0; 3], [0.0; 3]));
+        let e = propagation_row_inputs(&data, "standard", -5475.0)
+            .err()
+            .unwrap();
+        assert_eq!(e, reason);
+        assert!(
+            propagation_row_inputs(&data, "standard", -30.0)
+                .err()
+                .unwrap()
+                .contains("pinned snapshot"),
+            "a missing file stays a gap, not a no-reference row"
+        );
+        assert!(propagation_row_inputs(&data, "standard", 0.0).is_ok());
+        assert!(ephemeris_missing_reason(&data, "500", -5475.0).ends_with("23:59:07 TT"));
+        assert!(ephemeris_missing_reason(&data, "W84", -5475.0).contains("pinned snapshot"));
+        assert!(ephemeris_missing_reason(&data, "500", -30.0).contains("pinned snapshot"));
     }
 
     /// An object whose SBDB record publishes no covariance has its uncertainty

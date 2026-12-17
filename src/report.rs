@@ -1579,6 +1579,7 @@ fn write_summary(
     rollups: &[ChannelRollup],
     results: &[ValidationResult],
     comparators: &[crate::comparators::ComparatorOutcome],
+    no_reference: &[crate::schema::NoReferenceRow],
     path: &Path,
 ) -> Result<(), String> {
     let arr: Vec<serde_json::Value> = rollups
@@ -1706,6 +1707,10 @@ fn write_summary(
         "reference_rows_by_object": reference_rows_by_object(results),
         "n_reference_declined": declined.len(),
         "reference_declined_rows": declined,
+        // Rows no tool ran because JPL Horizons has no ephemeris there: dropped from the plan by
+        // name, counted against no tool. `ci-check` names them.
+        "n_no_reference": no_reference.len(),
+        "no_reference_rows": no_reference,
         "comparators": comparators,
     });
     if let Some(parent) = path.parent() {
@@ -10616,6 +10621,7 @@ pub fn generate_report(
         comparators,
         archive_timestamp,
         None,
+        &[],
     )
 }
 
@@ -10633,6 +10639,7 @@ pub fn generate_report_corrected(
     comparators: &[crate::comparators::ComparatorOutcome],
     archive_timestamp: Option<&str>,
     correction_date: Option<&str>,
+    no_reference: &[crate::schema::NoReferenceRow],
 ) -> Result<(), String> {
     let core_results: Vec<&ValidationResult> =
         results.iter().filter(|r| r.channel == "core").collect();
@@ -10872,7 +10879,7 @@ pub fn generate_report_corrected(
         })
         .count();
     if let Some(path) = summary {
-        write_summary(&rollups, results, comparators, path)?;
+        write_summary(&rollups, results, comparators, no_reference, path)?;
     }
     // Redesign (empyrean-k2rkx): server-side Part-1 agreement grids + H3.
     let h1_prop_grid_html = build_prop_agreement_grid(results);
@@ -10991,6 +10998,7 @@ pub fn generate_report_corrected(
             epoch_mjd_tdb: p1_facts.epoch_mjd,
             run_date: report_run_date,
             correction_date,
+            no_reference,
         },
     );
     let masthead_html = summary::masthead_html(&summary_data, "validation.json");
@@ -14265,6 +14273,69 @@ mod tests {
         assert!(html.contains("Plotly"), "missing chart library");
     }
 
+    /// Rows with no JPL reference are named on the page and counted in the summary `ci-check`
+    /// reads; with none given, neither carries a word of them.
+    #[test]
+    fn rows_with_no_jpl_reference_are_named_on_the_page_and_in_the_summary() {
+        let rows = vec![
+            synthetic_rust_prop_row("Apophis", 0.0),
+            synthetic_rust_prop_row("Apophis", 30.0),
+        ];
+        let named: Vec<crate::schema::NoReferenceRow> = [-5475.0, -3650.0]
+            .into_iter()
+            .map(|dt| crate::schema::NoReferenceRow {
+                object: "Apophis".into(),
+                test_type: "propagation".into(),
+                dt_days: dt,
+                observer: None,
+                reason: crate::schema::no_jpl_reference(
+                    "Apophis",
+                    "2014-DEC-31 23:59:07.1839",
+                    "TDB",
+                ),
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let (html_a, sum_a) = (dir.path().join("a.html"), dir.path().join("a.json"));
+        let (html_b, sum_b) = (dir.path().join("b.html"), dir.path().join("b.json"));
+        generate_report_corrected(
+            &rows,
+            &[],
+            &html_a,
+            Some(&sum_a),
+            None,
+            &[],
+            &[],
+            None,
+            None,
+            &named,
+        )
+        .unwrap();
+        generate_report(&rows, &[], &html_b, Some(&sum_b), None, &[], &[], None).unwrap();
+        let line =
+            "Apophis: 2 rows have no JPL reference (Horizons gives no ephemeris before 2014-12-31)";
+        let a = std::fs::read_to_string(&html_a).unwrap();
+        assert!(a.contains(line), "the page names the rows");
+        assert!(
+            !std::fs::read_to_string(&html_b)
+                .unwrap()
+                .contains("no JPL reference")
+        );
+        let sa: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sum_a).unwrap()).unwrap();
+        assert_eq!(sa["n_no_reference"], 2);
+        assert_eq!(sa["no_reference_rows"][1]["dt_days"], -3650.0);
+        assert!(
+            sa["no_reference_rows"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .ends_with("before 2014-12-31 23:59:07 TDB")
+        );
+        let sb: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sum_b).unwrap()).unwrap();
+        assert_eq!(sb["n_no_reference"], 0);
+    }
+
     #[test]
     fn generate_report_writes_summary_when_path_given() {
         let rows = vec![synthetic_rust_prop_row("Apophis", 0.0)];
@@ -14965,7 +15036,7 @@ mod tests {
         let rollups = rollup_channels(&results);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("summary.json");
-        write_summary(&rollups, &results, &[], &path).unwrap();
+        write_summary(&rollups, &results, &[], &[], &path).unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["n_reference_declined"], 1);
@@ -15121,7 +15192,7 @@ mod tests {
         let tmp =
             std::env::temp_dir().join(format!("cov-source-summary-{}.json", std::process::id()));
         let rollups = rollup_channels(&[mk("core", "sbdb:220"), mk("python", "none")]);
-        write_summary(&rollups, &[], &[], &tmp).unwrap();
+        write_summary(&rollups, &[], &[], &[], &tmp).unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&tmp).unwrap()).unwrap();
         let _ = std::fs::remove_file(&tmp);
