@@ -132,9 +132,11 @@ def window_record(obj, tool, arm, idx, converged, fit_ms, *, fo=None, members=No
             rec["chi2"] = chi2
         if math.isfinite(rchi2):
             rec["reduced_chi2"] = rchi2
-        epoch = C.fitted_epoch_mjd_tdb(fo.coordinates)
+        epoch, scale = C.fitted_epoch(fo.coordinates)
         if math.isfinite(epoch):
-            rec["fit_epoch_mjd_tdb"] = epoch
+            rec["fit_epoch"] = epoch
+            rec["fit_epoch_scale"] = scale
+            rec["fit_epoch_format"] = "mjd"
         if members is not None:
             # adam_core's cmc2003 has a real rejection stage, so 0 is meaningful.
             rec["n_obs_rejected"] = sum(1 for x in members.outlier.to_pylist() if x)
@@ -199,7 +201,7 @@ def walk_object(obj, fixtures_dir, profile, tool, arm, cov_method, num_samples,
     for w in windows:
         idx = int(w["index"])
         stats["windows"] += 1
-        cut = _iso_to_mjd(w["cut_utc"])
+        cut = w["cut_mjd_utc"]  # the harness's cut instant, MJD UTC
         keep = {
             (o["stn"], o["obs_time"])
             for o in observations
@@ -260,14 +262,6 @@ def walk_object(obj, fixtures_dir, profile, tool, arm, cov_method, num_samples,
         stats["converged"] += 1
 
     return win_records, predictions, stats
-
-
-def _iso_to_mjd(s: str) -> float:
-    from datetime import datetime as dt
-
-    d = dt.fromisoformat(s.replace("Z", "+00:00"))
-    epoch = dt(1858, 11, 17, tzinfo=d.tzinfo)
-    return (d - epoch).total_seconds() / 86400.0
 
 
 def write_jsonl(path: Path, records: list[dict]) -> None:

@@ -201,7 +201,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import bisect
 import json
 import math
 import os
@@ -229,97 +228,13 @@ DEBIAS_AXIS = {"efcc": True, "off": False}
 # carries no fit-side axis to read per window, so the walk runs this one.
 FIT_DEBIAS = "efcc"
 
-# ── Time scales ─────────────────────────────────────────────
-# (first MJD UTC of validity, TAI − UTC seconds). Provenance: IERS Bulletin C,
-# the modern integer-offset era; no leap second has been announced since
-# 2017-01-01. Mirrors the table in `src/windows.rs` and in the layup runner so
-# every channel converts identically.
-LEAP_SECONDS: list[tuple[int, float]] = [
-    (41317, 10.0),  # 1972-01-01
-    (41499, 11.0),  # 1972-07-01
-    (41683, 12.0),  # 1973-01-01
-    (42048, 13.0),  # 1974-01-01
-    (42413, 14.0),  # 1975-01-01
-    (42778, 15.0),  # 1976-01-01
-    (43144, 16.0),  # 1977-01-01
-    (43509, 17.0),  # 1978-01-01
-    (43874, 18.0),  # 1979-01-01
-    (44239, 19.0),  # 1980-01-01
-    (44786, 20.0),  # 1981-07-01
-    (45151, 21.0),  # 1982-07-01
-    (45516, 22.0),  # 1983-07-01
-    (46247, 23.0),  # 1985-07-01
-    (47161, 24.0),  # 1988-01-01
-    (47892, 25.0),  # 1990-01-01
-    (48257, 26.0),  # 1991-01-01
-    (48804, 27.0),  # 1992-07-01
-    (49169, 28.0),  # 1993-07-01
-    (49534, 29.0),  # 1994-07-01
-    (50083, 30.0),  # 1996-01-01
-    (50630, 31.0),  # 1997-07-01
-    (51179, 32.0),  # 1999-01-01
-    (53736, 33.0),  # 2006-01-01
-    (54832, 34.0),  # 2009-01-01
-    (56109, 35.0),  # 2012-07-01
-    (57204, 36.0),  # 2015-07-01
-    (57754, 37.0),  # 2017-01-01
-]
-_LEAP_MJDS = [m for m, _ in LEAP_SECONDS]
-# TT − TAI, seconds (IAU definition).
-TT_MINUS_TAI_S = 32.184
-MJD_TO_JD = 2_400_000.5
 # find_orb's default ephemeris motion unit is arcmin/hour (`get_motion_unit_text`
 # falls back to "'/hr"). 1 '/hr = (1/60) deg/hr × 24 hr/day.
 ARCMIN_PER_HR_TO_DEG_PER_DAY = 24.0 / 60.0
 
-
-def tai_minus_utc_seconds(mjd_utc: float) -> float:
-    """TAI − UTC at an epoch, seconds, from the pinned IERS table."""
-    i = bisect.bisect_right(_LEAP_MJDS, math.floor(mjd_utc))
-    if i == 0:
-        raise ValueError(
-            f"MJD {mjd_utc:.6f} predates the 1972 integer-leap-second era; "
-            "this corpus has no such observations and the table does not cover it."
-        )
-    return LEAP_SECONDS[i - 1][1]
-
-
-def mjd_utc_to_jd_tt(mjd_utc: float) -> float:
-    """MJD UTC → JD TT.
-
-    TT = UTC + (TAI − UTC) + 32.184 s. find_orb is handed TT directly (the
-    ephemeris times file carries ``OPTION T``) and dates its ephemeris in UTC,
-    which this same conversion takes back to TT (``_parse_ephem_file``), so
-    unlike the TDB-fed channels this conversion stops at TT and the emitted
-    ``epoch_scale_used`` is ``"tt"``. TDB − TT is ≤ 1.7 ms — four orders of
-    magnitude inside the manifest's 120-second cut clearance (§2.1) — so the
-    channels remain comparable.
-    """
-    return mjd_utc + (tai_minus_utc_seconds(mjd_utc) + TT_MINUS_TAI_S) / 86_400.0 + MJD_TO_JD
-
-
-def iso_utc_to_mjd(s: str) -> float:
-    """Parse an ISO-8601 UTC instant (`Z` and fractional seconds optional) to MJD UTC."""
-    s = s.strip().rstrip("Z")
-    date, _, time_part = s.partition("T")
-    if not time_part:
-        time_part = "00:00:00"
-    y, m, d = (int(v) for v in date.split("-"))
-    hh, mm, ss = time_part.split(":")
-    days = _days_from_civil(y, m, d)
-    frac = (int(hh) * 3600.0 + int(mm) * 60.0 + float(ss)) / 86_400.0
-    return float(days) + 40_587.0 + frac  # 40587 = MJD of 1970-01-01
-
-
-def _days_from_civil(y: int, m: int, d: int) -> int:
-    """Days from 1970-01-01 for a proleptic-Gregorian date (Hinnant)."""
-    y -= m <= 2
-    era = (y if y >= 0 else y - 399) // 400
-    yoe = y - era * 400
-    mp = (m + 9) % 12
-    doy = (153 * mp + 2) // 5 + d - 1
-    doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
-    return era * 146_097 + doe - 719_468
+# Times are the harness's: the manifest carries every observation's instant as a Julian date in
+# UTC, TT and TDB (`jd_utc`, `jd_tt`, `jd_tdb`) and every cut as an MJD in UTC. This runner
+# converts no time.
 
 
 # ── find_orb install discovery ──────────────────────────────
@@ -600,10 +515,9 @@ def _parse_ephem_file(path: Path) -> list[dict] | str:
     """Parse one station's computer-friendly ephemeris written with ``-E 5,16,17``.
 
     find_orb dates each row in UTC (its default for observables; the TT keyword
-    corrupts total.json at the pinned commit, see findorb_common). Each date is
-    converted to TT here with the pinned leap-second table (``jd_tt``; the UTC
-    date stays as ``jd_utc``), the conversion that made the TT epochs find_orb
-    was handed, so the epoch check compares like with like.
+    corrupts total.json at the pinned commit, see findorb_common). The UTC date stays as
+    ``jd_utc``; the epoch check compares it with the harness's ``jd_utc`` for the same
+    instant, so nothing here converts a time.
 
     Returns the parsed rows, or a *reason string* when the file cannot be used —
     the caller turns that into a named per-window failure rather than a silent
@@ -635,7 +549,6 @@ def _parse_ephem_file(path: Path) -> list[dict] | str:
             jd_utc = float(parts[0])
             row = {
                 "jd_utc": jd_utc,
-                "jd_tt": mjd_utc_to_jd_tt(jd_utc - MJD_TO_JD),
                 "ra_deg": float(parts[1]),
                 "dec_deg": float(parts[2]),
                 "motion_arcmin_hr": float(parts[m0]),
@@ -1236,12 +1149,16 @@ def _window_record(
         # The COVARIANCE epoch (covar.json), not the element epoch: the
         # elements are reported at a rounded catalogue epoch while the
         # covariance — the thing this family scores — lives mid-arc.
-        # find_orb epochs are TT; TDB − TT ≤ 1.7 ms (see mjd_utc_to_jd_tt).
+        # find_orb epochs are JD in TT, written as it reports them.
         epoch_jd = (covar or {}).get("epoch")
         if isinstance(epoch_jd, (int, float)) and math.isfinite(float(epoch_jd)):
-            rec["fit_epoch_mjd_tdb"] = float(epoch_jd) - MJD_TO_JD
+            rec["fit_epoch"] = float(epoch_jd)
+            rec["fit_epoch_scale"] = "tt"
+            rec["fit_epoch_format"] = "jd"
         elif isinstance(elements.get("epoch"), (int, float)):
-            rec["fit_epoch_mjd_tdb"] = float(elements["epoch"]) - MJD_TO_JD
+            rec["fit_epoch"] = float(elements["epoch"])
+            rec["fit_epoch_scale"] = "tt"
+            rec["fit_epoch_format"] = "jd"
     rec["warm_start"] = bool(warm_start)
     rec["seed_source"] = "warm_previous" if warm_start else "own_iod"
     rec["fit_time_ms"] = float(fit_time_ms)
@@ -1271,7 +1188,7 @@ def _prediction_record(
         "in_sample": bool(in_sample),
         "ra_deg": float(ra),
         "dec_deg": float(dec),
-        # Times handed to find_orb are JD TT (see mjd_utc_to_jd_tt).
+        # Times handed to find_orb are the manifest's JD TT.
         "epoch_scale_used": "tt",
     }
     sigma = row.get("sigma_arcsec")
@@ -1420,7 +1337,7 @@ def _walk_object(task: dict) -> tuple[list[dict], list[dict], dict]:
             # lines by (stn, obsTime). The manifest carries the cut in UTC and
             # in TDB; obsTime is UTC and the 120-s clearance makes the two
             # slicings equivalent, so we slice in UTC.
-            cut_mjd_utc = iso_utc_to_mjd(w["cut_utc"])
+            cut_mjd_utc = w["cut_mjd_utc"]
             keep = {
                 (o["stn"], o["obs_time"])
                 for o in observations
@@ -1448,7 +1365,8 @@ def _walk_object(task: dict) -> tuple[list[dict], list[dict], dict]:
                 fail(idx, False, "no_targets_in_window", 0.0)
                 prev_state = None
                 continue
-            times = [mjd_utc_to_jd_tt(observations[i]["mjd_utc"]) for i, _ in entries]
+            times = [observations[i]["jd_tt"] for i, _ in entries]
+            times_utc = [observations[i]["jd_utc"] for i, _ in entries]
             codes = sorted({observations[i]["stn"] for i, _ in entries})
 
             with open(work / "times.txt", "w") as f:
@@ -1560,7 +1478,7 @@ def _walk_object(task: dict) -> tuple[list[dict], list[dict], dict]:
             # every station. Verify rather than trust — a silent reordering or a
             # time-scale slip would attach every prediction to the wrong epoch.
             skew = max(
-                abs(outcome.ephem[observations[i]["stn"]][k]["jd_tt"] - times[k])
+                abs(outcome.ephem[observations[i]["stn"]][k]["jd_utc"] - times_utc[k])
                 for k, (i, _) in enumerate(entries)
             )
             if skew > 1e-6:

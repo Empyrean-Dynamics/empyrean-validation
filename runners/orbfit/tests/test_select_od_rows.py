@@ -43,10 +43,24 @@ def test_no_od_rows_selects_nothing(runner):
 def test_every_row_carries_the_version_and_settings_even_a_failed_one(runner, tmp_path):
     row = od("Eros", None)
     out = runner.process_od_row(row, {}, tmp_path, image="img", platform="p", timeout_s=1.0,
-                                source_version="orbfit abc123", sun=None,
+                                source_version="orbfit abc123",
                                 massive=[])  # fails before the seed
     assert out["orbfit_error"]  # no fixture: a named failure
     assert out["orbfit_version"] == "orbfit abc123"
     assert out["orbfit_settings"] is runner.ORBFIT_SETTINGS
     for key in ("program", "options", "rejection", "seed", "perturbers"):
         assert out["orbfit_settings"][key]
+
+
+def test_the_ngr_option_file_is_chosen_by_term_names_never_by_jpls_values(runner):
+    assert runner._is_ngr(["A1", "A2"]) and runner._is_ngr(["A3"])
+    assert not runner._is_ngr([]) and not runner._is_ngr(["DT", "AMRAT", "RHO"])
+    rows = {"X": [{"object": "X", "test_type": "propagation"},
+                  {"object": "X", "test_type": "orbit_determination", "od_estimate_terms": ["A2"]}]}
+    assert runner._estimate_terms("X", rows) == ["A2"]
+    # An object with no record is None (the runner refuses it by name), never "no terms".
+    assert runner._estimate_terms("Y", {"Y": [{"object": "Y", "test_type": "orbit_determination"}]}) is None
+    # No JPL A value is carried on the initial condition any more.
+    ic = runner._lookup_ic("X", {"X": [{"object": "X", "ic_pos_au": [1, 0, 0], "ic_vel_au_d": [0, 1, 0],
+                                         "epoch_mjd_tdb": 1.0, "ic_a1": 5e-9, "ic_a2": 1e-9}]})
+    assert not any(k.startswith("ic_a") for k in ic)

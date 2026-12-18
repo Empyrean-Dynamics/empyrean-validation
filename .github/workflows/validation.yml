@@ -192,6 +192,14 @@ on:
         description: "Target wall of one external object leg in minutes (empty = the external cost table's; a rehearsal lowers it so two objects make two legs)"
         type: string
         default: ""
+      supersede_release:
+        description: "ONE-TIME SUPERSEDE of a published per-release report: the exact empyrean version (must equal the pin in runners/rust/Cargo.toml). Main only, full catalog only, owner-dispatched; the old page is archived to releases/v<version>/superseded-<date>/ and never deleted. Empty = the normal write-once publish."
+        type: string
+        default: ""
+      errata:
+        description: "The errata a superseding page carries (required with supersede_release, refused without it; plain text, 2000 characters at most)"
+        type: string
+        default: ""
   push:
     branches: [main]
     # The empyrean pin, and nothing else. See "Pin-bump push" above for why
@@ -202,7 +210,8 @@ on:
       - "runners/cli/Cargo.toml"
 
 # Default to read-only for EVERY job. id-token:write (which mints the GCP
-# OIDC token) is granted ONLY to the reduce job that publishes to GCS — never
+# OIDC token) is granted ONLY to prep (read-only kernel bucket) and the reduce job that
+# publishes to GCS — never
 # workflow-wide, because the external matrix legs build and run untrusted
 # upstream tool code and must not be able to exchange an OIDC token for the
 # empyrean-ci service account.
@@ -367,6 +376,10 @@ jobs:
         working-directory: empyrean-validation
         run: ./scripts/seal-upstream.sh
 
+      - name: Validate the dispatch inputs (before any input reaches a shell)
+        env:
+          SUPERSEDE_RELEASE: ${{ inputs.supersede_release }}
+        run: python3 empyrean-validation/scripts/validate_dispatch.py inputs
       # The pinned inputs snapshot id, read once here and exported as a job
       # output so every downstream job keys the inputs cache identically. A
       # composite action cannot read `vars` or the repo tree ahead of its own
@@ -440,6 +453,64 @@ jobs:
           DATA_DIR: ${{ env.EMPYREAN_DATA_DIR }}
         run: make build
 
+      # The kernel tests: every test that builds an engine context (real ephemerides, the
+      # registered kernel set) sits behind the `kernel-tests` cargo feature. rust.yml's per-PR
+      # `cargo test` runs WITHOUT it (that job holds no token and has no kernels, by the owner's
+      # rule), so these run HERE, in validation runs, not on every PR. This job already holds the
+      # read-only token and has the kernel set restored above; no permission is added for it. The
+      # context is built strictly offline and refuses to build without the flag.
+      - name: Kernel tests (cargo test --features kernel-tests, offline)
+        working-directory: empyrean-validation
+        env:
+          EMPYREAN_OFFLINE: "1"
+        run: cargo test --features kernel-tests --verbose
+
+      # The rust runner's own kernel tests (the 31 that build an engine context), which no job ran
+      # before (review E6): its `kernel-tests` feature, the same rule as the harness's. Its tool-free
+      # tests run in rust.yml. This step mints no token; prep's grant is unchanged.
+      - name: Kernel tests (rust runner, cargo test --features kernel-tests, offline)
+        working-directory: empyrean-validation/runners/rust
+        env:
+          EMPYREAN_OFFLINE: "1"
+        run: cargo test --features kernel-tests --verbose
+
+      # runners/sunstate reads DE440 directly: its tests skip without DE440_BSP (named in CONTRACT.md),
+      # and here, with the registered kernel set, a skip fails the step.
+      - name: Runner suite that reads the kernel set (sunstate; a skip fails)
+        working-directory: empyrean-validation
+        env:
+          EMPYREAN_OFFLINE: "1"
+          DE440_BSP: ${{ env.EMPYREAN_DATA_DIR }}/de440.bsp
+        run: |
+          # The setup-python interpreter (engine-setup) has no pytest: the declared test dependencies.
+          make ensure-test-deps PY=python3
+          rc=0
+          out="$(python3 -m pytest -q -rs runners/sunstate/tests 2>&1)" || rc=$?
+          echo "$out" | tail -15
+          test "$rc" -eq 0 || exit "$rc"
+          if echo "$out" | grep -qE "[0-9]+ skipped"; then
+            echo "::error title=Runner suite skipped::runners/sunstate/tests skipped tests with DE440_BSP set (reasons above)"
+            exit 1
+          fi
+
+      # scripts/tests that read a build product (the harness binary, the rust runner the Makefile's
+      # reference rules name, the empyrean-sys crate in cargo's registry): marked `needs_build`,
+      # deselected in python-tests.yml (no build there), run here after `make build`. A skip fails.
+      - name: scripts/tests that need the build (needs_build; a skip fails)
+        working-directory: empyrean-validation
+        env:
+          EMPYREAN_OFFLINE: "1"
+        run: |
+          make ensure-test-deps PY=python3
+          rc=0
+          out="$(python3 -m pytest -q -rs -m needs_build scripts/tests 2>&1)" || rc=$?
+          echo "$out" | tail -15
+          test "$rc" -eq 0 || exit "$rc"
+          if echo "$out" | grep -qE "[0-9]+ skipped"; then
+            echo "::error title=scripts/tests skipped::a needs_build test skipped in prep (reasons above)"
+            exit 1
+          fi
+
       # Build once. Every reference, channel and reduce job runs these exact
       # bytes (hash-verified, `make ... PREBUILT_BIN=1`) instead of compiling its
       # own: the rust, CLI and C runners, validate-core, the harness, the engine's
@@ -492,6 +563,17 @@ jobs:
           echo "reference_heavy_legs=$(cat results/reference-heavy-leg-matrix.json)" >> "$GITHUB_OUTPUT"
           echo "empyrean_heavy_legs=$(cat results/heavy-leg-matrix.json)" >> "$GITHUB_OUTPUT"
           echo "Fanning out $count reference legs, $(python3 -c 'import json;print(len(json.load(open("results/reference-heavy-leg-matrix.json"))))') reference-heavy legs and $(python3 -c 'import json;print(len(json.load(open("results/heavy-leg-matrix.json"))))') empyrean-heavy legs."
+      - name: Require every path of the reference schedule artifact
+        run: |
+          python3 empyrean-validation/scripts/require_paths.py \
+            empyrean-validation/results/reference-candidates.json \
+            empyrean-validation/results/reference-schedule.json \
+            empyrean-validation/results/objects.json \
+            empyrean-validation/results/heavy.json \
+            empyrean-validation/results/heavy-plan.json \
+            empyrean-validation/results/heavy-plan.json.dropped.json \
+            empyrean-validation/results/reference-heavy-schedule.json \
+            empyrean-validation/results/schedule-heavy.json
       - name: Upload the reference schedule
         uses: actions/upload-artifact@v4
         with:
@@ -551,6 +633,10 @@ jobs:
       - name: Seal the job from JPL, NAIF and the MPC
         working-directory: empyrean-validation
         run: ./scripts/seal-upstream.sh
+      - name: Validate the dispatch inputs (before any input reaches a shell)
+        env:
+          SUPERSEDE_RELEASE: ${{ inputs.supersede_release }}
+        run: python3 empyrean-validation/scripts/validate_dispatch.py inputs
       - name: Engine setup (reader — must restore prep's caches)
         uses: ./empyrean-validation/.github/actions/engine-setup
         with:
@@ -635,6 +721,10 @@ jobs:
       - name: Seal the job from JPL, NAIF and the MPC
         working-directory: empyrean-validation
         run: ./scripts/seal-upstream.sh
+      - name: Validate the dispatch inputs (before any input reaches a shell)
+        env:
+          SUPERSEDE_RELEASE: ${{ inputs.supersede_release }}
+        run: python3 empyrean-validation/scripts/validate_dispatch.py inputs
       - name: Engine setup (reader — must restore prep's caches)
         uses: ./empyrean-validation/.github/actions/engine-setup
         with:
@@ -720,6 +810,10 @@ jobs:
       - name: Seal the job from JPL, NAIF and the MPC
         working-directory: empyrean-validation
         run: ./scripts/seal-upstream.sh
+      - name: Validate the dispatch inputs (before any input reaches a shell)
+        env:
+          SUPERSEDE_RELEASE: ${{ inputs.supersede_release }}
+        run: python3 empyrean-validation/scripts/validate_dispatch.py inputs
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
@@ -733,6 +827,12 @@ jobs:
         with:
           name: prebuilt-bin
           path: empyrean-validation/prebuilt
+      # strip-plan prepares each tool's input with the engine (frame, origin and time-scale
+      # changes), so this job builds an engine context and needs the registered kernel set.
+      - name: Engine data (restored from prep; refused by name when missing)
+        uses: ./empyrean-validation/.github/actions/engine-data
+        with:
+          dataset: ${{ env.EMPYREAN_DATASET }}
       - name: Unpack the prebuilt harness
         working-directory: empyrean-validation
         run: python3 scripts/prebuilt.py unpack --from prebuilt --only harness
@@ -780,12 +880,15 @@ jobs:
       # on disk (assemble-reference just wrote it from the legs). Without it,
       # make walks $(RUST) -> $(RUST_PROPEPH)/$(RUST_OD) -> $(RUST_BIN), a file
       # target only the phony `build-rust` produces, and aborts with "No rule to
-      # make target .../validate" — this job deliberately carries no engine.
+      # make target .../validate". `plan` runs strip-plan, which prepares each tool's input
+      # with the engine, so this job restores the kernel set below. `obs-times` converts every
+      # observation time to UTC and TDB through the engine for GRSS, which converts no time;
+      # it rides the plan artifact, since the external legs load no engine.
       - name: Assemble reference + strip plan
         working-directory: empyrean-validation
         run: |
           make assemble-reference PREBUILT_BIN=1 OBJECTS="${OBJECTS}"
-          make plan PREBUILT_BIN=1 REFERENCE_ASSEMBLED=1 OBJECTS="${OBJECTS}" TIERS="${TIER}"
+          make plan obs-times PREBUILT_BIN=1 REFERENCE_ASSEMBLED=1 OBJECTS="${OBJECTS}" TIERS="${TIER}"
 
       # Pack the plan's rows into cost-balanced channel legs: a pure function
       # of the plan, the committed cost table (fixtures/costs.json, refreshed
@@ -826,12 +929,24 @@ jobs:
       # The plan and the schedules the channel and external legs read. The rust
       # reference and its sidecars are uploaded by assemble-final, in the
       # prep-plan-and-rust artifact, once the heavy legs have completed it.
+      - name: Require every path of the plan and leg schedules artifact
+        run: |
+          python3 empyrean-validation/scripts/require_paths.py \
+            empyrean-validation/results/validation_plan.json \
+            empyrean-validation/results/validation_tool_inputs.json \
+            empyrean-validation/results/validation_obs_times.json \
+            empyrean-validation/results/schedule.json \
+            empyrean-validation/results/leg-matrix.json \
+            empyrean-validation/results/external-schedule.json \
+            empyrean-validation/results/external-leg-matrix.json
       - name: Upload the plan and the leg schedules
         uses: actions/upload-artifact@v4
         with:
           name: plan
           path: |
             empyrean-validation/results/validation_plan.json
+            empyrean-validation/results/validation_tool_inputs.json
+            empyrean-validation/results/validation_obs_times.json
             empyrean-validation/results/schedule.json
             empyrean-validation/results/leg-matrix.json
             empyrean-validation/results/external-schedule.json
@@ -868,6 +983,10 @@ jobs:
       - name: Seal the job from JPL, NAIF and the MPC
         working-directory: empyrean-validation
         run: ./scripts/seal-upstream.sh
+      - name: Validate the dispatch inputs (before any input reaches a shell)
+        env:
+          SUPERSEDE_RELEASE: ${{ inputs.supersede_release }}
+        run: python3 empyrean-validation/scripts/validate_dispatch.py inputs
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
@@ -879,9 +998,32 @@ jobs:
         with:
           name: prebuilt-bin
           path: empyrean-validation/prebuilt
+      # strip-plan prepares each tool's input with the engine (frame, origin and time-scale
+      # changes), so this job builds an engine context and needs the registered kernel set.
+      - name: Engine data (restored from prep; refused by name when missing)
+        uses: ./empyrean-validation/.github/actions/engine-data
+        with:
+          dataset: ${{ env.EMPYREAN_DATASET }}
       - name: Unpack the prebuilt harness
         working-directory: empyrean-validation
         run: python3 scripts/prebuilt.py unpack --from prebuilt --only harness
+      # strip-plan prepares the tool inputs from the SBDB records (the OD starts and the
+      # non-grav terms JPL estimated), so this job restores the inputs cache prep wrote and
+      # re-verifies it offline, as assemble does.
+      - name: Restore inputs snapshot
+        id: cache-inputs
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            empyrean-validation/fixtures/psv
+            empyrean-validation/fixtures/psv-radar
+            empyrean-validation/fixtures/horizons
+            empyrean-validation/fixtures/sbdb
+            empyrean-validation/fixtures/snapshot-manifest.json
+          key: inputs-${{ needs.prep.outputs.inputs_id }}
+      - name: Verify the pinned inputs snapshot offline
+        working-directory: empyrean-validation
+        run: make fixtures INPUTS_OFFLINE=1
       - name: Download the reference schedule
         uses: actions/download-artifact@v4
         with:
@@ -916,12 +1058,31 @@ jobs:
       # The plan is the published one, byte for byte (the schedules hash it);
       # the heavy plan and schedules let reduce take the decoupled rows from the
       # empyrean-heavy legs. The artifact keeps its original name.
+      - name: Require every path of the plan + rust reference artifact
+        run: |
+          python3 empyrean-validation/scripts/require_paths.py \
+            empyrean-validation/results/validation_plan.json \
+            empyrean-validation/results/validation_tool_inputs.json \
+            empyrean-validation/results/validation_rust_propeph.json \
+            empyrean-validation/results/validation_rust_od.json \
+            empyrean-validation/results/validation_rust.json \
+            empyrean-validation/results/validation_rust_od_orbits.jsonl \
+            empyrean-validation/results/validation_rust_od_compare.jsonl \
+            empyrean-validation/results/validation_rust_dropped.json \
+            empyrean-validation/results/validation_rust_heavy_dropped.json \
+            empyrean-validation/results/schedule.json \
+            empyrean-validation/results/leg-matrix.json \
+            empyrean-validation/results/external-schedule.json \
+            empyrean-validation/results/heavy.json \
+            empyrean-validation/results/heavy-plan.json \
+            empyrean-validation/results/schedule-heavy.json
       - name: Upload plan + rust reference
         uses: actions/upload-artifact@v4
         with:
           name: prep-plan-and-rust
           path: |
             empyrean-validation/results/validation_plan.json
+            empyrean-validation/results/validation_tool_inputs.json
             empyrean-validation/results/validation_rust_propeph.json
             empyrean-validation/results/validation_rust_od.json
             empyrean-validation/results/validation_rust.json
@@ -984,6 +1145,10 @@ jobs:
       - name: Seal the job from JPL, NAIF and the MPC
         working-directory: empyrean-validation
         run: ./scripts/seal-upstream.sh
+      - name: Validate the dispatch inputs (before any input reaches a shell)
+        env:
+          SUPERSEDE_RELEASE: ${{ inputs.supersede_release }}
+        run: python3 empyrean-validation/scripts/validate_dispatch.py inputs
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
@@ -1054,6 +1219,16 @@ jobs:
             core)   make build-core PREBUILT_BIN=1 ;;
             *)      echo "unknown channel ${{ matrix.channel }}" >&2; exit 1 ;;
           esac
+      # The channel runner's own unit tests (runners/python, c and cli `tests/`), which no job ran
+      # (review E6): with the wheel installed and the engine library staged, a skip fails the step.
+      # Once per channel, on its first leg (`matrix.leg == 1` reads "01" as 1); core has no suite.
+      - name: Channel runner unit tests (${{ matrix.channel }})
+        if: ${{ matrix.leg == 1 && matrix.channel != 'core' }}
+        working-directory: empyrean-validation
+        env:
+          DATA_DIR: ${{ env.EMPYREAN_DATA_DIR }}
+        run: make test-channel-runner CHANNEL=${{ matrix.channel }} PREBUILT_BIN=1
+
       # LEG is this leg's id in the schedule, so the run-* target replays only
       # its rows (see the job comment); the log's "Plan leg: N rows" line is
       # the row count this leg replays.
@@ -1105,6 +1280,10 @@ jobs:
       - name: Seal the job from JPL, NAIF and the MPC
         working-directory: empyrean-validation
         run: ./scripts/seal-upstream.sh
+      - name: Validate the dispatch inputs (before any input reaches a shell)
+        env:
+          SUPERSEDE_RELEASE: ${{ inputs.supersede_release }}
+        run: python3 empyrean-validation/scripts/validate_dispatch.py inputs
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
@@ -1257,6 +1436,10 @@ jobs:
         working-directory: empyrean-validation
         run: ./scripts/seal-upstream.sh
 
+      - name: Validate the dispatch inputs (before any input reaches a shell)
+        env:
+          SUPERSEDE_RELEASE: ${{ inputs.supersede_release }}
+        run: python3 empyrean-validation/scripts/validate_dispatch.py inputs
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
@@ -1397,6 +1580,15 @@ jobs:
             *)            make setup-${{ matrix.tool }} ;;
           esac
 
+      # The tool's runner unit tests, with the tool installed and the registered data: the
+      # tool-dependent tests run here (a skip fails the leg by name).
+      - name: Runner unit tests (${{ matrix.tool }})
+        if: ${{ matrix.tool != 'adam-core-rust' }}
+        working-directory: empyrean-validation
+        env:
+          DATA_DIR: ${{ env.EMPYREAN_DATA_DIR }}
+        run: make test-runner TOOL=${{ matrix.tool }}
+
       # The allowlisted tools are sealed here, after the setup that still
       # fetches upstream and before the run, which reads only the pinned sets.
       # The seal covers all six hosts; no leg leaves NAIF open.
@@ -1439,6 +1631,17 @@ jobs:
       # per-tool branch. if-no-files-found:error so a leg that ran but
       # produced nothing fails visibly rather than uploading an empty
       # artifact the reduce step would silently treat as "channel absent".
+      # find_orb and GRSS write an optical and a radar file; every other tool one. The upload's
+      # `if-no-files-found: error` would pass with either present, so both are required here.
+      - name: Require every file ${{ matrix.tool }} leg ${{ matrix.leg }} uploads
+        run: |
+          python3 empyrean-validation/scripts/require_paths.py \
+            empyrean-validation/results/validation_${{ matrix.tool }}.leg${{ matrix.leg }}.json
+          case "${{ matrix.tool }}" in
+            findorb|grss)
+              python3 empyrean-validation/scripts/require_paths.py \
+                empyrean-validation/results/validation_${{ matrix.tool }}_radar.leg${{ matrix.leg }}.json ;;
+          esac
       - name: Upload ${{ matrix.tool }} leg ${{ matrix.leg }}
         uses: actions/upload-artifact@v4
         with:
@@ -1494,6 +1697,10 @@ jobs:
         working-directory: empyrean-validation
         run: ./scripts/seal-upstream.sh
 
+      - name: Validate the dispatch inputs (before any input reaches a shell)
+        env:
+          SUPERSEDE_RELEASE: ${{ inputs.supersede_release }}
+        run: python3 empyrean-validation/scripts/validate_dispatch.py inputs
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
@@ -1557,12 +1764,26 @@ jobs:
         with:
           name: prep-plan-and-rust
           path: empyrean-validation/results
-      - name: Download channel artifacts
+      # The channel artifacts are NOT merged by pattern: `merge-multiple` flattens every match
+      # into one directory and the last writer of a file name wins, so an external tool's leg (it
+      # runs upstream code) could upload `channel-x` holding another leg's file and have its rows
+      # read as someone else's. Each artifact lands in its own directory; scripts/stage_channels.py
+      # then stages them by the exact names the job matrices imply and refuses, by name, an
+      # unexpected artifact, an unexpected file, a collision, and a missing empyrean leg.
+      - name: Download channel artifacts (one directory each)
         uses: actions/download-artifact@v4
         with:
           pattern: channel*
-          path: empyrean-validation/results
-          merge-multiple: true
+          path: empyrean-validation/staged-channels
+      - name: Stage the channel artifacts by their expected names
+        working-directory: empyrean-validation
+        env:
+          LEG_MATRIX: ${{ needs.assemble.outputs.leg_matrix }}
+          EXTERNAL_LEGS: ${{ needs.assemble.outputs.external_legs }}
+          HEAVY_LEGS: ${{ needs.prep.outputs.empyrean_heavy_legs }}
+        run: |
+          python3 scripts/stage_channels.py --downloaded staged-channels --dest results \
+            --leg-matrix "$LEG_MATRIX" --external-legs "$EXTERNAL_LEGS" --heavy-legs "${HEAVY_LEGS:-[]}"
 
       - name: List staged channels
         working-directory: empyrean-validation
@@ -1666,6 +1887,21 @@ jobs:
             echo "publish=true" >> "$GITHUB_OUTPUT"
             echo "Publishing: full catalog on refs/heads/main via ${{ github.event_name }}."
           fi
+      # The one-time supersede of a published release report (owner ruling 2026-12-17): decided
+      # here, once, ahead of the render, because the page carries the correction date and the
+      # errata. scripts/validate_dispatch.py refuses by name everything but a workflow_dispatch
+      # on refs/heads/main, for the full catalog, whose publish gate passed, naming the version
+      # runners/rust/Cargo.toml pins, with errata text. The inputs reach it through env, never
+      # through the script text. Without supersede_release this step writes `supersede=false`
+      # and the pinned version, and refuses a stray `errata`.
+      - name: Decide the one-time supersede (refused by name unless every condition holds)
+        id: supersede
+        working-directory: empyrean-validation
+        env:
+          SUPERSEDE_RELEASE: ${{ inputs.supersede_release }}
+          ERRATA: ${{ inputs.errata }}
+          PUBLISH: ${{ steps.publish-gate.outputs.publish }}
+        run: python3 scripts/validate_dispatch.py supersede --errata-out results/errata.txt
       # The archive timestamp, minted ONCE, here, and only for a run that will
       # publish. The report renders its cite block from it (`make reduce` passes
       # it to `report --archive-timestamp`) and the upload files both archive
@@ -1751,8 +1987,8 @@ jobs:
             # paths must have landed rows (find_orb's OD, propagation, ephemeris and
             # radar passes among them); jpl-sbdb is the pinned SBDB OD reference every
             # reduce merges. Full catalog only, see the comment above.
-            REQUIRE="--require-comparators ${EXTERNAL_TOOLS},jpl-sbdb"
-            echo "Full catalog run — enforcing the catalog-derived per-axis floors and the requested comparators (${EXTERNAL_TOOLS},jpl-sbdb)."
+            REQUIRE="--require-comparators ${EXTERNAL_TOOLS},jpl-sbdb,fit-vs-jpl"
+            echo "Full catalog run — enforcing the catalog-derived per-axis floors and the requested comparators (${EXTERNAL_TOOLS},jpl-sbdb,fit-vs-jpl)."
           else
             FLOORS=""
             REQUIRE=""
@@ -1760,6 +1996,7 @@ jobs:
           fi
           ./target/release/empyrean-validation ci-check \
             --summary results/validation_summary.json \
+            --invariants results/validation_core_merged_invariants.json \
             --plan results/validation_plan.json \
             --strict-channels python,core \
             ${FLOORS} ${REQUIRE}
@@ -1841,6 +2078,17 @@ jobs:
           gcloud storage cp results/validation_summary.json    ${{ env.GCS_BUCKET }}/archive/${TIMESTAMP}/validation_summary.json
           copy_channels "${{ env.GCS_BUCKET }}/archive/${TIMESTAMP}/channels"
 
+          # The reference engine's dropped-row files: every row it dropped, with its reason (no JPL
+          # reference, no published covariance, or REFUSED by the engine), so a row that is not on
+          # the page can be found. Both files are written by every full run; one missing is a stop.
+          for f in results/validation_rust_dropped.json results/validation_rust_heavy_dropped.json; do
+            if [ ! -f "$f" ]; then
+              echo "::error title=Dropped-row file missing::${f} was not written by this run, so the archive cannot name the rows the engine dropped."
+              exit 1
+            fi
+            gcloud storage cp "$f" "${{ env.GCS_BUCKET }}/archive/${TIMESTAMP}/dropped/$(basename "$f")"
+          done
+
       # ── Write-once per-release report ───────────────────────────────────
       # The report of record for a release lives at releases/v<version>/, beside
       # latest/ (moves every run) and archive/<ts>/ (one per run). The version is
@@ -1853,35 +2101,23 @@ jobs:
       # the set; every copy is also --no-clobber, so no object is ever replaced.
       # The page loads its dataset sidecars relatively (src/report.rs
       # dataset_path_for / predict_path_for), so they travel with it.
-      - name: Publish the per-release report (write once)
+      - name: Publish the per-release report (write once; the one-time supersede)
+        id: release
         if: steps.publish-gate.outputs.publish == 'true'
         working-directory: empyrean-validation
-        run: |
-          version="$(sed -n 's/^empyrean = "=\(.*\)"/\1/p' runners/rust/Cargo.toml)"
-          if [ -z "$version" ]; then
-            echo "::error title=Per-release report::could not read the pinned empyrean version from runners/rust/Cargo.toml."
-            exit 1
-          fi
-          dest="${{ env.GCS_BUCKET }}/releases/v${version}"
-          page="${dest}/validation_report.html"
-          if out="$(gcloud storage ls "$page" 2>&1)"; then
-            echo "::notice title=Per-release report exists::${page} is already published; releases/v${version}/ is write-once, so nothing was copied."
-            exit 0
-          fi
-          case "$out" in
-            *"matched no objects"*) ;;
-            *)
-              echo "::error title=Per-release report::could not tell whether ${page} exists: ${out}"
-              exit 1
-              ;;
-          esac
-          gcloud storage cp --no-clobber results/validation_report.data.json "${dest}/validation_report.data.json"
-          if [ -f results/validation_report.predict.json ]; then
-            gcloud storage cp --no-clobber results/validation_report.predict.json "${dest}/validation_report.predict.json"
-          fi
-          gcloud storage cp --no-clobber results/validation_report.html "$page"
-          echo "Published the release report to ${page}"
+        env:
+          VERSION: ${{ steps.supersede.outputs.version }}
+          SUPERSEDE: ${{ steps.supersede.outputs.supersede }}
+          SUPERSEDE_DATE: ${{ steps.supersede.outputs.date }}
+          RESULTS: results
+        run: ./scripts/publish-release.sh
 
+      - name: Require every path of the report artifact
+        run: |
+          python3 empyrean-validation/scripts/require_paths.py \
+            empyrean-validation/results/validation_report.html \
+            empyrean-validation/results/validation_report.data.json \
+            empyrean-validation/results/validation_summary.json
       - name: Upload report artifact
         uses: actions/upload-artifact@v4
         with:
@@ -1938,14 +2174,21 @@ jobs:
       # not an upstream fetch; scripts/seal-upstream.sh seals only the JPL, NAIF
       # and MPC hosts. It runs last so the report artifact and the step summary
       # are already recorded when it fails.
-      - name: Check the published report is served as HTML
+      # It also proves the page is THIS run's: the body must carry the run's archive timestamp (the
+      # cite block links `archive/<timestamp>/`, so it is unique to this run), and for a supersede the
+      # correction line `Corrected <date>`. Without it a write-once page from an earlier run, or a
+      # CDN copy of one, passed as the new page (review E1). The release page is checked for the
+      # marker only when this run wrote it.
+      - name: Check the published report is served as HTML and is this run's page
         if: steps.publish-gate.outputs.publish == 'true'
+        env:
+          VERSION: ${{ steps.supersede.outputs.version }}
+          SUPERSEDE: ${{ steps.supersede.outputs.supersede }}
+          CORRECTION: ${{ steps.supersede.outputs.date }}
+          RELEASE_WRITTEN: ${{ steps.release.outputs.release_written }}
         run: |
-          version="$(sed -n 's/^empyrean = "=\(.*\)"/\1/p' empyrean-validation/runners/rust/Cargo.toml)"
-          if [ -z "$version" ]; then
-            echo "::error title=Published report is not served as HTML::could not read the pinned empyrean version from runners/rust/Cargo.toml."
-            exit 1
-          fi
+          version="${VERSION:?the pinned empyrean version was not read}"
+          marker="${ARCHIVE_TIMESTAMP:?the archive timestamp was not minted}"
           fail=0
           for url in \
             "https://validation.empyrean-dynamics.com/releases/v${version}/validation_report.html" \
@@ -1959,7 +2202,22 @@ jobs:
               *)
                 echo "::error title=Published report is not served as HTML::${url} answered status '${status:-none}' with content-type '${ctype:-none}', not 200 text/html, so a browser shows an error or the page's source instead of the report."
                 fail=1
+                continue
                 ;;
             esac
+            case "$url" in
+              */releases/*) [ "${RELEASE_WRITTEN:-false}" = "true" ] || { echo "The release page was not written by this run; the marker check is skipped for it."; continue; } ;;
+            esac
+            # A query string no bucket object has, so an edge copy of an earlier page is not served
+            # for the body (the headers above are about the object; the marker is about this run).
+            body="$(curl --silent --show-error --location --retry 3 --retry-delay 10 -H 'Cache-Control: no-cache' "${url}?run=${GITHUB_RUN_ID:-0}-${GITHUB_RUN_ATTEMPT:-0}" || true)"
+            if ! printf '%s' "$body" | grep -qF -- "$marker"; then
+              echo "::error title=Published page is not this run's::${url} does not carry this run's archive timestamp ${marker}: the page served is an earlier one."
+              fail=1
+            fi
+            if [ "${SUPERSEDE:-false}" = "true" ] && ! printf '%s' "$body" | grep -qF -- "Corrected ${CORRECTION}"; then
+              echo "::error title=Superseding page lacks its correction line::${url} does not carry 'Corrected ${CORRECTION}'."
+              fail=1
+            fi
           done
           exit "$fail"

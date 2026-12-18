@@ -46,7 +46,9 @@ from golden import with_seed as _with_seed
 _REPO = Path(__file__).resolve().parents[3]
 _SCHEMA_RS = _REPO / "src" / "schema.rs"
 _RUNNER_C = Path(drive.__file__).resolve().parent / "runner.c"
-_DATA_DIR = Path("/Users/moeyensj/projects/empyrean/data")
+# The registered kernel set (CI and every gate set EMPYREAN_DATA_DIR); never a developer's own path.
+# Unset, it names a directory that cannot exist, so the end-to-end tests skip by their named reason.
+_DATA_DIR = Path(os.environ.get("EMPYREAN_DATA_DIR") or "/nonexistent/EMPYREAN_DATA_DIR-unset")
 _PSV_DIR = _REPO / "fixtures" / "psv"
 
 # A real heliocentric ICRF/SSB Cartesian NEO state at epoch MJD 61200 TDB (the

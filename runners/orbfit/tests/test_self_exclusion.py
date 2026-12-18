@@ -79,19 +79,14 @@ def test_an_unsupported_row_is_named_and_never_run(runner, tmp_path, monkeypatch
 
     monkeypatch.setattr(runner, "run_neofit_container", never)
     out = runner.process_od_row(od("X", [2000004, 2000002]), {}, tmp_path, image="img", platform="p",
-                                timeout_s=1.0, source_version="orbfit abc123", sun=None, massive=MASSIVE)
+                                timeout_s=1.0, source_version="orbfit abc123", massive=MASSIVE)
     assert out["orbfit_unsupported"] and "orbfit_error" not in out
     assert out["orbfit_version"] == "orbfit abc123" and out["orbfit_settings"] is runner.ORBFIT_SETTINGS
 
 
-class Sun:
-    def state(self, jd):
-        return [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]
-
-
 FIT = {"rms_arcsec": 0.8, "n_obs_used": 3559, "n_obs_rejected": 150, "n_obs_total": 3709,
-       "orbit_pos_au": [1.0, 0.0, 0.0], "orbit_vel_au_d": [0.0, 0.01, 0.0], "epoch_mjd_tdb": 51725.3,
-       "covariance_6x6_ecl": None, "nongrav_a": None, "error_model": "gaiaDR2_mix"}
+       "orbit_pos_au": [1.0, 0.0, 0.0], "orbit_vel_au_d": [0.0, 0.01, 0.0], "epoch_mjd_tt": 51725.3, "epoch_mjd_tdb": 51725.3,
+       "covariance_6x6": None, "nongrav_a": None, "error_model": "gaiaDR2_mix"}
 
 
 @pytest.mark.parametrize("excluded,desig,left_out", [([2000004], "4", "4"), (None, "Vesta", None)])
@@ -99,7 +94,7 @@ def test_the_object_runs_under_the_excluded_bodys_name(runner, tmp_path, monkeyp
                                                        left_out):
     (tmp_path / "Vesta.psv").write_text("permID|obsTime\n")
     ic_row = {"object": "Vesta", "ic_pos_au": [2.0, 0.0, 0.0], "ic_vel_au_d": [0.0, 0.01, 0.0],
-              "epoch_mjd_tdb": 51202.0}
+              "epoch_mjd_tdb": 51202.0, "tool_inputs": {"orbfit": {"frame": "ecliptic_j2000", "origin": "sun", "time_scale": "tt", "distance_unit": "au", "epoch_mjd": 51201.9999, "pos": [2.0, 0.0, 0.0], "vel": [0.0, 0.01, 0.0]}}}
     seen = {}
 
     def fake(**kw):
@@ -107,8 +102,14 @@ def test_the_object_runs_under_the_excluded_bodys_name(runner, tmp_path, monkeyp
         return dict(FIT), None
 
     monkeypatch.setattr(runner, "run_neofit_container", fake)
-    out = runner.process_od_row(od("Vesta", excluded), {"Vesta": [ic_row]}, tmp_path, image="img",
-                                platform="p", timeout_s=1.0, source_version="v", sun=Sun(),
+    od_row = {**od("Vesta", excluded), "od_estimate_terms": [], "od_start": {
+        "used": {"seed": 1, "draw_index": 0, "n_rejected": 0, "position_offset_km": 1234.5,
+                 "velocity_offset_km_s": 0.01, "target_position_offset_km": 1234.5},
+        "tool_inputs": {"orbfit": {"frame": "ecliptic_j2000", "origin": "sun", "time_scale": "tt",
+                                   "distance_unit": "au", "epoch_mjd": 51201.9999,
+                                   "pos": [2.001, 0.0, 0.0], "vel": [0.0, 0.0101, 0.0]}}}}
+    out = runner.process_od_row(od_row, {"Vesta": [ic_row, od_row]}, tmp_path, image="img",
+                                platform="p", timeout_s=1.0, source_version="v",
                                 massive=MASSIVE)
     assert seen["desig"] == desig and seen["leave_out"] == left_out
     assert seen["seed_eq0"].splitlines()[4] == desig  # the seed names the object as neofit2.x reads it

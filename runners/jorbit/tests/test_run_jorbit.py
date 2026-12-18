@@ -36,7 +36,7 @@ def test_one_row_per_object_naming_reason_observers_and_count(runner):
         for obs in ("W84", "F51", "X05", "I41"):
             for dt in (-10.0, 10.0):
                 na.add(eph(obj, obs, dt))
-    rows = na.rows("ts", "jorbit 1.7.1")
+    rows = na.rows("ts", "jorbit 1.7.3")
     assert [r["object"] for r in rows] == ["Apophis", "Didymos"]
     assert len(na) == 2 and na.n_rows == 16
     for r in rows:
@@ -215,5 +215,37 @@ def test_a_real_worker_integrates_and_the_parent_never_imports_jorbit(runner):
     updates, peak, failure = runner._run_object("A", rows, None, pathlib.Path(JORBIT_DATA), 600.0)
     assert failure is None and peak and peak > 0
     assert set(updates) == {"0", "1"}
-    assert len(updates["0"]["jorbit_pos_au"]) == 3 and updates["0"]["jorbit_pos_au"] != updates["1"]["jorbit_pos_au"]
+    n0, n1 = updates["0"]["jorbit_native"], updates["1"]["jorbit_native"]
+    assert len(n0["pos"]) == 3 and n0["pos"] != n1["pos"]
+    assert (n0["frame"], n0["origin"], n0["time_scale"], n0["distance_unit"]) == ("icrf", "ssb", "tdb", "au")
+    assert "jorbit_vs_horizons_km" not in updates["0"]
     assert "jorbit" not in sys.modules and "jax" not in sys.modules
+
+
+def test_the_jorbit_time_wrapper_converts_nothing_bit_for_bit():
+    """The value in equals the value out, bit for bit, and the label is TDB."""
+    import struct
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from jorbit_input import jorbit_time
+
+    jds = [2460000.123456789, 2451545.0, 2469999.999999999, 2400000.5]
+    t = jorbit_time(jds)
+    assert t.scale == "tdb"
+    out = [t.jd1[i] + t.jd2[i] for i in range(len(jds))]
+    assert [struct.pack("<d", float(a)) for a in out] == [struct.pack("<d", a) for a in jds]
+
+
+def test_a_row_with_a_non_gravitational_term_is_named_unsupported_never_run(runner):
+    """jorbit models gravity only: an A term would run under another force model than JPL's,
+    so the row is named unsupported with the harness's wording, never run and noted."""
+    why = runner.jorbit_unsupported_reason({"object": "Apophis", "ic_a2": -2.9e-14})
+    assert why == runner.NONGRAV_UNSUPPORTED and why.startswith("force model not supported")
+    assert runner.jorbit_unsupported_reason({"object": "Eros", "ic_a1": 0.0, "ic_a2": None}) is None
+    # The self-perturber reason keeps its precedence.
+    assert (
+        runner.jorbit_unsupported_reason({"ic_a1": 1e-9, "excluded_perturbers_naif": [2000004]})
+        == runner.SELF_PERTURBER_UNSUPPORTED
+    )

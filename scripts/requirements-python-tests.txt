@@ -1,0 +1,8 @@
+# The tool-free suites (python-tests.yml, `scripts/local-gate.sh`) run under a bare interpreter, so they
+# also need what those suites import beyond the standard library. Never installed into a tool venv.
+-r requirements-test.txt
+numpy
+# jorbit's input wrapper test checks that `Time(jd, scale='tdb')` converts nothing, bit for bit;
+# pinned to the version the jorbit leg resolves with jorbit 1.7.3.
+astropy==8.0.3
+-r requirements-mint.txt

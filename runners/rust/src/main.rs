@@ -737,7 +737,9 @@ fn run(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     if args.emit_plan_rows {
         let cache_dir = expand_tilde(&args.cache_dir);
+        let ctx = Context::from_data_dir(args.data_dir.as_deref())?;
         let run = runner::emit_propagation_rows(
+            &ctx,
             &in_scope,
             &config,
             &cache_dir.join("horizons"),

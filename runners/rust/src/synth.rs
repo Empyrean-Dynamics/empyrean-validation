@@ -472,6 +472,7 @@ pub fn run(ctx: &Context, args: &SynthArgs) -> Result<Vec<SyntheticProvenance>, 
                 debias_dir: Some(args.debias_dir.clone()),
                 no_debias: false,
             },
+            &empyrean_validation::adapter::ContextEngine(ctx),
         )?;
 
         let prov = SyntheticProvenance {

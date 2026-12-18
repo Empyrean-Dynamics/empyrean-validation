@@ -147,10 +147,18 @@ def test_kete_runs_sixteen_masses_and_names_iris_unsupported(runner, tmp_path):
             "propagation_uncertainty": "none_detection_on", "test_type": "propagation"}
     plain, iris = _run_main(tmp_path, [{**base, "object": "Plain"},
                                        {**base, "object": "Iris", "excluded_perturbers_naif": [2000007]}])
-    assert all(abs(x) < 10 for x in plain["kete_pos_au"]), plain
+    native = plain["kete_native"]
+    assert all(abs(x) < 10 for x in native["pos"]), plain
+    # labelled as kete holds it; no converted position and no comparison is written
+    # kete 3.3.0's `propagate_n_body` returns the ecliptic frame whatever frame the state went in
+    # in (measured: see test_kete_n_body_returns_the_ecliptic_frame_whatever_it_is_given), and the
+    # contract (`adapter.rs`, Kete) declares exactly that: one frame, never either.
+    assert native["frame"] == "ecliptic_j2000" and native["origin"] == "ssb"
+    assert native["time_scale"] == "tdb" and native["distance_unit"] == "au"
+    assert not any(k in plain for k in ("kete_pos_au", "kete_vs_horizons_km"))
     assert "kete_unsupported" not in plain
     assert iris["kete_unsupported"] == runner.SELF_PERTURBER_UNSUPPORTED
-    assert "kete_pos_au" not in iris and "kete_time_ms" not in iris
+    assert "kete_native" not in iris and "kete_time_ms" not in iris
     assert iris["kete_settings"]["asteroid_masses"].startswith("16 (SB441-N16)")
 
 
@@ -200,5 +208,178 @@ def test_object_legs_merge_to_the_unchunked_run(runner, tmp_path):
     def clockless(rows):
         return [{k: v for k, v in r.items() if k not in _RUN_CLOCK} for r in rows]
 
-    assert all(r.get("kete_pos_au") for r in whole if r["test_type"] == "propagation"), "the rows ran"
+    assert all(r.get("kete_native") for r in whole if r["test_type"] == "propagation"), "the rows ran"
     assert clockless(merged) == clockless(whole)
+
+
+class _State:
+    """A kete State stand-in carrying the attributes the runner labels from."""
+
+    def __init__(self, pos, vel, frame="ecliptic", center=10, jd=2460000.5):
+        self.pos, self.vel, self.frame = pos, vel, frame
+        self.center_id, self.jd = center, jd
+
+
+class _Fit:
+    def __init__(self, cov=None, frame="ecliptic", center=10):
+        self.state = _State([1.0, 2.0, 3.0], [0.1, 0.2, 0.3], frame, center)
+        if cov is not None:
+            self.covariance = cov
+
+
+def test_the_fitted_state_is_written_as_kete_holds_it_with_its_labels(runner):
+    out = runner._fitted_state(_Fit())
+    # Nothing is rotated or re-centred in the runner: the state is kete's own.
+    assert out["kete_od_fit_pos_au"] == [1.0, 2.0, 3.0]
+    assert out["kete_od_fit_vel_au_d"] == [0.1, 0.2, 0.3]
+    assert (out["kete_od_fit_frame"], out["kete_od_fit_origin"]) == ("ecliptic_j2000", "sun")
+    assert "kete_od_fit_cov" not in out, "no covariance is invented when kete gives none"
+    eq = runner._fitted_state(_Fit(frame="equatorial", center=0))
+    assert (eq["kete_od_fit_frame"], eq["kete_od_fit_origin"]) == ("icrf", "ssb")
+
+
+def test_a_state_in_an_unknown_frame_or_about_an_unknown_origin_is_not_written(runner):
+    assert runner._fitted_state(_Fit(frame="galactic")) == {}
+    assert runner._fitted_state(_Fit(center=399)) == {}
+
+
+def test_no_covariance_is_written_and_the_unread_attribute_is_gone(runner):
+    """kete 3.3.0's covariance is `uncertain_state.cov_matrix` in equinoctial elements, which
+    the runner does not convert, so none is written (the card names it). The `covariance`
+    attribute this runner once read never existed: even a result that has one writes nothing."""
+    out = runner._fitted_state(_Fit([[1.0] * 6] * 6))
+    assert "kete_od_fit_cov" not in out
+    assert not hasattr(runner, "_cov_block6")
+
+
+def test_only_the_pinned_kete_release_is_accepted(runner):
+    runner.check_kete_version("3.3.0")
+    for bad in ("3.2.2", "3.4.0", None):
+        with pytest.raises(runner.KeteDataError, match="3.3.0"):
+            runner.check_kete_version(bad)
+
+
+def test_the_native_state_reads_every_label_off_the_state(runner):
+    st = _State([1.0, 2.0, 3.0], [0.0] * 3, "equatorial", 0, 2460000.5)
+    assert runner._native_state(st) == {
+        "frame": "icrf", "origin": "ssb", "time_scale": "tdb", "distance_unit": "au",
+        "epoch_mjd": 60000.0, "pos": [1.0, 2.0, 3.0],
+    }
+
+
+def test_the_two_plan_rows_of_an_objects_fit_become_one_row(runner):
+    skips = runner.kete_skips_row
+    # The untagged OD row is kept; the method-tagged copy of the same fit is not.
+    assert not skips({"test_type": "orbit_determination"})
+    assert skips({"test_type": "orbit_determination", "propagation_uncertainty": "none_detection_on"})
+    # A covariance-bearing arm is skipped on every axis; the `none` arms and untagged rows are kept.
+    assert skips({"test_type": "propagation", "propagation_uncertainty": "first_order_detection_on"})
+    assert not skips({"test_type": "propagation", "propagation_uncertainty": "none_detection_on"})
+    assert not skips({"test_type": "propagation", "propagation_uncertainty": "none"})
+    assert not skips({"test_type": "ephemeris"})
+
+
+class _FitState:
+    frame, center_id, jd = "equatorial", 0, 2460000.5
+    pos, vel = [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]
+
+
+def test_kete_is_fitted_where_it_converges_and_never_asked_for_the_catalog_epoch(runner, monkeypatch, tmp_path):
+    """The fit starts from the initial orbit kete found, at that orbit's own epoch; the
+    harness carries the result to the catalog epoch. Mutation: propagate the initial orbit to
+    the catalog epoch before the fit (the retired request) and `fit_start` is no longer the
+    initial orbit, so the assertion below fails."""
+    iod_state = object()
+    seen = {}
+
+    class Result:
+        state, converged, rms, residuals, covariance = _FitState(), True, 1.0, [(0.1, 0.1)], None
+
+    class Fake:
+        class orbit_fitting:
+            @staticmethod
+            def initial_orbit_determination(obs):
+                return [(0, iod_state)]
+
+            @staticmethod
+            def fit_orbit(start, obs, **kw):
+                seen["fit_start"] = start
+                return Result()
+
+        @staticmethod
+        def propagate_n_body(states, jd, **kw):
+            seen.setdefault("propagated", []).append(states[0])
+            return [_FitState()]
+
+    psv = tmp_path / "Bennu.psv"
+    psv.write_text("x")
+    monkeypatch.setattr(runner, "kete", Fake)
+    monkeypatch.setattr(runner, "_HAVE_KETE", True)
+
+    class Ing:
+        n_records, observations, dropped = 1, [object()], {}
+
+    monkeypatch.setattr(runner.ades_psv, "parse_psv", lambda t: [])
+    monkeypatch.setattr(runner.ades_psv, "to_observations", lambda r, d: Ing())
+    row = {"object": "Bennu", "t_mjd_tdb": 60000.0, "epoch_mjd_tdb": 55562.0,
+           "test_type": "orbit_determination", "od_estimate_terms": []}
+    out = runner._od_with_kete(row, tmp_path, object())
+    assert "kete_od_error" not in out, out
+    assert seen["fit_start"] is iod_state
+    assert iod_state not in seen.get("propagated", [])
+
+
+def test_the_native_epoch_is_the_states_own_jd_not_a_requested_one(runner):
+    """kete's epoch is the `jd` of the State it returned: a state at another instant reports it."""
+    st = _State([1.0, 2.0, 3.0], [0.0] * 3, "equatorial", 0, 2460000.5 + 0.125)
+    assert runner._native_state(st)["epoch_mjd"] == 60000.125
+
+
+def test_kete_writes_no_covariance_as_its_contract_declares(runner, tmp_path, monkeypatch):
+    """Contract (src/adapter.rs `Kete`): fit_covariance = false. The fitted-state record carries a
+    state and its labels and never a covariance."""
+    class R:
+        state = type("S", (), {"frame": "equatorial", "center_id": 0, "jd": 2460000.5,
+                               "pos": [1.0, 0.0, 0.0], "vel": [0.0, 0.01, 0.0]})()
+        covariance = [[1.0] * 6] * 6  # even if the object offered one, nothing is written
+
+    out = runner._fitted_state(R())
+    assert out["kete_od_fit_pos_au"] == [1.0, 0.0, 0.0]
+    assert "kete_od_fit_cov" not in out
+
+
+def test_kete_n_body_returns_the_ecliptic_frame_whatever_it_is_given(runner, kete):
+    """Measured on kete 3.3.0 with one offline propagation per input frame and centre (no network,
+    kete loaded from the registered kete folder): `propagate_n_body` returns the ECLIPTIC frame, about the centre it was given,
+    whether the state went in equatorial or ecliptic; `propagate_two_body` returns the input
+    frame. The runner builds an equatorial input about the barycentre and labels what the State
+    says, so the label is `ecliptic_j2000`/`ssb`, which is the contract's. The number is checked
+    to be the ecliptic rotation, not an equatorial vector with another label: it agrees with the
+    two-body result rotated to the ecliptic to far better than the offset a mislabel would give."""
+    for frame in (kete.Frames.Equatorial, kete.Frames.Ecliptic):
+        st = kete.State(
+            desig="t", jd=2460000.5, pos=kete.Vector([1.0, 0.2, 0.1], frame),
+            vel=kete.Vector([-0.005, 0.015, 0.002], frame), frame=frame, center_id=0,
+        )
+        out = kete.propagate_n_body([st], 2460030.5)[0]
+        assert runner._frame_name(out.frame) == "ecliptic", frame
+        two = kete.propagate_two_body([st], 2460030.5)[0]
+        assert runner._frame_name(two.frame) == runner._frame_name(frame)
+        rotated = two.as_ecliptic
+        d = sum((out.pos[i] - rotated.pos[i]) ** 2 for i in range(3)) ** 0.5
+        assert d < 1e-4, (frame, d)  # perturbations: 2e-6 au measured; a mislabel would be ~0.4
+        native = runner._native_state(out)
+        assert (native["frame"], native["origin"]) == ("ecliptic_j2000", "ssb")
+
+
+def test_the_od_model_frees_the_named_a_terms_and_holds_the_rest_out(runner, kete, monkeypatch):
+    """kete is told the NAMES JPL estimated: those of A1-A3 are free (NaN), the others held at
+    zero, no JPL value anywhere; DT, AMRAT and RHO are not estimable and are not used."""
+    monkeypatch.setattr(runner, "kete", kete)
+    assert runner._od_nongrav_model([]) is None
+    assert runner._od_nongrav_model(["DT", "AMRAT", "RHO"]) is None
+    m = runner._od_nongrav_model(["A1", "A2", "DT"])
+    assert list(m.free_parameters) == ["a1", "a2"]
+    m3 = runner._od_nongrav_model(["A1", "A2", "A3"])
+    assert list(m3.free_parameters) == ["a1", "a2", "a3"]
+    assert isinstance(m, kete.propagation.NonGravModel)

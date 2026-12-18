@@ -8,7 +8,6 @@ Pure Python (stdlib + pytest); no find_orb binary needed:
 from __future__ import annotations
 
 import json
-import os
 import re
 import subprocess
 import sys
@@ -148,7 +147,6 @@ def test_od_and_walk_write_the_same_settings_except_ephemeris_epochs(tmp_path):
 
 ENVIRON_DEF = RUNNER / "build" / "find_orb" / "environ.def"  # find_orb's documented settings
 EPHEM0 = RUNNER / "build" / "find_orb" / "ephem0.cpp"
-LSK = os.environ.get("NAIF_LSK")  # the registered naif0012.tls (layup/ folder of the tool set)
 
 
 def test_neither_runner_sets_a_time_scale_keyword(tmp_path):
@@ -165,10 +163,9 @@ def test_neither_runner_sets_a_time_scale_keyword(tmp_path):
         assert "TT_EPHEMERIS=" not in code and "EPHEMERIS_TIMESCALE=TT\\n" not in code, src
 
 
-def test_the_walk_dates_each_ephemeris_row_in_tt_from_find_orbs_utc(tmp_path):
-    """A row find_orb dates 2024-03-08 09:36:18.144 UTC is the TT instant
-    69.184 s later (37 leap seconds + 32.184 s), and the epoch check compares that
-    with the TT epoch find_orb was handed."""
+def test_the_walk_keeps_find_orbs_utc_date_and_converts_nothing(tmp_path):
+    """A row find_orb dates in UTC keeps that date (`jd_utc`); the epoch check compares it with
+    the harness's `jd_utc` for the instant, so the runner holds no time conversion."""
     mjd_utc = 60377.400210000
     jd_utc = mjd_utc + 2400000.5
     eph = tmp_path / "eph_304.txt"
@@ -176,8 +173,9 @@ def test_the_walk_dates_each_ephemeris_row_in_tt_from_find_orbs_utc(tmp_path):
     rows = WALK._parse_ephem_file(eph)
     assert isinstance(rows, list) and len(rows) == 1, rows
     assert rows[0]["jd_utc"] == pytest.approx(jd_utc, abs=1e-9)
-    assert rows[0]["jd_tt"] == pytest.approx(jd_utc + 69.184 / 86400.0, abs=1e-9)
-    assert abs(rows[0]["jd_tt"] - WALK.mjd_utc_to_jd_tt(mjd_utc)) < 1e-6  # within the walk's epoch check
+    assert "jd_tt" not in rows[0]
+    for gone in ("mjd_utc_to_jd_tt", "iso_utc_to_mjd", "tai_minus_utc_seconds", "LEAP_SECONDS"):
+        assert not hasattr(WALK, gone), gone
 
 
 @pytest.mark.skipif(not ENVIRON_DEF.is_file(), reason="find_orb source not built (runners/findorb/setup.sh)")
@@ -190,23 +188,6 @@ def test_find_orbs_time_scale_keyword_is_ephemeris_timescale_not_tt_ephemeris():
     # which the TT header's extra token breaks (why the runners leave it unset).
     assert "if( hptr == header + 5)   /* second token -> ISO date */" in ephem
     assert '(*timescale == \'T\' ? "(TT) "  : "(UTC)")' in ephem
-
-
-@pytest.mark.skipif(not LSK, reason="set NAIF_LSK to the registered naif0012.tls")
-def test_the_walks_leap_second_table_is_the_registered_lsk():
-    text = Path(LSK).read_text()
-    block = re.search(r"DELTA_AT\s*=\s*\((.*?)\)", text, re.DOTALL).group(1)
-    pairs = re.findall(r"([\d.]+),\s*@(\d{4})-([A-Z]{3})-(\d+)", block)
-    months = {m: i for i, m in enumerate("JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split(), 1)}
-
-    def mjd(y, m, d):  # civil date to MJD (Fliegel and Van Flandern)
-        a = (14 - m) // 12
-        yy, mm = y + 4800 - a, m + 12 * a - 3
-        jdn = d + (153 * mm + 2) // 5 + 365 * yy + yy // 4 - yy // 100 + yy // 400 - 32045
-        return jdn - 2400001
-
-    lsk = [(mjd(int(y), months[mo], int(d)), float(s)) for s, y, mo, d in pairs]
-    assert lsk == [(m, s) for m, s in WALK.LEAP_SECONDS]
 
 
 # ── the walk's fit debiases as the reference walk's does ────
@@ -229,9 +210,10 @@ def test_the_walk_runs_the_reference_walks_fit_side_debias():
 
 def _manifest_object(name: str) -> dict:
     obs = [{"stn": "703", "obs_time": f"2020-01-0{i}T00:00:00.000Z", "mjd_utc": 58849.0 + i,
-            "excluded": None} for i in range(1, 5)]
+            "jd_utc": 58849.0 + i + 2400000.5, "jd_tt": 58849.0 + i + 2400000.5 + 69.184 / 86400.0,
+            "jd_tdb": 58849.0 + i + 2400000.5 + 69.184 / 86400.0, "excluded": None} for i in range(1, 5)]
     return {"object": name, "mpc_designation": name, "observations": obs, "windows": [
-        {"index": 0, "profiles": ["ladder"], "cut_utc": "2020-01-04T12:00:00Z", "n_obs_fit": 3,
+        {"index": 0, "profiles": ["ladder"], "cut_utc": "2020-01-04T12:00:00Z", "cut_mjd_utc": 58852.5, "n_obs_fit": 3,
          "targets": [{"obs_idx": 3}], "in_sample": [0]}]}
 
 
@@ -444,3 +426,61 @@ def test_the_walk_reads_find_orbs_commit_not_this_repositorys():
                            "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
     assert WALK._findorb_version(RUNNER / "install" / "bin" / "fo") == want
     assert WALK._findorb_version(RUNNER / "run_findorb.py").startswith("unknown (")
+
+
+def test_the_od_runner_states_the_frame_of_the_fitted_state():
+    # Behavioural: the label the runner writes is the harness contract's `<frame>/<origin>`
+    # (src/adapter.rs `FindOrb`), which the merge checks and refuses by name if it differs.
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("run_findorb_label", RUNNER / "run_findorb.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.FO_STATE_FRAME == "ecliptic_j2000/sun"
+
+
+
+def test_an_unreadable_config_directory_is_skipped_not_raised(monkeypatch, tmp_path):
+    """A non-root CI user cannot enter /root: on Python < 3.14, Path.is_file raises
+    PermissionError there instead of returning False. The real lookup must skip such a
+    directory, as find_orb's own fopen would, never raise."""
+    from pathlib import Path
+
+    import findorb_common as fc
+
+    denied = tmp_path / "home"
+    real_is_file = Path.is_file
+
+    def is_file(self):
+        if str(self).startswith(str(denied)):
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: denied))
+    assert fc._readable_file(denied / ".find_orb" / "cospar.txt") is False
+    found = fc.home_config_dir()  # must not raise
+    assert found is None or not str(found).startswith(str(denied))
+
+
+def test_a_value_is_written_only_for_a_row_the_plan_carries():
+    """find_orb is asked for every epoch at every observer at once. Hosted run 4: it wrote 60
+    ephemeris values for rows the plan dropped (empyrean's engine refused 1I, 2I and 3I at -15
+    and -10 years), which matched no row and failed ci-check as UNMATCHED."""
+    planned = {
+        ("propagation", "1I/'Oumuamua", -5475.0, None),
+        ("ephemeris", "1I/'Oumuamua", -1825.0, "500"),
+    }
+    assert OD.planned_record(planned, "propagation", "1I/'Oumuamua", -5475.0)
+    assert OD.planned_record(planned, "ephemeris", "1I/'Oumuamua", -1825.0, "500")
+    # The refused ephemeris row, and an observer the plan does not carry at a planned epoch.
+    assert not OD.planned_record(planned, "ephemeris", "1I/'Oumuamua", -5475.0, "500")
+    assert not OD.planned_record(planned, "ephemeris", "1I/'Oumuamua", -1825.0, "F51")
+    # With no plan, every value is written.
+    assert OD.planned_record(None, "ephemeris", "1I/'Oumuamua", -5475.0, "500")
+
+
+def test_both_ephemeris_stage_writers_ask_the_plan():
+    src = (RUNNER / "run_findorb.py").read_text()
+    assert 'planned_record(planned, "propagation", obj_name, dt)' in src
+    assert 'planned_record(planned, "ephemeris", obj_name, dt, code)' in src

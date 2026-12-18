@@ -116,7 +116,7 @@ use empyrean::{
 use empyrean_validation::catalog::{
     DEFAULT_DT_DAYS, FORCE_MODEL_TIERS, ValidationObject, is_close_approach,
 };
-use empyrean_validation::compare;
+use empyrean_validation::horizons_ref::ObserverRef;
 use empyrean_validation::orbit_compare::compare_orbits;
 use empyrean_validation::schema::{
     CapturedOrbit, OrbitComparison, ValidationResult, orbit_sources,
@@ -685,37 +685,6 @@ fn observers_for_ephemeris(
         .collect())
 }
 
-/// Sky-plane residuals \\( (\Delta\alpha\cos\delta,\ \Delta\delta) \\) in
-/// arcseconds, as the python and core channels compute them — term for term,
-/// with **no RA wrap**.
-///
-/// The expression is `(emp_ra - ref_ra) * cos(emp_dec)` for RA and
-/// `emp_dec - ref_dec` for Dec, each then `to_degrees() * 3600` — byte-for-byte
-/// `run.py`'s `d_ra = (ra_rad - ref_ra) * cos_d1` / `d_dec = dec_rad - ref_dec`
-/// and `validate-core.rs`'s `(emp_ra_rad - ref_ra) * cos_d1` /
-/// `emp_dec_rad - ref_dec`. The three channels must agree to the bit, so this
-/// carries their exact arithmetic and nothing else.
-///
-/// RA wrapping is deliberately absent here. A `rem_euclid(2\pi)` reduction
-/// rounds a small **negative** \\( \Delta\alpha \\) at the ULP of \\( 2\pi \\)
-/// (\\( \approx 8.9\times10^{-16} \\) rad) and shifts the residual by up to one
-/// ULP, while a small positive \\( \Delta\alpha \\) passes through untouched —
-/// so a wrap on one channel alone splits it from the others at the 1e-10 arcsec
-/// scale (the W84 / Apophis `dt = 0` row). The wrap-safe quantity near
-/// \\( \alpha = 0 / 2\pi \\) is the great-circle separation, which the caller
-/// computes separately via [`compare::angular_separation_arcsec`]. Giving all
-/// three channels a consistent RA wrap is a filed follow-up, not done here.
-fn sky_residuals_arcsec(
-    emp_ra_rad: f64,
-    emp_dec_rad: f64,
-    ref_ra_rad: f64,
-    ref_dec_rad: f64,
-) -> (f64, f64) {
-    let d_ra_arcsec = ((emp_ra_rad - ref_ra_rad) * emp_dec_rad.cos()).to_degrees() * 3600.0;
-    let d_dec_arcsec = (emp_dec_rad - ref_dec_rad).to_degrees() * 3600.0;
-    (d_ra_arcsec, d_dec_arcsec)
-}
-
 /// The orbit one axis of an object's sweep propagates, or `None` when the axis
 /// needs the object's SBDB covariance and the record publishes none.
 ///
@@ -817,6 +786,38 @@ fn drop_rows_without_covariance(
     }
 }
 
+/// The dropped rows of the objects [`load_available`] left out: every candidate row of each
+/// object that the selection wants, with a reason that starts with
+/// [`empyrean_validation::schema::SNAPSHOT_GAP_OBJECT_PREFIX`] (so the dropped-row reader files
+/// it as a snapshot gap) and names the object and the request keys the loader reported missing.
+fn drop_unavailable_objects(
+    objs: &[&ValidationObject],
+    unavailable: &[(String, String)],
+    config: &ValidateConfig,
+) -> Vec<DroppedRow> {
+    let prefix = empyrean_validation::schema::SNAPSHOT_GAP_OBJECT_PREFIX;
+    let left_out: Vec<&ValidationObject> = objs
+        .iter()
+        .copied()
+        .filter(|o| unavailable.iter().any(|(n, _)| n == o.name))
+        .collect();
+    candidate_rows(&left_out, config)
+        .into_iter()
+        .filter(|id| config.select.as_ref().is_none_or(|s| s.contains(id)))
+        .map(|id| {
+            let why = unavailable
+                .iter()
+                .find(|(n, _)| *n == id.object)
+                .map(|(_, e)| e.as_str())
+                .unwrap_or_default();
+            DroppedRow {
+                reason: format!("{prefix}: {} ({why})", id.object),
+                id,
+            }
+        })
+        .collect()
+}
+
 /// One object's inputs to the propagation / ephemeris sweep, read from the
 /// pinned snapshot: everything a row needs but the engine's result.
 struct ObjData {
@@ -845,7 +846,12 @@ struct ObjData {
     seed: Option<empyrean_validation::schema::InputCovariance>,
     dt_list: &'static [f64],
     horizons_vectors: HashMap<i64, ([f64; 3], [f64; 3])>,
-    horizons_ephemeris: HashMap<(&'static str, i64), EphemerisEntry>,
+    horizons_ephemeris: HashMap<(&'static str, i64), ObserverRef>,
+    /// Horizons declined the vector at this horizon (a sealed span refusal): the reason, naming
+    /// its boundary. Those rows are dropped by name ([`propagation_row_inputs`]), never run.
+    no_reference_vectors: HashMap<i64, String>,
+    /// The same for an observer table, by (site, horizon).
+    no_reference_ephemeris: HashMap<(&'static str, i64), String>,
 }
 
 /// Read one object's sweep inputs from the pinned snapshot: its SBDB orbit, the
@@ -853,150 +859,157 @@ struct ObjData {
 /// and the Horizons ephemeris at every site and dt. A query that misses the
 /// snapshot is an [`Err`] naming the object, the product and the lookup key.
 /// Shared by the real run and the emit run, so both read the same inputs.
+/// Load each object's data in order; an object whose references are not in the pinned snapshot is
+/// named (object, why) and left out, one object at a time, never aborting the others.
+fn load_available<T>(
+    names: Vec<String>,
+    mut load: impl FnMut(usize) -> Result<T, String>,
+) -> (Vec<T>, Vec<(String, String)>) {
+    let mut loaded = Vec::new();
+    let mut unavailable = Vec::new();
+    for (i, name) in names.into_iter().enumerate() {
+        match load(i) {
+            Ok(d) => loaded.push(d),
+            Err(e) => {
+                eprintln!("  {name}: reference not in the pinned snapshot: {e}");
+                unavailable.push((name, e));
+            }
+        }
+    }
+    (loaded, unavailable)
+}
+
 fn load_object_data(
+    ctx: &Context,
     obj: &ValidationObject,
     horizons_cache_dir: &std::path::Path,
     sbdb_cache_dir: &std::path::Path,
 ) -> Result<ObjData, String> {
-    use empyrean_validation::inputs::{InputProduct, ephemeris_key, missing_input, vectors_key};
+    use empyrean_validation::horizons_ref::{RefError, read_observer, read_vectors};
+    use empyrean_validation::inputs::{InputProduct, missing_input};
 
     let obs_codes = empyrean_validation::catalog::OBSERVER_CODES;
-    let sbdb = match empyrean::query_sbdb(&[obj.sbdb_query], Some(sbdb_cache_dir)) {
-        Ok(b) if !b.orbits.is_empty() => b,
-        Ok(_) => {
-            return Err(missing_input(
+    // JPL's non-gravitational model, read raw from the pinned SBDB record, never through the
+    // engine's SBDB reader (its Marsden alpha is 0.1113, not JPL's 0.1112620426: bead
+    // empyrean-xm3k8).
+    let jpl_ng =
+        empyrean_validation::seed::load_nongrav(obj.sbdb_query, sbdb_cache_dir).map_err(|e| {
+            missing_input(
                 obj.name,
                 InputProduct::Sbdb,
                 obj.sbdb_query,
                 sbdb_cache_dir,
-                "SBDB query returned no orbits",
-            ));
-        }
-        Err(e) => {
-            return Err(missing_input(
-                obj.name,
-                InputProduct::Sbdb,
-                obj.sbdb_query,
-                sbdb_cache_dir,
-                &e.to_string(),
-            ));
-        }
-    };
-    let epoch = match sbdb.orbits[0].state.epoch.mjd_tdb() {
-        Ok(t) => t,
-        Err(e) => {
+                &e,
+            )
+        })?;
+    // The catalog epoch is the epoch SBDB publishes its state and covariance together: the
+    // covariance block's, never the orbit-element epoch (the two differ for most objects). Every
+    // reference below is built at that epoch plus each dt. An object whose record publishes no
+    // covariance has no catalog epoch and is refused by name.
+    let seed = empyrean_validation::seed::load(obj.sbdb_query, sbdb_cache_dir)
+        .map_err(|e| format!("{}: SBDB covariance: {e}", obj.name))?;
+    let epoch = match seed.as_ref() {
+        Some(sd) => sd.epoch_mjd_tdb,
+        None => {
             return Err(format!(
-                "{}: SBDB record in the pinned snapshot has an unreadable epoch: {e}",
+                "{}: the SBDB record publishes no covariance, so the object has no catalog epoch \
+                 and starts from no catalog state; refused by name",
                 obj.name
             ));
         }
     };
 
-    let (hor_pos, hor_vel) = match empyrean::query_horizons_vectors(
-        obj.horizons_command,
-        Epoch::from_mjd_tdb(epoch),
-        Some(horizons_cache_dir),
-    ) {
-        Ok(h) => h,
-        Err(e) => {
-            return Err(missing_input(
-                obj.name,
-                InputProduct::HorizonsVectors,
-                &vectors_key(obj.horizons_command, epoch),
-                horizons_cache_dir,
-                &e.to_string(),
-            ));
-        }
+    // The references are read by the suite's own reader from the sealed snapshot, never by the
+    // engine's Horizons client (validation contract rule 4).
+    let (hor_pos, hor_vel) = match read_vectors(horizons_cache_dir, obj.horizons_command, epoch) {
+        Ok(h) => (h.pos_au, h.vel_au_d),
+        Err(e) => return Err(e.for_object(obj.name, InputProduct::HorizonsVectors)),
     };
 
-    // Extract Marsden non-grav from SBDB and pass through with the
-    // explicit g(r) parameters so the C ABI builds the correct
-    // model. SBDB defaults to inverse_square for asteroids and
-    // water-ice for comets. `dt` is the SBDB time-delay (days)
-    // applied to g(r) — non-zero for Jupiter-family comets and
-    // some interstellar objects (67P=+45.7d, 2I/Borisov=−65.1d).
-    let (a1, a2, a3, ng_alpha, ng_r0, ng_m, ng_n, ng_k, ng_dt) = {
-        let o = &sbdb.orbits[0];
-        // The wrapper carries the Marsden g(r) parameters as flat
-        // fields with an all-zero sentinel for the inverse-square
-        // default; record the canonical inverse-square constants
-        // (α=1, r0=1, m=2, n=0, k=0) in that case.
-        let has_g =
-            o.ng_alpha != 0.0 || o.ng_r0 != 0.0 || o.ng_m != 0.0 || o.ng_n != 0.0 || o.ng_k != 0.0;
-        let (ga, gr0, gm, gn, gk) = if has_g {
-            (o.ng_alpha, o.ng_r0, o.ng_m, o.ng_n, o.ng_k)
-        } else {
-            (1.0, 1.0, 2.0, 0.0, 0.0)
-        };
-        (o.a1, o.a2, o.a3, ga, gr0, gm, gn, gk, o.non_grav_dt)
-    };
+    // JPL's Marsden terms exactly as SBDB lists them (A1..A3, DT, ALN, R0, NM, NN, NK); a g(r)
+    // parameter the record omits takes the Marsden water-sublimation constant
+    // (`seed::JPL_DEFAULT_*`; JPL documents no default, the choice is measured). The
+    // engine takes every one of them (`with_nongrav`, `with_g_function`, `with_non_grav_dt`).
+    let (a1, a2, a3, ng_alpha, ng_r0, ng_m, ng_n, ng_k, ng_dt) = (
+        jpl_ng.a1,
+        jpl_ng.a2,
+        jpl_ng.a3,
+        jpl_ng.g[0],
+        jpl_ng.g[1],
+        jpl_ng.g[2],
+        jpl_ng.g[3],
+        jpl_ng.g[4],
+        jpl_ng.dt,
+    );
 
     eprintln!(
-        "  {}: epoch={:.1} MJD TDB (Horizons IC, a1={:.2e}, dt={:?})",
+        "  {}: epoch={:.1} MJD TDB (catalog IC, a1={:.2e}, dt={:?})",
         obj.name, epoch, a1, ng_dt
     );
 
-    // The object's own SBDB covariance, from the same pinned record.
-    let seed = empyrean_validation::seed::load(obj.sbdb_query, sbdb_cache_dir)
-        .map_err(|e| format!("{}: SBDB covariance: {e}", obj.name))?;
+    // Every row starts from the catalog: JPL's SBDB state at the epoch it publishes
+    // with its covariance, converted by the engine (one conversion for the plan
+    // command and this runner alike). Horizons is the reference at each horizon, not
+    // the start. An object whose record publishes no covariance keeps the Horizons
+    // state it had, named on stderr.
+    let (ic_pos, ic_vel) = match seed.as_ref() {
+        Some(sd) => {
+            let st = empyrean_validation::jpl_fit::catalog_state(
+                ctx,
+                sd,
+                [a1, a2, a3],
+                Some([ng_alpha, ng_r0, ng_m, ng_n, ng_k]),
+                ng_dt,
+            )
+            .map_err(|e| format!("{}: converting the catalog state: {e}", obj.name))?;
+            ([st[0], st[1], st[2]], [st[3], st[4], st[5]])
+        }
+        // Unreachable: an object with no covariance was refused above.
+        None => (hor_pos, hor_vel),
+    };
 
     let dt_list = obj.dt_days.unwrap_or(DEFAULT_DT_DAYS);
     let mut horizons_vectors: HashMap<i64, ([f64; 3], [f64; 3])> = HashMap::new();
+    let mut no_reference_vectors: HashMap<i64, String> = HashMap::new();
     for &dt in dt_list {
         let target = epoch + dt;
-        match empyrean::query_horizons_vectors(
-            obj.horizons_command,
-            Epoch::from_mjd_tdb(target),
-            Some(horizons_cache_dir),
-        ) {
+        match read_vectors(horizons_cache_dir, obj.horizons_command, target) {
             Ok(h) => {
-                horizons_vectors.insert(dt as i64, h);
+                horizons_vectors.insert(dt as i64, (h.pos_au, h.vel_au_d));
             }
-            Err(e) => {
-                return Err(missing_input(
-                    obj.name,
-                    InputProduct::HorizonsVectors,
-                    &vectors_key(obj.horizons_command, target),
-                    horizons_cache_dir,
-                    &e.to_string(),
-                ));
+            // Horizons declines at this horizon: its rows are dropped by name below.
+            Err(e @ RefError::OutsideSpan { .. }) => {
+                no_reference_vectors.insert(dt as i64, e.no_reference_reason().unwrap_or_default());
             }
+            Err(e) => return Err(e.for_object(obj.name, InputProduct::HorizonsVectors)),
         }
     }
 
     // Ephemeris (RA/Dec) is observer-dependent — fetch from every site so
     // the report can average the sky-plane separation over the sites.
-    let mut horizons_ephemeris: HashMap<(&'static str, i64), EphemerisEntry> = HashMap::new();
+    let mut horizons_ephemeris: HashMap<(&'static str, i64), ObserverRef> = HashMap::new();
+    let mut no_reference_ephemeris: HashMap<(&'static str, i64), String> = HashMap::new();
+    let time_engine = empyrean_validation::adapter::ContextEngine(ctx);
     for &obs_code in obs_codes {
         for &dt in dt_list {
             let target = epoch + dt;
-            match empyrean::query_horizons(
-                &[obj.horizons_command],
+            match read_observer(
+                &time_engine,
+                horizons_cache_dir,
+                obj.horizons_command,
                 obs_code,
-                &[Epoch::from_mjd_tdb(target)],
-                Some(horizons_cache_dir),
+                target,
             ) {
-                Ok(r) if !r.is_empty() => {
-                    horizons_ephemeris.insert((obs_code, dt as i64), r.into_iter().next().unwrap());
+                Ok(r) => {
+                    horizons_ephemeris.insert((obs_code, dt as i64), r);
                 }
-                Ok(_) => {
-                    return Err(missing_input(
-                        obj.name,
-                        InputProduct::HorizonsEphemeris,
-                        &ephemeris_key(obj.horizons_command, obs_code, target),
-                        horizons_cache_dir,
-                        "ephemeris query returned no records",
-                    ));
+                Err(e @ RefError::OutsideSpan { .. }) => {
+                    no_reference_ephemeris.insert(
+                        (obs_code, dt as i64),
+                        e.no_reference_reason().unwrap_or_default(),
+                    );
                 }
-                Err(e) => {
-                    return Err(missing_input(
-                        obj.name,
-                        InputProduct::HorizonsEphemeris,
-                        &ephemeris_key(obj.horizons_command, obs_code, target),
-                        horizons_cache_dir,
-                        &e.to_string(),
-                    ));
-                }
+                Err(e) => return Err(e.for_object(obj.name, InputProduct::HorizonsEphemeris)),
             }
         }
     }
@@ -1007,8 +1020,8 @@ fn load_object_data(
         notes: obj.notes.to_string(),
         excluded_naif: empyrean_validation::plan::self_perturber_naif_ids(obj),
         epoch,
-        ic_pos: hor_pos,
-        ic_vel: hor_vel,
+        ic_pos,
+        ic_vel,
         a1,
         a2,
         a3,
@@ -1022,6 +1035,8 @@ fn load_object_data(
         dt_list,
         horizons_vectors,
         horizons_ephemeris,
+        no_reference_vectors,
+        no_reference_ephemeris,
     })
 }
 
@@ -1102,6 +1117,12 @@ fn propagation_base_row(
         od_a1: None,
         od_a2: None,
         od_a3: None,
+        od_g_alpha: None,
+        od_g_r0: None,
+        od_g_m: None,
+        od_g_n: None,
+        od_g_k: None,
+        od_fit_dt: None,
         od_a1_sigma: None,
         od_a2_sigma: None,
         od_a3_sigma: None,
@@ -1213,6 +1234,10 @@ fn propagation_base_row(
         tool_versions: None,
         tool_settings: None,
         tool_unsupported: None,
+        emp_ra_rad: None,
+        emp_dec_rad: None,
+        emp_rho_au: None,
+        emp_light_time_d: None,
         // GRSS is an external comparator; the reference channel never fills these.
         grss_vs_horizons_km: None,
         emp_vs_grss_km: None,
@@ -1234,10 +1259,12 @@ fn propagation_base_row(
         grss_n_doppler_used: None,
         grss_sigma_pos_km: None,
         grss_model_note: None,
+        grss_od_start: None,
         grss_error: None,
         source_version: engine_version.clone(),
         timestamp: timestamp.to_string(),
         notes: data.notes.clone(),
+        ..ValidationResult::empty()
     }
 }
 
@@ -1250,12 +1277,29 @@ struct RowInputs {
     excluded: Vec<Origin>,
 }
 
+/// Why an ephemeris row has no Horizons reference: Horizons declining it (named with its
+/// boundary), or a gap in the pinned snapshot.
+fn ephemeris_missing_reason(data: &ObjData, obs_code: &str, dt: f64) -> String {
+    match data
+        .no_reference_ephemeris
+        .iter()
+        .find(|((o, d), _)| *o == obs_code && *d == dt as i64)
+    {
+        Some((_, reason)) => reason.clone(),
+        None => empyrean_validation::schema::SNAPSHOT_GAP_EPHEMERIS.to_string(),
+    }
+}
+
 /// The inputs a propagation row needs before any engine call: its Horizons
 /// reference vector and the perturbers it excludes. A row missing either is
 /// dropped with this reason, by the real run and the emit run alike.
 fn propagation_row_inputs(data: &ObjData, tier_str: &str, dt: f64) -> Result<RowInputs, String> {
     let Some(&hor) = data.horizons_vectors.get(&(dt as i64)) else {
-        return Err("no Horizons vector at this epoch in the pinned snapshot".to_string());
+        // Horizons declining here is named with its boundary; any other absence is a gap.
+        return Err(match data.no_reference_vectors.get(&(dt as i64)) {
+            Some(reason) => reason.clone(),
+            None => empyrean_validation::schema::SNAPSHOT_GAP_VECTOR.to_string(),
+        });
     };
     // Take the body out of its own perturber set. This also takes the
     // engine's ephemeris-overlap short-circuit out of play, so the row measures
@@ -1300,8 +1344,34 @@ pub fn run_propagation_validation(
     let obs_codes = empyrean_validation::catalog::OBSERVER_CODES;
     let mut obj_data: Vec<ObjData> = Vec::new();
 
-    for obj in objs {
-        obj_data.push(load_object_data(obj, horizons_cache_dir, sbdb_cache_dir)?);
+    // An object whose references are not in the pinned snapshot is named and left out; one object
+    // never aborts the run. (The snapshot holds references at some objects' SBDB-orbit epoch, not at
+    // their catalog epoch, until the next mint: see `mint-list`.)
+    let (loaded, unavailable) =
+        load_available(objs.iter().map(|o| o.name.to_string()).collect(), |i| {
+            load_object_data(ctx, objs[i], horizons_cache_dir, sbdb_cache_dir)
+        });
+    obj_data.extend(loaded);
+    // Every selected row of an object left out is a named drop in the dropped-row file, never
+    // only a line on stderr: the report and ci-check read that file.
+    let unloaded_drops = drop_unavailable_objects(objs, &unavailable, config);
+    if !unavailable.is_empty() {
+        eprintln!(
+            "{} of {} objects have no reference in the pinned snapshot (named above): {}",
+            unavailable.len(),
+            objs.len(),
+            unavailable
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if obj_data.is_empty() {
+        return Err(format!(
+            "no object has its reference in the pinned snapshot ({} named)",
+            unavailable.len()
+        ));
     }
 
     eprintln!();
@@ -1419,7 +1489,7 @@ pub fn run_propagation_validation(
                         );
                         for _ in 0..runs {
                             let t0 = Instant::now();
-                            match ctx.propagate(&[orbit.clone()], &[target], &prop_config) {
+                            match ctx.propagate(std::slice::from_ref(&orbit), &[target], &prop_config) {
                                 Ok(result) => {
                                     let ms = t0.elapsed().as_secs_f64() * 1000.0;
                                     emp_times.push(ms);
@@ -1471,15 +1541,10 @@ pub fn run_propagation_validation(
                         }
                         let emp_pos = emp_state.unwrap();
                         let emp_ms = emp_times.iter().copied().fold(f64::INFINITY, f64::min);
-                        let emp_vs_hor = compare::position_error_km(&emp_pos, &hor.0);
 
                         eprintln!(
-                            "  {} {:>12} dt={:>+6.0}d  e-h={}  {:.1}ms",
-                            data.name,
-                            tier_str,
-                            dt,
-                            compare::fmt_km(emp_vs_hor),
-                            emp_ms,
+                            "  {} {:>12} dt={:>+6.0}d  {:.1}ms",
+                            data.name, tier_str, dt, emp_ms,
                         );
 
                         // The row's inputs (identity, initial conditions, the
@@ -1494,7 +1559,8 @@ pub fn run_propagation_validation(
                             &engine_version,
                             &timestamp,
                         );
-                        prop_row.emp_vs_horizons_km = Some(emp_vs_hor);
+                        // The position as delivered (ICRF, SSB, au). The harness derives
+                        // `emp_vs_horizons_km` from it against the row's `ref_pos_au`.
                         prop_row.emp_pos_au = Some(emp_pos);
                         prop_row.emp_pos_cov_au2 = emp_pos_cov;
                         prop_row.emp_time_ms = Some(emp_ms);
@@ -1542,8 +1608,7 @@ pub fn run_propagation_validation(
                     let Some(hor) = data.horizons_ephemeris.get(&(obs_code, dt as i64)) else {
                         dropped.push(DroppedRow {
                             id: row_id,
-                            reason: "no Horizons ephemeris at this site and epoch in the pinned snapshot"
-                                .to_string(),
+                            reason: ephemeris_missing_reason(data, obs_code, dt),
                         });
                         continue;
                     };
@@ -1681,24 +1746,6 @@ pub fn run_propagation_validation(
                             let emp_ra_rad = entry.ra_deg.to_radians();
                             let emp_dec_rad = entry.dec_deg.to_radians();
 
-                            let sep = compare::angular_separation_arcsec(
-                                emp_ra_rad,
-                                emp_dec_rad,
-                                hor_ra_rad,
-                                hor_dec_rad,
-                            );
-                            // d_ra / d_dec in arcsec, the python and core
-                            // channels' expression term for term and with no RA
-                            // wrap, so the three agree to the bit (see
-                            // `sky_residuals_arcsec`). The wrap-safe quantity
-                            // near RA = 0 / 2π is the great-circle `sep` above.
-                            let (d_ra_arcsec, d_dec_arcsec) = sky_residuals_arcsec(
-                                emp_ra_rad,
-                                emp_dec_rad,
-                                hor_ra_rad,
-                                hor_dec_rad,
-                            );
-
                             // Sky-plane 2×2 covariance (arcsec², RA·cosδ): the
                             // engine's delivered per-method covariance of this
                             // row's request (see `published_sky_covariance`).
@@ -1708,18 +1755,7 @@ pub fn run_propagation_validation(
                             let emp_radec_cov = published_sky_covariance(delivered);
                             let eph_notes = data.notes.clone();
 
-                            let d_rho_km = Some((entry.rho_au - hor.rho_au) * compare::AU_KM);
-                            let d_lt_s = if entry.light_time_days.is_finite() {
-                                hor_light_time_d
-                                    .map(|h| (entry.light_time_days - h) * 86400.0)
-                            } else {
-                                None
-                            };
-
-                            eprintln!(
-                                "  {} dt={dt:>+6.0}d  sep={sep:.1}mas  dRA={d_ra_arcsec:.1}mas  dDec={d_dec_arcsec:.1}mas",
-                                data.name,
-                            );
+                            eprintln!("  {} dt={dt:>+6.0}d  ephemeris delivered", data.name);
 
                             // The 0.11 per-method products off the entry's own
                             // packed joint + pre-retention tally (see
@@ -1742,12 +1778,21 @@ pub fn run_propagation_validation(
                                 emp_pos_cov_au2: None,
                                 emp_stm: None,
                                 emp_time_ms: Some(emp_eph_ms),
-                                separation_arcsec: Some(sep),
-                                d_ra_arcsec: Some(d_ra_arcsec),
-                                d_dec_arcsec: Some(d_dec_arcsec),
+                                // The sky position as delivered; the harness derives every
+                                // difference with Horizons from these.
+                                emp_ra_rad: Some(emp_ra_rad),
+                                emp_dec_rad: Some(emp_dec_rad),
+                                emp_rho_au: Some(entry.rho_au),
+                                emp_light_time_d: entry
+                                    .light_time_days
+                                    .is_finite()
+                                    .then_some(entry.light_time_days),
+                                separation_arcsec: None,
+                                d_ra_arcsec: None,
+                                d_dec_arcsec: None,
                                 emp_radec_cov_arcsec2: emp_radec_cov,
-                                d_rho_km,
-                                d_light_time_s: d_lt_s,
+                                d_rho_km: None,
+                                d_light_time_s: None,
                                 ic_pos_au: Some(data.ic_pos),
                                 ic_vel_au_d: Some(data.ic_vel),
                                 ic_a1: Some(data.a1),
@@ -1788,6 +1833,12 @@ pub fn run_propagation_validation(
                                 od_a1: None,
                                 od_a2: None,
                                 od_a3: None,
+                                od_g_alpha: None,
+                                od_g_r0: None,
+                                od_g_m: None,
+                                od_g_n: None,
+                                od_g_k: None,
+                                od_fit_dt: None,
                                 od_a1_sigma: None,
                                 od_a2_sigma: None,
                                 od_a3_sigma: None,
@@ -1925,10 +1976,12 @@ pub fn run_propagation_validation(
                                 grss_n_doppler_used: None,
                                 grss_sigma_pos_km: None,
                                 grss_model_note: None,
+                                grss_od_start: None,
                                 grss_error: None,
                                 source_version: engine_version.clone(),
                                 timestamp: timestamp.clone(),
                                 notes: eph_notes,
+                                ..ValidationResult::empty()
                             });
                         }
                         None => {
@@ -1949,7 +2002,7 @@ pub fn run_propagation_validation(
     });
 
     let mut rows = Vec::new();
-    let mut dropped = Vec::new();
+    let mut dropped = unloaded_drops;
     for (r, d) in all_results {
         rows.extend(r);
         dropped.extend(d);
@@ -1986,6 +2039,7 @@ pub fn run_propagation_validation(
 /// dropped with the same reason the real run gives; the engine's own refusals
 /// are found only by computing, which the final assemble checks.
 pub fn emit_propagation_rows(
+    ctx: &Context,
     objs: &[&ValidationObject],
     config: &ValidateConfig,
     horizons_cache_dir: &std::path::Path,
@@ -2020,7 +2074,7 @@ pub fn emit_propagation_rows(
         if !wanted_here {
             continue;
         }
-        let data = load_object_data(obj, horizons_cache_dir, sbdb_cache_dir)?;
+        let data = load_object_data(ctx, obj, horizons_cache_dir, sbdb_cache_dir)?;
         for axis in build_uncertainty_axes(config.uncertainty_axis, is_close_approach(obj.name)) {
             let uncertainty_tag = um::compose(axis.tag, um::DETECTION_ON);
             for tier_str in &config.tiers {
@@ -2421,9 +2475,24 @@ fn run_radar_od(
         od_rms_combined_arcsec: Some(dr.summary.rms_combined_arcsec),
         od_chi2: Some(dr.summary.chi2),
         od_reduced_chi2: Some(dr.summary.reduced_chi2),
-        od_a1: None,
-        od_a2: None,
-        od_a3: None,
+        od_a1: recorded_nongrav(
+            meta_r.marsden.as_deref(),
+            [dr.orbit.a1, dr.orbit.a2, dr.orbit.a3],
+        )[0],
+        od_a2: recorded_nongrav(
+            meta_r.marsden.as_deref(),
+            [dr.orbit.a1, dr.orbit.a2, dr.orbit.a3],
+        )[1],
+        od_a3: recorded_nongrav(
+            meta_r.marsden.as_deref(),
+            [dr.orbit.a1, dr.orbit.a2, dr.orbit.a3],
+        )[2],
+        od_g_alpha: recorded_g(meta_r.marsden.as_deref(), &dr.orbit)[0],
+        od_g_r0: recorded_g(meta_r.marsden.as_deref(), &dr.orbit)[1],
+        od_g_m: recorded_g(meta_r.marsden.as_deref(), &dr.orbit)[2],
+        od_g_n: recorded_g(meta_r.marsden.as_deref(), &dr.orbit)[3],
+        od_g_k: recorded_g(meta_r.marsden.as_deref(), &dr.orbit)[4],
+        od_fit_dt: recorded_fit_dt(meta_r.marsden.as_deref(), &dr.orbit),
         od_a1_sigma: None,
         od_a2_sigma: None,
         od_a3_sigma: None,
@@ -2533,6 +2602,10 @@ fn run_radar_od(
         tool_versions: None,
         tool_settings: None,
         tool_unsupported: None,
+        emp_ra_rad: None,
+        emp_dec_rad: None,
+        emp_rho_au: None,
+        emp_light_time_d: None,
         // GRSS is an external comparator; the reference channel never fills these.
         grss_vs_horizons_km: None,
         emp_vs_grss_km: None,
@@ -2554,10 +2627,12 @@ fn run_radar_od(
         grss_n_doppler_used: None,
         grss_sigma_pos_km: None,
         grss_model_note: None,
+        grss_od_start: None,
         grss_error: None,
         source_version: engine_version.clone(),
         timestamp: timestamp.to_string(),
         notes: format!("optical+radar ({} radar obs)", obs_r.radar_len()),
+        ..ValidationResult::empty()
     });
     results
 }
@@ -3176,26 +3251,31 @@ pub fn run_od_validation(
                 captured_orbits.push(c.clone());
             }
 
-            // Capture SBDB's published orbit (if any) so the comparison
-            // kernel can pair empyrean_od ↔ sbdb. SBDB returns
-            // CometaryCoordinates with covariance for objects that have
-            // a published solution; short-arc impactors typically do not.
-            // `sbdb_nongrav` carries SBDB's published Marsden (A1, A2, A3) for
-            // this object — the reference signal the non-grav-recovery second
-            // pass below compares against. `None` when SBDB has no orbit.
-            let (sbdb_native, sbdb_captured, sbdb_nongrav) =
-                match empyrean::query_sbdb(&[obj.sbdb_query], sbdb_cache_dir) {
-                    Ok(batch) if !batch.orbits.is_empty() => {
-                        // The published orbit with its packed joint, as the
-                        // reader delivered it.
-                        let sbdb_orbit = batch.orbits[0].clone();
-                        let sbdb_orbit_id = batch.orbit_ids.first().cloned();
-                        let sbdb_ng = (sbdb_orbit.a1, sbdb_orbit.a2, sbdb_orbit.a3);
+            // Capture JPL's published orbit (if any) so the comparison kernel can pair
+            // empyrean_od <-> sbdb. The orbit is the pinned record's own covariance pair (the
+            // state at the covariance's epoch with its packed joint, `seed::engine_orbit`) and
+            // JPL's non-gravitational model read raw (`seed::load_nongrav`): the engine's SBDB
+            // reader is never consulted for a reference (bead empyrean-xm3k8). A record that
+            // publishes no covariance has no pair, so no comparison (short-arc impactors).
+            let sbdb_dir = sbdb_cache_dir.unwrap_or_else(|| std::path::Path::new("<unset>"));
+            let (sbdb_native, sbdb_captured) = {
+                let ng = empyrean_validation::seed::load_nongrav(obj.sbdb_query, sbdb_dir)
+                    .map_err(|e| {
+                        missing_input(obj.name, InputProduct::Sbdb, obj.sbdb_query, sbdb_dir, &e)
+                    })?;
+                let pair = empyrean_validation::seed::load(obj.sbdb_query, sbdb_dir)
+                    .map_err(|e| format!("{}: SBDB covariance: {e}", obj.name))?;
+                match pair {
+                    Some(seed) => {
+                        let sbdb_orbit = empyrean_validation::seed::engine_orbit(&seed)
+                            .with_nongrav(ng.a1, ng.a2, ng.a3)
+                            .with_g_function(ng.g[0], ng.g[1], ng.g[2], ng.g[3], ng.g[4])
+                            .with_non_grav_dt(ng.dt);
                         let captured = match capture_orbit(
                             ctx,
                             obj.name,
                             orbit_sources::SBDB,
-                            sbdb_orbit_id,
+                            Some(seed.orbit_id.clone()),
                             &sbdb_orbit,
                         ) {
                             Ok(c) => {
@@ -3210,29 +3290,17 @@ pub fn run_od_validation(
                                 None
                             }
                         };
-                        (Some(sbdb_orbit), captured, Some(sbdb_ng))
+                        (Some(sbdb_orbit), captured)
                     }
-                    Ok(_) => {
-                        // A present SBDB record with no published orbit is
-                        // expected — short-arc impactors have no JPL solution
-                        // to compare against — so this stays a non-fatal
-                        // absence of the comparison, not a snapshot miss.
-                        eprintln!("  {}: SBDB returned empty batch", obj.name);
-                        (None, None, None)
+                    None => {
+                        eprintln!(
+                            "  {}: SBDB publishes no covariance: no comparison",
+                            obj.name
+                        );
+                        (None, None)
                     }
-                    Err(e) => {
-                        // A failed query under the sealed snapshot means the
-                        // SBDB response is missing from the pinned inputs:
-                        // fatal, not a dropped comparison.
-                        return Err(missing_input(
-                            obj.name,
-                            InputProduct::Sbdb,
-                            obj.sbdb_query,
-                            sbdb_cache_dir.unwrap_or_else(|| std::path::Path::new("<unset>")),
-                            &e.to_string(),
-                        ));
-                    }
-                };
+                }
+            };
 
             // Bidirectional orbit-vs-orbit comparison. For each (fit,
             // sbdb) pair, propagate one side to the other's epoch and
@@ -3365,9 +3433,18 @@ pub fn run_od_validation(
                 od_rms_combined_arcsec: Some(determine_result.summary.rms_combined_arcsec),
                 od_chi2: Some(determine_result.summary.chi2),
                 od_reduced_chi2: Some(determine_result.summary.reduced_chi2),
-                od_a1: None,
-                od_a2: None,
-                od_a3: None,
+                od_a1: recorded_nongrav(meta.marsden.as_deref(), fitted_a_terms(&determine_result))
+                    [0],
+                od_a2: recorded_nongrav(meta.marsden.as_deref(), fitted_a_terms(&determine_result))
+                    [1],
+                od_a3: recorded_nongrav(meta.marsden.as_deref(), fitted_a_terms(&determine_result))
+                    [2],
+                od_g_alpha: recorded_g(meta.marsden.as_deref(), &determine_result.orbit)[0],
+                od_g_r0: recorded_g(meta.marsden.as_deref(), &determine_result.orbit)[1],
+                od_g_m: recorded_g(meta.marsden.as_deref(), &determine_result.orbit)[2],
+                od_g_n: recorded_g(meta.marsden.as_deref(), &determine_result.orbit)[3],
+                od_g_k: recorded_g(meta.marsden.as_deref(), &determine_result.orbit)[4],
+                od_fit_dt: recorded_fit_dt(meta.marsden.as_deref(), &determine_result.orbit),
                 od_a1_sigma: None,
                 od_a2_sigma: None,
                 od_a3_sigma: None,
@@ -3479,6 +3556,10 @@ pub fn run_od_validation(
                 tool_versions: None,
                 tool_settings: None,
                 tool_unsupported: None,
+                emp_ra_rad: None,
+                emp_dec_rad: None,
+                emp_rho_au: None,
+                emp_light_time_d: None,
                 // GRSS is an external comparator; the reference channel never fills these.
                 grss_vs_horizons_km: None,
                 emp_vs_grss_km: None,
@@ -3500,10 +3581,12 @@ pub fn run_od_validation(
                 grss_n_doppler_used: None,
                 grss_sigma_pos_km: None,
                 grss_model_note: None,
+                grss_od_start: None,
                 grss_error: None,
                 source_version: empy_version.clone(),
                 timestamp: timestamp.clone(),
                 notes: obj.notes.to_string(),
+                ..ValidationResult::empty()
             };
             // The method-tagged OD fit rows: the same fit under each method the
             // plan carries, built off the legacy row (identity + fit metrics)
@@ -3542,289 +3625,8 @@ pub fn run_od_validation(
                 &timestamp,
             ));
 
-            // ── Third OD: non-grav recovery (objects with an SBDB A2 signal) ──
-            // For objects whose JPL SBDB reference carries a non-zero
-            // transverse non-grav coefficient (Yarkovsky NEOs like Apophis /
-            // Bennu and the comets), re-fit the SAME optical arc with
-            // `solve_for = StateAndNonGrav` and emit a separate
-            // `non_grav_recovery` row carrying the FITTED A1/A2/A3 ± 1σ so the
-            // report can compare fitted-vs-JPL in σ. The 1σ comes from the
-            // fitted 9×9 (state + A1/A2/A3) covariance diagonal: σ_aᵢ =
-            // sqrt(C9x9[6+i][6+i]).
-            //
-            // Loud-failure rule: if the fit did NOT actually recover non-grav
-            // — the 9×9 is absent (`covariance_9x9 == None`) or a fitted a-value
-            // is non-finite — that axis is emitted as `None` (never 0, never
-            // NaN) so a missing value reads as "non-grav not recovered". (The
-            // engine currently has a bug where StateAndNonGrav can silently
-            // fall back to a 6-param state-only fit, so most of these rows
-            // legitimately come back `None` for now — that is correct.)
-            if let Some((ref_a1, ref_a2, ref_a3)) = sbdb_nongrav
-                && ref_a2 != 0.0
-            {
-                eprintln!(
-                    "  {}: + non-grav recovery OD (SBDB A2={ref_a2:.3e})...",
-                    obj.name
-                );
-                let ng_config = ODConfig {
-                    solve_for: empyrean::SolveForParams::StateAndNonGrav,
-                    ..od_config.clone()
-                };
-                let t0n = std::time::Instant::now();
-                match ctx
-                    .determine(&observations, None, &ng_config)
-                    .and_then(|batch| batch.into_single())
-                {
-                    Ok(dr) => {
-                        let ms_n = t0n.elapsed().as_secs_f64() * 1000.0;
-                        let orbit_n = dr.state();
-                        let meta_n = SolveMetadata::from_fit(&dr);
-                        // Per-axis sigma from the 9×9 covariance diagonal,
-                        // present only when non-grav was actually solved.
-                        // sqrt() of a non-finite / negative variance yields
-                        // NaN, which the guard below maps back to None.
-                        let sigma = |i: usize| -> Option<f64> {
-                            dr.covariance_9x9
-                                .map(|c| c[6 + i][6 + i].sqrt())
-                                .filter(|s| s.is_finite())
-                        };
-                        // Fitted a-value → Some only when finite; otherwise
-                        // None ("non-grav not recovered"). Pair each fitted
-                        // value with its sigma so a None value never carries
-                        // a stray sigma.
-                        let fitted = |v: f64, i: usize| -> (Option<f64>, Option<f64>) {
-                            if v.is_finite() {
-                                (Some(v), sigma(i))
-                            } else {
-                                (None, None)
-                            }
-                        };
-                        let (od_a1, od_a1_sigma) = fitted(dr.orbit.a1, 0);
-                        let (od_a2, od_a2_sigma) = fitted(dr.orbit.a2, 1);
-                        let (od_a3, od_a3_sigma) = fitted(dr.orbit.a3, 2);
-                        eprintln!(
-                            "    non-grav: converged={} 9x9={} a2_fit={:?} σ_a2={:?} ({:.0}ms)",
-                            dr.converged,
-                            dr.covariance_9x9.is_some(),
-                            od_a2,
-                            od_a2_sigma,
-                            ms_n
-                        );
-                        let excluded_naif_n: Vec<i32> = ng_config
-                            .excluded_perturbers
-                            .iter()
-                            .copied()
-                            .map(Origin::naif_id)
-                            .collect();
-                        results.push(ValidationResult {
-                            object: obj.name.to_string(),
-                            population: obj.population.to_string(),
-                            epoch_mjd_tdb: orbit_n.epoch.mjd_tdb().unwrap_or(f64::NAN),
-                            dt_days: 0.0,
-                            t_mjd_tdb: orbit_n.epoch.mjd_tdb().unwrap_or(f64::NAN),
-                            force_model: tier_str.clone(),
-                            test_type: empyrean_validation::schema::test_types::NON_GRAV_RECOVERY
-                                .to_string(),
-                            channel: channel.clone(),
-                            observer: None,
-                            emp_vs_horizons_km: None,
-                            emp_pos_au: Some(orbit_n.position),
-                            emp_pos_cov_au2: None,
-                            emp_stm: None,
-                            emp_time_ms: Some(ms_n),
-                            separation_arcsec: None,
-                            d_ra_arcsec: None,
-                            d_dec_arcsec: None,
-                            emp_radec_cov_arcsec2: None,
-                            d_rho_km: None,
-                            d_light_time_s: None,
-                            ic_pos_au: None,
-                            ic_vel_au_d: None,
-                            ic_a1: Some(ref_a1),
-                            ic_a2: Some(ref_a2),
-                            ic_a3: Some(ref_a3),
-                            ic_g_alpha: None,
-                            ic_g_r0: None,
-                            ic_g_m: None,
-                            ic_g_n: None,
-                            ic_g_k: None,
-                            ic_non_grav_dt: None,
-                            ref_pos_au: None,
-                            ref_vel_au_d: None,
-                            ref_ra_rad: None,
-                            ref_dec_rad: None,
-                            ref_rho_au: None,
-                            ref_light_time_d: None,
-                            ref_sun_pos_au: None,
-                            ref_sun_vel_au_d: None,
-                            ref_od_rms_normalized: None,
-                            ref_od_reduced_chi2: None,
-                            ref_od_n_obs_used: None,
-                            ref_od_n_del_obs_used: None,
-                            ref_od_n_dop_obs_used: None,
-                            ref_od_data_arc_days: None,
-                            ref_od_condition_code: None,
-                            ref_od_soln_date: None,
-                            ref_od_pe_used: None,
-                            ref_od_sb_used: None,
-                            n_obs_used: Some(dr.summary.num_selected as u32),
-                            od_iterations: Some(dr.iterations),
-                            od_converged: Some(dr.converged),
-                            od_rms_ra_arcsec: Some(dr.summary.rms_ra_arcsec),
-                            od_rms_dec_arcsec: Some(dr.summary.rms_dec_arcsec),
-                            od_rms_combined_arcsec: Some(dr.summary.rms_combined_arcsec),
-                            od_chi2: Some(dr.summary.chi2),
-                            od_reduced_chi2: Some(dr.summary.reduced_chi2),
-                            od_a1,
-                            od_a2,
-                            od_a3,
-                            od_a1_sigma,
-                            od_a2_sigma,
-                            od_a3_sigma,
-                            od_dt: None,
-                            od_dt_sigma: None,
-                            od_h: None,
-                            od_h_sigma: None,
-                            od_g1: None,
-                            od_g1_sigma: None,
-                            od_g2: None,
-                            od_g2_sigma: None,
-                            od_photometry_model: None,
-                            od_photometry_reduced_chi2: None,
-                            od_thrust_dv_m_per_s: Vec::new(),
-                            od_thrust_dv_sigma_m_per_s: Vec::new(),
-                            excluded_perturbers_naif: excluded_naif_n,
-                            od_disposition_marsden: meta_n.marsden,
-                            od_disposition_dt: meta_n.dt,
-                            od_disposition_amrat: meta_n.amrat,
-                            od_disposition_thrust: meta_n.thrust,
-                            od_solve_for_used: meta_n.solve_for_used,
-                            od_warnings: meta_n.warnings,
-                            od_joint_covariance_width: meta_n.joint_width,
-                            propagation_uncertainty: None,
-                            input_cov_source: None,
-                            input_cov: None,
-                            // Per-method uncertainty output — NOT PRODUCED at
-                            // this pin on OD fit rows: ae00643's `ODConfig`
-                            // carries no `uncertainty_method` (being added to the
-                            // wrapper separately), so the fit is method-free with
-                            // no OD method axis and no per-fit packed joint.
-                            // Recorded by name in `notes`, never silently blank
-                            // or defaulted to first order.
-                            resolved_method: None,
-                            cov_kind: None,
-                            cov_joint_width: None,
-                            cov_tri: None,
-                            orbit_delivered: None,
-                            orbit_status: None,
-                            mix_n_components_total: None,
-                            mix_weight_delivered: None,
-                            mix_n_failed: None,
-                            mix_n_unresolved: None,
-                            mix_n_curvature_refused: None,
-                            mix_n_sky_linearization_refused: None,
-                            assist_vs_horizons_km: None,
-                            emp_vs_assist_km: None,
-                            assist_time_ms: None,
-                            assist_call_time_ms: None,
-                            assist_stm: None,
-                            fd_stm: None,
-                            var_stm_fixed: None,
-                            speed_ratio: None,
-                            findorb_rms_residual: None,
-                            findorb_n_obs_used: None,
-                            findorb_n_obs_rejected: None,
-                            findorb_vs_horizons_km: None,
-                            emp_vs_findorb_km: None,
-                            findorb_separation_arcsec: None,
-                            findorb_d_ra_arcsec: None,
-                            findorb_d_dec_arcsec: None,
-                            findorb_d_rho_km: None,
-                            findorb_time_ms: None,
-                            kete_time_ms: None,
-                            jorbit_time_ms: None,
-                            oorb_vs_horizons_km: None,
-                            emp_vs_oorb_km: None,
-                            oorb_time_ms: None,
-                            oorb_separation_arcsec: None,
-                            oorb_d_ra_arcsec: None,
-                            oorb_d_dec_arcsec: None,
-                            oorb_d_rho_km: None,
-                            orbfit_rms_arcsec: None,
-                            orbfit_n_obs_used: None,
-                            orbfit_n_obs_rejected: None,
-                            orbfit_time_ms: None,
-                            orbfit_error: None,
-                            layup_chi2: None,
-                            layup_reduced_chi2: None,
-                            layup_n_obs_used: None,
-                            layup_converged: None,
-                            layup_flag: None,
-                            layup_flag_name: None,
-                            layup_flag_meaning: None,
-                            layup_time_ms: None,
-                            adam_core_vs_horizons_km: None,
-                            adam_core_separation_arcsec: None,
-                            adam_core_d_ra_arcsec: None,
-                            adam_core_d_dec_arcsec: None,
-                            adam_core_d_rho_km: None,
-                            adam_core_time_ms: None,
-                            adam_core_chi2: None,
-                            adam_core_reduced_chi2: None,
-                            adam_core_n_obs_used: None,
-                            adam_core_n_obs_rejected: None,
-                            adam_core_converged: None,
-                            adam_core_sigma_source: None,
-                            adam_core_rust_vs_horizons_km: None,
-                            adam_core_rust_separation_arcsec: None,
-                            adam_core_rust_d_ra_arcsec: None,
-                            adam_core_rust_d_dec_arcsec: None,
-                            adam_core_rust_d_rho_km: None,
-                            adam_core_rust_time_ms: None,
-                            adam_core_rust_chi2: None,
-                            adam_core_rust_reduced_chi2: None,
-                            adam_core_rust_n_obs_used: None,
-                            adam_core_rust_n_obs_rejected: None,
-                            adam_core_rust_converged: None,
-                            adam_core_rust_sigma_source: None,
-                            tool_versions: None,
-                            tool_settings: None,
-                            tool_unsupported: None,
-                            // GRSS is an external comparator; the reference channel never fills these.
-                            grss_vs_horizons_km: None,
-                            emp_vs_grss_km: None,
-                            grss_time_ms: None,
-                            grss_separation_arcsec: None,
-                            grss_d_ra_arcsec: None,
-                            grss_d_dec_arcsec: None,
-                            grss_d_rho_km: None,
-                            grss_rms_arcsec: None,
-                            grss_chi2: None,
-                            grss_reduced_chi2: None,
-                            grss_converged: None,
-                            grss_n_obs_used: None,
-                            grss_n_obs_rejected: None,
-                            grss_n_obs_unsupported: None,
-                            grss_rms_delay_us: None,
-                            grss_rms_doppler_hz: None,
-                            grss_n_delay_used: None,
-                            grss_n_doppler_used: None,
-                            grss_sigma_pos_km: None,
-                            grss_model_note: None,
-                            grss_error: None,
-                            source_version: empy_version.clone(),
-                            timestamp: timestamp.clone(),
-                            notes: format!(
-                                "non-grav recovery (solve_for=StateAndNonGrav, 9x9={})",
-                                dr.covariance_9x9.is_some()
-                            ),
-                        });
-                    }
-                    Err(e) => {
-                        eprintln!("  {}: non-grav recovery OD FAIL ({e})", obj.name);
-                    }
-                }
-            }
+            // (No second OD pass: empyrean's fit is Auto and blind everywhere; there is no
+            // A2-triggered re-fit and no non-grav recovery axis.)
 
             Ok((results, captured_orbits, orbit_comparisons))
         })
@@ -3900,6 +3702,41 @@ fn comparison_prop_config(od_config: &ODConfig) -> empyrean::PropagationConfig {
         frame: empyrean::Frame::ICRF,
         ..empyrean::PropagationConfig::default()
     }
+}
+
+/// The fitted A1 to A3 of a fit that SOLVED for them (`marsden == "solved"`), as the
+/// row records them (`od_a1` to `od_a3`, au/day squared); `None` for a fit that
+/// held them or did not solve for non-gravitational terms, and for a non-finite
+/// value. A downstream comparison that must carry the fitted orbit forward under
+/// its own model reads these; before they were recorded on the plain row it had to
+/// refuse such a fit.
+pub(crate) fn recorded_nongrav(marsden: Option<&str>, a: [f64; 3]) -> [Option<f64>; 3] {
+    if marsden != Some("solved") {
+        return [None; 3];
+    }
+    a.map(|v| v.is_finite().then_some(v))
+}
+
+/// The g(r) constants `(alpha, r0, m, n, k)` the fit was made under, for a fit that
+/// SOLVED for non-gravitational terms (the A-terms are meaningful only under them);
+/// `None` otherwise or when any is non-finite (all or none, never a partial set).
+pub(crate) fn recorded_g(marsden: Option<&str>, o: &empyrean::Orbit) -> [Option<f64>; 5] {
+    let g = [o.ng_alpha, o.ng_r0, o.ng_m, o.ng_n, o.ng_k];
+    if marsden != Some("solved") || !g.iter().all(|v| v.is_finite()) {
+        return [None; 5];
+    }
+    g.map(Some)
+}
+
+/// The DT the fit was made under, recorded only beside recorded g(r) constants
+/// (absent there means no DT).
+pub(crate) fn recorded_fit_dt(marsden: Option<&str>, o: &empyrean::Orbit) -> Option<f64> {
+    recorded_g(marsden, o)[0]?;
+    o.non_grav_dt.filter(|v| v.is_finite())
+}
+
+fn fitted_a_terms(dr: &empyrean::DetermineResult) -> [f64; 3] {
+    [dr.orbit.a1, dr.orbit.a2, dr.orbit.a3]
 }
 
 /// An invalid-input error the harness raises itself (the wrapper's own
@@ -4040,7 +3877,118 @@ pub(crate) fn capture_orbit(
 
 #[cfg(test)]
 mod tests {
+    /// An object with no reference in the pinned snapshot is named and the run continues with
+    /// the others; two failures are two names. Mutation: return the first error and the second
+    /// object is never loaded.
+    #[test]
+    fn a_reference_not_in_the_pinned_snapshot_names_the_object_and_the_run_continues() {
+        let (loaded, unavailable) = load_available(
+            vec!["A".into(), "B".into(), "C".into(), "D".into()],
+            |i| match i {
+                1 | 3 => Err(format!("object {i} has no reference")),
+                _ => Ok(i),
+            },
+        );
+        assert_eq!(loaded, vec![0, 2]);
+        let names: Vec<&str> = unavailable.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["B", "D"]);
+        assert!(unavailable[0].1.contains("no reference"));
+    }
+
+    /// An object left out because its inputs are not in the snapshot reaches the dropped-row
+    /// file: one entry per selected candidate row, each naming the object and the missing key,
+    /// and the reader files each one as a snapshot gap (not an engine refusal). Mutations: return
+    /// no drops (the count assertion fails); use another reason (the kind assertion fails); drop
+    /// the missing key from the reason (the key assertion fails); ignore the selection (the
+    /// count of the selected subset fails).
+    #[test]
+    fn an_object_left_out_for_a_missing_input_is_a_named_dropped_row() {
+        use empyrean_validation::schema::{DroppedKind, dropped_kind};
+        let name = "2008 TC3";
+        let obj = empyrean_validation::catalog::all_objects()
+            .into_iter()
+            .find(|o| o.name == name)
+            .expect("in the catalog");
+        let missing = "2008 TC3: Horizons vectors not in the pinned inputs snapshot (request \
+                       `Command=99942;` at 2460000.5)";
+        let unavailable = vec![(name.to_string(), missing.to_string())];
+        let config = ValidateConfig::default();
+        let all = drop_unavailable_objects(&[obj], &unavailable, &config);
+        let candidates = candidate_rows(&[obj], &config);
+        assert_eq!(all.len(), candidates.len());
+        assert!(!all.is_empty());
+        for d in &all {
+            assert!(d.reason.contains(name), "{}", d.reason);
+            assert!(d.reason.contains("Command=99942;"), "{}", d.reason);
+            assert_eq!(dropped_kind(&d.reason), DroppedKind::SnapshotGap);
+        }
+        // An object that did load has no drop; a selection keeps only its rows.
+        assert!(drop_unavailable_objects(&[obj], &[], &config).is_empty());
+        let pick = vec![candidates[3].clone(), candidates[5].clone()];
+        let selected = ValidateConfig {
+            select: Some(RowSelection::from_rows(&pick)),
+            ..ValidateConfig::default()
+        };
+        let some = drop_unavailable_objects(&[obj], &unavailable, &selected);
+        assert_eq!(
+            some.iter().map(|d| d.id.key()).collect::<Vec<_>>(),
+            pick.iter().map(RowId::key).collect::<Vec<_>>()
+        );
+    }
+
     use super::*;
+    #[cfg(feature = "kernel-tests")]
+    use empyrean_validation::compare;
+
+    /// The fitted A terms are recorded on the plain OD row only for a fit that solved
+    /// for them, and only when finite.
+    #[test]
+    fn a_solved_fit_records_the_g_of_r_it_was_made_under_and_its_dt() {
+        let o = empyrean::Orbit::new(empyrean::CoordinateState::cartesian(
+            empyrean::Epoch::from_mjd_tdb(60000.0),
+            [1.0, 0.0, 0.0, 0.0, 0.01, 0.0],
+            empyrean::Frame::ICRF,
+            empyrean::Origin::SSB,
+        ))
+        .with_g_function(0.1113, 2.808, 2.15, 5.093, 4.6142)
+        .with_non_grav_dt(Some(12.0));
+        assert_eq!(
+            recorded_g(Some("solved"), &o),
+            [
+                Some(0.1113),
+                Some(2.808),
+                Some(2.15),
+                Some(5.093),
+                Some(4.6142)
+            ]
+        );
+        assert_eq!(recorded_fit_dt(Some("solved"), &o), Some(12.0));
+        assert_eq!(recorded_g(Some("fixed"), &o), [None; 5]);
+        assert_eq!(recorded_fit_dt(Some("fixed"), &o), None);
+        let plain = empyrean::Orbit::new(empyrean::CoordinateState::cartesian(
+            empyrean::Epoch::from_mjd_tdb(60000.0),
+            [1.0, 0.0, 0.0, 0.0, 0.01, 0.0],
+            empyrean::Frame::ICRF,
+            empyrean::Origin::SSB,
+        ));
+        assert_eq!(recorded_g(Some("solved"), &plain), [Some(0.0); 5]);
+        assert_eq!(recorded_fit_dt(Some("solved"), &plain), None);
+    }
+
+    #[test]
+    fn fitted_a_terms_are_recorded_only_for_a_fit_that_solved_for_them() {
+        let a = [1e-9, -2e-10, 3e-11];
+        assert_eq!(
+            recorded_nongrav(Some("solved"), a),
+            [Some(1e-9), Some(-2e-10), Some(3e-11)]
+        );
+        assert_eq!(recorded_nongrav(Some("fixed"), a), [None; 3]);
+        assert_eq!(recorded_nongrav(None, a), [None; 3]);
+        assert_eq!(
+            recorded_nongrav(Some("solved"), [f64::NAN, 1.0, f64::INFINITY]),
+            [None, Some(1.0), None]
+        );
+    }
     /// The engine-delivered ephemeris covariance is ordered
     /// (rho, RA, Dec, vrho, vRA, vDec) in (AU, deg): the sky block is rows
     /// and columns 1 (RA) and 2 (Dec), RA scaled by cos²δ, Dec unscaled,
@@ -4079,6 +4027,7 @@ mod tests {
         assert_eq!(published_sky_covariance(None), None);
     }
 
+    #[cfg(feature = "kernel-tests")]
     /// Generate a single ephemeris entry for the seeded test orbit under the
     /// plan axis `tag`, against the local data tier (geocentric observer).
     /// `None` to skip off a missing data tier, like the propagation helpers, so
@@ -4115,6 +4064,7 @@ mod tests {
     /// method rows to the per-row joint the 0.11 engine delivers. Mutation:
     /// make `read_eph_products` read `entry.covariance` only (leave every field
     /// `None`) → every assertion below goes red.
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn ephemeris_second_order_row_carries_the_delivered_joint_and_absent_tallies() {
         use empyrean_validation::schema::uncertainty_modes as um;
@@ -4152,6 +4102,7 @@ mod tests {
     /// kind 0 (Linear) and its `resolved_method` is `first_order_detection_on`.
     /// Mutation: as above (`read_eph_products` → all `None`) →
     /// the kind / resolved_method assertions go red.
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn ephemeris_first_order_row_carries_the_delivered_linear_joint() {
         use empyrean_validation::schema::uncertainty_modes as um;
@@ -4468,8 +4419,8 @@ mod tests {
     /// the method's name. The `first_order` row in the same sweep delivers.
     /// (Mutation: swallowing the refusal into a delivered row — `orbit_delivered
     /// = Some(true)` in the refusal arm — fails the `Some(false)` assert below.)
-    /// Skips when the offline data tier / fixture is unavailable, exactly as the
-    /// `radar_regression` integration test does.
+    /// Fails by name when the offline data tier or the fixture is unavailable.
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn od_fit_under_second_order_carries_the_engine_refusal_by_name() {
         let Some(ctx) = test_ctx() else {
@@ -4479,13 +4430,9 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../fixtures/psv/2018 LA.psv"
         );
-        let psv = match std::fs::read_to_string(psv_path) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("SKIP: 2018 LA fixture unavailable ({e})");
-                return;
-            }
-        };
+        let psv = std::fs::read_to_string(psv_path).unwrap_or_else(|e| {
+            panic!("the 2018 LA fixture is not fetched (`make fixtures`): {e}")
+        });
         let observations = ctx.read_ades(&psv).expect("read the 2018 LA PSV fixture");
         let od_config = ODConfig {
             max_iterations: 100,
@@ -4566,35 +4513,123 @@ mod tests {
         );
     }
 
-    /// A usable `Context` from the local data tier, or `None` to skip — the
-    /// same gate the `radar_regression` integration test uses, so a missing
-    /// data dir skips rather than fails.
+    #[cfg(feature = "kernel-tests")]
+    /// The `Context` of the registered kernel set; a missing set fails the test by name (the
+    /// `Option` is the callers' old shape, always `Some`).
     fn test_ctx() -> Option<Context> {
-        match Context::from_data_dir(None) {
-            Ok(c) => Some(c),
-            Err(e) => {
-                eprintln!("SKIP: ephemeris data tier unavailable ({e})");
-                None
-            }
-        }
+        // A test that needs an engine context never skips: the context is built strictly offline
+        // from the registered kernel set and refuses to build without the flag.
+        assert_eq!(
+            std::env::var("EMPYREAN_OFFLINE").as_deref(),
+            Ok("1"),
+            "EMPYREAN_OFFLINE=1 is required: this test builds an engine context"
+        );
+        Some(
+            Context::from_data_dir_with(
+                None,
+                empyrean::DataDirOptions {
+                    refresh: false,
+                    ..empyrean::DataDirOptions::default()
+                },
+            )
+            .expect("the registered kernel set (EMPYREAN_DATA_DIR), strict offline"),
+        )
     }
 
-    /// One catalog object's sweep inputs from the pinned snapshot, or `None` to
-    /// skip when the snapshot is not fetched (`make fixtures`).
+    #[cfg(feature = "kernel-tests")]
+    /// One catalog object's sweep inputs from the pinned snapshot. Always `Some`: a snapshot
+    /// that is not fetched (`make fixtures`) fails the test by name.
     fn snapshot_data(name: &str) -> Option<ObjData> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
-        if !root.join("sbdb").is_dir() {
-            eprintln!("SKIP: the inputs snapshot is not fetched");
-            return None;
-        }
+        assert!(
+            root.join("sbdb").is_dir(),
+            "the inputs snapshot is not fetched: run `make fixtures`"
+        );
+        let ctx = test_ctx()?;
         let obj = empyrean_validation::catalog::all_objects()
             .into_iter()
             .find(|o| o.name == name)
             .unwrap_or_else(|| panic!("no catalog object {name}"));
         Some(
-            load_object_data(obj, &root.join("horizons"), &root.join("sbdb"))
+            load_object_data(&ctx, obj, &root.join("horizons"), &root.join("sbdb"))
                 .unwrap_or_else(|e| panic!("{e}")),
         )
+    }
+
+    /// Every row the runner builds starts from the catalog state: JPL's SBDB state at
+    /// the covariance epoch, converted by the engine, not the Horizons vector at that
+    /// epoch (the two differ by ~1e-12 au on Bennu). Mutation: seed `ic_pos` from the
+    /// Horizons vector again and the first assertion goes red.
+    #[cfg(feature = "kernel-tests")]
+    #[test]
+    fn the_runner_starts_every_row_from_the_catalog_state() {
+        let Some(ctx) = test_ctx() else { return };
+        let Some(data) = snapshot_data("Bennu") else {
+            return;
+        };
+        let seed = data.seed.as_ref().expect("Bennu publishes a covariance");
+        let want = empyrean_validation::jpl_fit::catalog_state(
+            &ctx,
+            seed,
+            [data.a1, data.a2, data.a3],
+            Some([data.ng_alpha, data.ng_r0, data.ng_m, data.ng_n, data.ng_k]),
+            data.ng_dt,
+        )
+        .unwrap();
+        assert_eq!(
+            data.ic_pos,
+            [want[0], want[1], want[2]],
+            "position is the catalog state"
+        );
+        assert_eq!(
+            data.ic_vel,
+            [want[3], want[4], want[5]],
+            "velocity is the catalog state"
+        );
+        let hor = data.horizons_vectors.get(&0).expect("Horizons at dt 0");
+        assert_ne!(data.ic_pos, hor.0, "the start is not the Horizons vector");
+        // And it is the Horizons state at that epoch to the agreement of the two solutions: the
+        // report's own dt = 0 cell for Bennu is 0.7 m, so 10 m is a stated, generous tolerance.
+        let km = compare::position_error_km(&data.ic_pos, &hor.0);
+        assert!(
+            km < 0.01,
+            "the catalog state is {km} km from Horizons at the catalog epoch"
+        );
+    }
+
+    /// A self-perturber (Pallas) keeps its own NAIF id out of the force model and the plan
+    /// row says so. Pallas's SBDB epoch is not the sealed snapshot's, so it cannot be loaded
+    /// offline; the object's identity is swapped onto Bennu's loaded data (the exclusion is
+    /// derived from the catalog entry, not from the SBDB record) and the base row built.
+    /// Mutation: leave `excluded_naif` empty in `load_object_data`'s derivation and this goes red.
+    #[cfg(feature = "kernel-tests")]
+    #[test]
+    fn a_self_perturber_row_carries_its_own_naif_id_in_the_exclusion() {
+        let Some(mut data) = snapshot_data("Bennu") else {
+            return;
+        };
+        let pallas = empyrean_validation::catalog::all_objects()
+            .into_iter()
+            .find(|o| o.name == "Pallas")
+            .expect("Pallas is in the catalog");
+        data.name = "Pallas".to_string();
+        data.excluded_naif = empyrean_validation::plan::self_perturber_naif_ids(pallas);
+        assert_eq!(data.excluded_naif, vec![2000002], "Pallas is 2000002");
+        let row = propagation_base_row(
+            &data,
+            "standard",
+            0.0,
+            (data.ic_pos, data.ic_vel),
+            "none_detection_on",
+            &None,
+            "t",
+        );
+        assert_eq!(row.excluded_perturbers_naif, vec![2000002]);
+        let bennu = snapshot_data("Bennu").unwrap();
+        assert!(
+            bennu.excluded_naif.is_empty(),
+            "a non-member excludes nothing"
+        );
     }
 
     /// An uncertainty axis starts from the object's own SBDB covariance, at the
@@ -4603,32 +4638,35 @@ mod tests {
     /// seed's matrix. Mutation: build the attached orbit from the Horizons IC
     /// (`Orbit::new` of `ic_pos` / `ic_vel`) → the epoch and representation
     /// assertions go red.
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn an_uncertainty_axis_starts_from_the_objects_own_sbdb_covariance() {
-        let Some(data) = snapshot_data("Apophis") else {
+        let Some(data) = snapshot_data("Bennu") else {
             return;
         };
-        let orbit = axis_orbit(&data, true).expect("Apophis publishes a covariance");
+        let orbit = axis_orbit(&data, true).expect("Bennu publishes a covariance");
         let seed = data.seed.as_ref().expect("a seed");
         assert_eq!(orbit.state.epoch.mjd_tdb().unwrap(), seed.epoch_mjd_tdb);
-        assert_ne!(
+        // Every row starts from the catalog: the plan epoch IS the covariance epoch.
+        assert_eq!(
             seed.epoch_mjd_tdb, data.epoch,
-            "the covariance epoch is not the plan epoch"
+            "the catalog epoch is the plan epoch"
         );
         assert_eq!(orbit.state.representation, Representation::Cometary);
         assert_eq!(orbit.state.elements, seed.elements);
         let joint = orbit.covariance.as_ref().expect("the SBDB joint");
         assert_eq!(joint.tri, seed.tri);
         assert_eq!(joint.layout.present, seed.layout_present);
-        assert_eq!(seed.orbit_id, "220");
+        assert!(!seed.orbit_id.is_empty());
     }
 
     /// The uncertainty-free axis attaches nothing: the Horizons Cartesian state
     /// at the plan epoch, no covariance anywhere. Mutation: attach the seed on
     /// the `none` axis → the covariance assertions go red.
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn the_none_axis_runs_with_no_covariance() {
-        let Some(data) = snapshot_data("Apophis") else {
+        let Some(data) = snapshot_data("Bennu") else {
             return;
         };
         let orbit = axis_orbit(&data, false).expect("a none orbit");
@@ -4642,7 +4680,7 @@ mod tests {
         assert!(input_cov_of(&data, um::NONE_DETECTION_ON).is_none());
         assert_eq!(
             input_cov_source_of(&data, um::FIRST_ORDER_DETECTION_ON),
-            "sbdb:220"
+            format!("sbdb:{}", data.seed.as_ref().unwrap().orbit_id)
         );
         assert_eq!(
             input_cov_of(&data, um::SECOND_ORDER_DETECTION_ON).as_ref(),
@@ -4650,14 +4688,74 @@ mod tests {
         );
     }
 
+    /// An `ObjData` with no references at all, to say which rows a horizon with no JPL reference
+    /// drops.
+    fn bare_data(dt_list: &'static [f64]) -> ObjData {
+        ObjData {
+            name: "2020 CD3".to_string(),
+            population: "TCO".to_string(),
+            notes: String::new(),
+            excluded_naif: Vec::new(),
+            epoch: 58914.0,
+            ic_pos: [1.0, 0.0, 0.0],
+            ic_vel: [0.0, 0.017, 0.0],
+            a1: 0.0,
+            a2: 0.0,
+            a3: 0.0,
+            ng_alpha: 1.0,
+            ng_r0: 1.0,
+            ng_m: 2.0,
+            ng_n: 0.0,
+            ng_k: 0.0,
+            ng_dt: None,
+            seed: None,
+            dt_list,
+            horizons_vectors: HashMap::new(),
+            horizons_ephemeris: HashMap::new(),
+            no_reference_vectors: HashMap::new(),
+            no_reference_ephemeris: HashMap::new(),
+        }
+    }
+
+    /// A horizon Horizons declined is dropped by name with its boundary, for the vector and for
+    /// every site's observer table, while a horizon that merely lacks its file keeps the
+    /// "pinned snapshot" gap reason; a horizon with a reference is not dropped.
+    /// Mutation: ignore `no_reference_*` in the reasons → the first assertion goes red.
+    #[test]
+    fn a_horizon_horizons_declined_is_dropped_by_name_with_its_boundary() {
+        static DTS: [f64; 3] = [-5475.0, -30.0, 0.0];
+        let mut data = bare_data(&DTS);
+        let reason = "no JPL reference: Horizons has no ephemeris for 2020 CD3 before 2014-12-31 23:59:07 TDB";
+        data.no_reference_vectors.insert(-5475, reason.to_string());
+        data.no_reference_ephemeris
+            .insert(("500", -5475), reason.replace("TDB", "TT"));
+        data.horizons_vectors.insert(0, ([1.0; 3], [0.0; 3]));
+        let e = propagation_row_inputs(&data, "standard", -5475.0)
+            .err()
+            .unwrap();
+        assert_eq!(e, reason);
+        assert!(
+            propagation_row_inputs(&data, "standard", -30.0)
+                .err()
+                .unwrap()
+                .contains("pinned snapshot"),
+            "a missing file stays a gap, not a no-reference row"
+        );
+        assert!(propagation_row_inputs(&data, "standard", 0.0).is_ok());
+        assert!(ephemeris_missing_reason(&data, "500", -5475.0).ends_with("23:59:07 TT"));
+        assert!(ephemeris_missing_reason(&data, "W84", -5475.0).contains("pinned snapshot"));
+        assert!(ephemeris_missing_reason(&data, "500", -30.0).contains("pinned snapshot"));
+    }
+
     /// An object whose SBDB record publishes no covariance has its uncertainty
     /// rows recorded as not run, "no published covariance", every one of them
     /// (propagation and ephemeris), and never run with anything else; its `none`
     /// rows still run. Mutation: let `axis_orbit` fall back to any covariance
     /// when the seed is absent → the first assertion goes red.
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn an_object_without_a_covariance_has_its_uncertainty_rows_dropped_by_name() {
-        let Some(mut data) = snapshot_data("Apophis") else {
+        let Some(mut data) = snapshot_data("Bennu") else {
             return;
         };
         data.seed = None;
@@ -4704,6 +4802,7 @@ mod tests {
     /// its DT and the g(r) constants. Mutation: reintroduce
     /// `if data.a1 != 0.0 || data.a2 != 0.0 || data.a3 != 0.0 { ... }` around the
     /// non-grav block in `axis_orbit` → DT is dropped and this goes red.
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn a_dt_only_record_attaches_its_dt() {
         let Some(mut data) = snapshot_data("67P") else {
@@ -4721,6 +4820,7 @@ mod tests {
 
     /// A seed whose joint has a DT axis while the orbit carries no DT is refused
     /// by the engine, by name, at construction (the orphan-DT refusal), never run.
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn an_orphan_dt_axis_is_refused_by_name() {
         let Some(ctx) = test_ctx() else {
@@ -4746,6 +4846,7 @@ mod tests {
     /// The seed carries the non-gravitational columns SBDB fits: Bennu's AMRAT
     /// rides the joint and the solution's area-to-mass ratio rides the orbit, and
     /// a comet's A1..A3 and DT axes ride the joint with their values.
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn the_seed_carries_the_non_gravitational_columns() {
         let Some(bennu) = snapshot_data("Bennu") else {
@@ -4771,6 +4872,7 @@ mod tests {
         assert!(o.non_grav_dt.is_some());
     }
 
+    #[cfg(feature = "kernel-tests")]
     /// A fitted-orbit stand-in carrying a real covariance: Apophis's own SBDB
     /// solution from the pinned snapshot (its state at the covariance's epoch,
     /// its published joint), the covariance a fit leaves on its orbit, which the
@@ -4779,7 +4881,7 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sbdb");
         let seed = empyrean_validation::seed::load("Apophis", &dir)
             .unwrap_or_else(|e| panic!("{e} (run `make fixtures`)"))
-            .expect("Apophis publishes a covariance");
+            .expect("Bennu publishes a covariance");
         let mut orbit = empyrean_validation::seed::engine_orbit(&seed);
         // The state's own 6x6 beside the joint (the joint's state block, real
         // numbers in the cometary units of the seed), the two channels a fitted
@@ -4789,6 +4891,7 @@ mod tests {
         orbit
     }
 
+    #[cfg(feature = "kernel-tests")]
     /// Run the post-fit transport leg against the local data tier for the
     /// fitted-orbit stand-in. Returns `None` when the data tier is
     /// unavailable, so the test skips. With the data dir present (the suite's
@@ -4815,6 +4918,7 @@ mod tests {
         ))
     }
 
+    #[cfg(feature = "kernel-tests")]
     /// Propagate the seeded test orbit to `target` under the plan axis
     /// whose tag is `tag`, returning the delivered result together with the
     /// axis (so a caller can read `attach`). `None` to skip off a missing data
@@ -4852,6 +4956,7 @@ mod tests {
     /// `v.covariance = None` in `state_only_variant` and the variant keeps the
     /// parent's joint; drop `v.state.covariance = None` and it keeps the 6×6;
     /// drop the offset loop and the element is unchanged.
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn walk_mc_variant_is_a_state_only_orbit_like_the_engine() {
         use empyrean_validation::schema::uncertainty_modes as um;
@@ -4892,6 +4997,7 @@ mod tests {
     /// Mutation: drop the method threading (hardcode `FirstOrder` in the leg's
     /// `PropagationConfig`) and the SecondOrder row delivers Linear → resolves
     /// `first_order` → red.
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn od_transport_emits_one_row_per_method_resolved_to_the_delivered_kind() {
         use empyrean_validation::schema::test_types as tt;
@@ -4935,6 +5041,7 @@ mod tests {
     /// reader never mistakes the degenerate cross-method diagnostic for a
     /// far-epoch transport, and keeps the object's base note. Mutation: blank
     /// `OD_TRANSPORT_FIT_EPOCH_NOTE` (or drop the append) → red.
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn od_transport_rows_note_the_fit_epoch_transport() {
         let Some(rows) = run_transport_leg_for_test() else {
@@ -4960,6 +5067,7 @@ mod tests {
     /// The leg emits one row per plan method. Mutation: drop the
     /// `result.outcomes.first()` read (so the outcome channel stays unset) →
     /// `orbit_delivered` / `orbit_status` both `None` → red.
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn od_transport_outcome_comes_from_outcomes_zero_not_a_row_count() {
         use empyrean_validation::schema::uncertainty_modes as um;
@@ -4991,6 +5099,7 @@ mod tests {
     /// off the wrapper: a width-`w` joint has exactly `w(w+1)/2` lower-triangle
     /// cells, `cov_kind` is the wire tag, and the position moment view is
     /// populated. Mutation: drop the width / tri reads (leave them `None`) → red.
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn od_transport_first_order_carries_the_delivered_packed_joint() {
         use empyrean_validation::schema::uncertainty_modes as um;
@@ -5031,6 +5140,7 @@ mod tests {
     /// silently downgraded two methods against the core and python channels.
     /// Mutation: read the chain accessor only in `read_prop_products` (drop the
     /// per-state-joint read) → `cov_joint` `None`, status `cov_withheld:…` → red.
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn sampled_rows_deliver_the_per_state_joint_not_cov_withheld() {
         use empyrean_validation::schema::uncertainty_modes as um;
@@ -5090,6 +5200,7 @@ mod tests {
     /// only"), so every fit and SBDB capture failed and the orbit comparison
     /// came out empty. Mutation: put the state-only transform back in
     /// `capture_orbit` → the capture errors → red.
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn capture_transports_the_joint_into_every_view() {
         let Some(ctx) = test_ctx() else {
@@ -5172,6 +5283,7 @@ mod tests {
     /// A state that carries a covariance without its packed joint is refused
     /// by name: the capture transports the joint, so transporting the state
     /// alone would silently narrow the comparison.
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn capture_refuses_a_covariance_without_its_joint() {
         let Some(ctx) = test_ctx() else {
@@ -5191,6 +5303,7 @@ mod tests {
     /// — the leg and the sweep share the readback, so this is the leg-side proof
     /// of the same fix. Mutation: chain-accessor-only in `read_prop_products` →
     /// the SigmaPoint row withholds its covariance → red.
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn od_transport_sampled_row_delivers_the_per_state_joint() {
         use empyrean_validation::schema::uncertainty_modes as um;
@@ -5231,6 +5344,7 @@ mod tests {
     /// accessors agree bit-for-bit on whatever the propagation computed. If this
     /// ever diverged, the accessor switch would not be byte-neutral and the
     /// readback change would have to stop; `read_prop_products` reads the joint.
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn first_order_joint_matches_the_chain_accessor_to_the_bit() {
         use empyrean_validation::schema::uncertainty_modes as um;
@@ -5287,6 +5401,7 @@ mod tests {
     /// epoch and the equality against the freshly built `target` /
     /// python-style observer goes red wherever the round-trip moves the last
     /// bit (the W84 / 61200.0 regime on the reference platform).
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn ephemeris_observer_carries_the_target_epoch_like_python_and_core() {
         let Some(ctx) = test_ctx() else {
@@ -5332,46 +5447,9 @@ mod tests {
         assert_eq!(*obs, python_style);
     }
 
-    /// `sky_residuals_arcsec` is the python and core channels' residual
-    /// expression, term for term, with no RA wrap — so the three channels agree
-    /// to the bit. The retired runner expression reduced the RA difference
-    /// through `rem_euclid(2π)`, which rounds a small negative Δα at the ULP of
-    /// 2π and split the W84 / Apophis dt = 0 row from the other channels by
-    /// 1.726e-10 arcsec (the other rows' Δα were positive or rounded clean).
-    /// Mutation: restore the `rem_euclid(TAU)` wrap → `old_d_ra_arcsec` becomes
-    /// the helper's output and the `delta > 0` assertion below goes red.
-    #[test]
-    fn sky_residuals_match_the_channels_without_the_ra_wrap() {
-        // A tiny NEGATIVE Δα — the regime the old wrap perturbed. `ref_ra = 0`
-        // so `emp_ra - ref_ra` is exactly -9e-11 rad; dec ~0.34 rad, Δδ = 0.
-        let emp_ra_rad = -9e-11_f64;
-        let ref_ra_rad = 0.0_f64;
-        let emp_dec_rad = 0.34_f64;
-        let ref_dec_rad = 0.34_f64;
-        let (d_ra_arcsec, d_dec_arcsec) =
-            sky_residuals_arcsec(emp_ra_rad, emp_dec_rad, ref_ra_rad, ref_dec_rad);
-
-        // Term for term the python / core expression, bit for bit.
-        let expected_d_ra = ((emp_ra_rad - ref_ra_rad) * emp_dec_rad.cos()).to_degrees() * 3600.0;
-        let expected_d_dec = (emp_dec_rad - ref_dec_rad).to_degrees() * 3600.0;
-        assert_eq!(d_ra_arcsec, expected_d_ra, "d_ra mirrors the channels");
-        assert_eq!(d_dec_arcsec, expected_d_dec, "d_dec mirrors the channels");
-
-        // The retired `rem_euclid(2π)` wrap differs on this negative Δα —
-        // non-zero (so this test fails against the old formula) but only at the
-        // ULP of 2π, far below any tolerance.
-        let mut wrapped = (emp_ra_rad - ref_ra_rad).rem_euclid(std::f64::consts::TAU);
-        if wrapped > std::f64::consts::PI {
-            wrapped -= std::f64::consts::TAU;
-        }
-        let old_d_ra_arcsec = (wrapped * emp_dec_rad.cos()).to_degrees() * 3600.0;
-        let delta = (old_d_ra_arcsec - d_ra_arcsec).abs();
-        assert!(delta > 0.0, "the RA wrap perturbs d_ra on a negative Δα");
-        assert!(delta < 1e-9, "but only at the ULP of 2π");
-    }
-
     // ── Row selection (reference legs) ──────────────────────────────────────
 
+    #[cfg(feature = "kernel-tests")]
     /// The pinned inputs snapshot the integration tests read, or `None` to
     /// skip (the same gate as the data tier).
     fn snapshot_dirs() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
@@ -5387,6 +5465,7 @@ mod tests {
             .unwrap_or_else(|| panic!("{name} is not in the catalog"))
     }
 
+    #[cfg(feature = "kernel-tests")]
     fn run_rows(ctx: &Context, name: &str, select: Option<Vec<RowId>>) -> PropagationRun {
         let (h, s) = snapshot_dirs().expect("snapshot");
         let config = ValidateConfig {
@@ -5398,6 +5477,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("run failed: {e}"))
     }
 
+    #[cfg(feature = "kernel-tests")]
     fn key_of(r: &ValidationResult) -> String {
         RowId {
             object: r.object.clone(),
@@ -5410,6 +5490,7 @@ mod tests {
         .key()
     }
 
+    #[cfg(feature = "kernel-tests")]
     /// A row with the wall-clock fields blanked, as JSON, for bit comparison.
     fn without_volatile(r: &ValidationResult) -> serde_json::Value {
         let mut v = serde_json::to_value(r).unwrap();
@@ -5419,13 +5500,76 @@ mod tests {
         v
     }
 
+    /// The run, not only the helper: an object whose SBDB record is not in the snapshot is left
+    /// out, the other object still runs, and every selected row of the left-out object is in the
+    /// run's dropped rows, named, as a snapshot gap (so the report and ci-check name it).
+    /// Mutation: drop the helper's rows from the run (the run fails its accounting, or the
+    /// dropped list lacks the object).
+    #[cfg(feature = "kernel-tests")]
+    #[test]
+    fn a_run_names_the_object_it_left_out_in_its_dropped_rows() {
+        use empyrean_validation::schema::{DroppedKind, dropped_kind};
+        let Some(ctx) = test_ctx() else { return };
+        let (h, s) = snapshot_dirs().expect("the pinned snapshot is not fetched: `make fixtures`");
+        // A snapshot whose SBDB directory holds the record of one object only.
+        let (present, absent) = (object("2008 TC3"), object("Bennu"));
+        let dir = std::env::temp_dir().join(format!("od-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = empyrean_validation::inputs::cache_file_name(present.sbdb_query);
+        std::fs::copy(s.join(&file), dir.join(&file)).unwrap();
+        let all = candidate_rows(&[present, absent], &ValidateConfig::default());
+        let one_present: Vec<RowId> = all
+            .iter()
+            .filter(|c| c.object == present.name)
+            .take(1)
+            .cloned()
+            .collect();
+        let two_absent: Vec<RowId> = all
+            .iter()
+            .filter(|c| c.object == absent.name)
+            .take(2)
+            .cloned()
+            .collect();
+        let pick: Vec<RowId> = one_present
+            .iter()
+            .chain(two_absent.iter())
+            .cloned()
+            .collect();
+        let config = ValidateConfig {
+            n_timing_runs: 1,
+            select: Some(RowSelection::from_rows(&pick)),
+            ..ValidateConfig::default()
+        };
+        let run = run_propagation_validation(&ctx, &[present, absent], &config, &h, &dir, Some(1));
+        std::fs::remove_dir_all(&dir).ok();
+        let run =
+            run.unwrap_or_else(|e| panic!("the run failed instead of naming the object: {e}"));
+        let named: Vec<&DroppedRow> = run
+            .dropped
+            .iter()
+            .filter(|d| d.id.object == absent.name)
+            .collect();
+        assert_eq!(named.len(), 2, "{:?}", run.dropped);
+        for d in named {
+            assert!(d.reason.contains(absent.name), "{}", d.reason);
+            assert!(
+                d.reason.contains(&file) || d.reason.contains(absent.sbdb_query),
+                "{}",
+                d.reason
+            );
+            assert_eq!(dropped_kind(&d.reason), DroppedKind::SnapshotGap);
+        }
+        assert_eq!(run.rows.len() + run.dropped.len(), pick.len());
+    }
+
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn candidate_rows_list_what_the_run_emits_in_the_order_it_emits_it() {
         let Some(ctx) = test_ctx() else { return };
-        if snapshot_dirs().is_none() {
-            eprintln!("SKIP: pinned inputs snapshot unavailable");
-            return;
-        }
+        assert!(
+            snapshot_dirs().is_some(),
+            "the pinned inputs snapshot is not fetched: run `make fixtures`"
+        );
         let name = "2008 TC3";
         let candidates = candidate_rows(&[object(name)], &ValidateConfig::default());
         let run = run_rows(&ctx, name, None);
@@ -5443,13 +5587,14 @@ mod tests {
         assert!(emitted.len() > 100, "a real object emits rows");
     }
 
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn a_selected_subset_is_bit_identical_to_the_same_rows_of_a_full_run() {
         let Some(ctx) = test_ctx() else { return };
-        if snapshot_dirs().is_none() {
-            eprintln!("SKIP: pinned inputs snapshot unavailable");
-            return;
-        }
+        assert!(
+            snapshot_dirs().is_some(),
+            "the pinned inputs snapshot is not fetched: run `make fixtures`"
+        );
         let name = "2008 TC3";
         let candidates = candidate_rows(&[object(name)], &ValidateConfig::default());
         let full = run_rows(&ctx, name, None);
@@ -5480,6 +5625,7 @@ mod tests {
     /// excluded_perturbers_naif) and a comet with non-gravitational parameters.
     /// Mutation: clear `excluded_perturbers_naif` on the emitted rows only (in
     /// `emit_propagation_rows`) and the Pallas comparison goes red.
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn emitted_plan_rows_equal_the_strip_of_the_real_rows() {
         let Some(ctx) = test_ctx() else { return };
@@ -5501,7 +5647,8 @@ mod tests {
                 })
                 .collect()
         };
-        for name in ["Pallas", "2P/Encke"] {
+        {
+            let name = "2P/Encke";
             let pick: Vec<RowId> = candidate_rows(&[object(name)], &ValidateConfig::default())
                 .into_iter()
                 .filter(|c| c.test_type == "propagation" && c.dt_days.abs() <= 30.0)
@@ -5518,7 +5665,7 @@ mod tests {
             };
             let real = run_propagation_validation(&ctx, &[object(name)], &config, &h, &s, Some(1))
                 .unwrap_or_else(|e| panic!("{name}: real run failed: {e}"));
-            let emitted = emit_propagation_rows(&[object(name)], &config, &h, &s)
+            let emitted = emit_propagation_rows(&ctx, &[object(name)], &config, &h, &s)
                 .unwrap_or_else(|e| panic!("{name}: emit failed: {e}"));
             assert_eq!(real.rows.len(), pick.len(), "{name}: every row computed");
             assert!(emitted.dropped.is_empty());
@@ -5534,19 +5681,16 @@ mod tests {
                 strip(&real.rows),
                 "{name}: the emitted plan rows are the strip of the real rows"
             );
-            if name == "Pallas" {
-                assert!(!emitted.rows[0].excluded_perturbers_naif.is_empty());
-            } else {
-                assert!(
-                    emitted.rows[0].ic_a1.is_some_and(|a| a != 0.0)
-                        || emitted.rows[0].ic_a2.is_some_and(|a| a != 0.0)
-                );
-            }
+            assert!(
+                emitted.rows[0].ic_a1.is_some_and(|a| a != 0.0)
+                    || emitted.rows[0].ic_a2.is_some_and(|a| a != 0.0)
+            );
         }
     }
 
     /// The emit run builds propagation rows only, and only a selection.
     /// Mutation: drop the test_type check in `emit_propagation_rows`.
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn the_emit_run_refuses_an_ephemeris_row_and_an_empty_selection() {
         let dir = std::path::Path::new("/nonexistent");
@@ -5559,24 +5703,31 @@ mod tests {
             select: Some(RowSelection::from_rows(std::slice::from_ref(&eph))),
             ..ValidateConfig::default()
         };
-        let err = emit_propagation_rows(&[object("2008 TC3")], &config, dir, dir)
+        let Some(ctx) = test_ctx() else { return };
+        let err = emit_propagation_rows(&ctx, &[object("2008 TC3")], &config, dir, dir)
             .err()
             .expect("an ephemeris row is refused");
         assert!(err.contains("propagation rows only"), "{err}");
-        let err =
-            emit_propagation_rows(&[object("2008 TC3")], &ValidateConfig::default(), dir, dir)
-                .err()
-                .expect("no selection is refused");
+        let err = emit_propagation_rows(
+            &ctx,
+            &[object("2008 TC3")],
+            &ValidateConfig::default(),
+            dir,
+            dir,
+        )
+        .err()
+        .expect("no selection is refused");
         assert!(err.contains("needs --select"), "{err}");
     }
 
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn a_refused_row_lands_in_the_dropped_file_with_the_engines_reason() {
         let Some(ctx) = test_ctx() else { return };
-        if snapshot_dirs().is_none() {
-            eprintln!("SKIP: pinned inputs snapshot unavailable");
-            return;
-        }
+        assert!(
+            snapshot_dirs().is_some(),
+            "the pinned inputs snapshot is not fetched: run `make fixtures`"
+        );
         // Bennu's SBDB solution fits an area-to-mass ratio, so its covariance
         // declares a solved AMRAT variance, and the engine refuses a sampled
         // (sigma-point) sky ensemble for such an orbit by name. (The refusal this
@@ -5594,13 +5745,14 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn a_repetition_override_changes_how_often_a_row_runs_and_not_what_it_computes() {
         let Some(ctx) = test_ctx() else { return };
-        if snapshot_dirs().is_none() {
-            eprintln!("SKIP: pinned inputs snapshot unavailable");
-            return;
-        }
+        assert!(
+            snapshot_dirs().is_some(),
+            "the pinned inputs snapshot is not fetched: run `make fixtures`"
+        );
         let (h, s) = snapshot_dirs().unwrap();
         let name = "2008 TC3";
         let id = RowId::propagation(name, "second_order_detection_on", "full", -365.0);

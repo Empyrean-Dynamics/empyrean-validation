@@ -31,12 +31,12 @@ other object is unaffected.
 
 Schema mirrors the ValidationResult shape used by every other channel.
 jorbit-specific fields:
-    jorbit_pos_au              — propagated Cartesian state at t_mjd_tdb
-    jorbit_vs_horizons_km      — |jorbit_pos - ref_pos| (propagation rows)
-    jorbit_separation_arcsec   — angular separation vs Horizons (eph rows)
-    jorbit_d_ra_arcsec         — dRA·cos(Dec) vs Horizons (eph rows)
-    jorbit_d_dec_arcsec        — dDec vs Horizons (eph rows)
-    jorbit_d_rho_km            — range diff vs Horizons (eph rows)
+    jorbit_native              — jorbit's propagated position at t_mjd_tdb as jorbit
+                                 returned it, with its labels (propagation rows)
+    jorbit_native_sky          — jorbit's RA/Dec (radians, ICRS), range when it has
+                                 one (ephemeris rows)
+    The runner converts nothing and compares nothing with Horizons; the harness
+    converts these with empyrean and derives every difference.
     jorbit_time_ms             — wall-clock per row
     jorbit_error               — why an object's worker produced nothing
                                  (crash, timeout); its rows carry no result
@@ -72,13 +72,16 @@ from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
+# jorbit's native input object (a labelled astropy Time) lives beside this runner.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from jorbit_input import jorbit_time  # noqa: E402
+
 # Bound by _load_jorbit_offline(); importing jorbit any earlier would run its
 # import-time initializer, which downloads kernels when they are not cached.
 jnp = None
 np = None
 jorbit = None
 
-_AU_KM = 149_597_870.700
 _MJD_TO_JD = 2_400_000.5
 
 RUNNER_DIR = Path(__file__).resolve().parent
@@ -102,7 +105,7 @@ JORBIT_SETTINGS = {
     "gravity": "'default solar system': DE440 + SB441-N16 (the jorbit folder)",
     "self_perturbers": "an object that is one of the SB441-N16 perturbers (Iris, Vesta, "
     "Pallas, Hygiea) is a named unsupported row: jorbit has no per-body exclusion",
-    "non_grav": "none: jorbit models gravity only",
+    "non_grav": "none: jorbit models gravity only; an object with a non-gravitational term is a named unsupported row",
     "observers": "geocentre (500) only, from jorbit's DE440 Earth; ground sites are "
     "not attempted (one explicit row per object)",
     "processes": "one worker process per object",
@@ -173,20 +176,6 @@ def _load_jorbit_offline(data_dir: Path) -> None:
     jnp, np = _jnp, _np
 
 
-def _angular_sep_arcsec(ra1: float, dec1: float, ra2: float, dec2: float) -> float:
-    """Vincenty great-circle separation (radians → arcsec)."""
-    cos_d1 = math.cos(dec1)
-    cos_d2 = math.cos(dec2)
-    sin_d1 = math.sin(dec1)
-    sin_d2 = math.sin(dec2)
-    dra = ra2 - ra1
-    n1 = cos_d2 * math.sin(dra)
-    n2 = cos_d1 * sin_d2 - sin_d1 * cos_d2 * math.cos(dra)
-    num = math.sqrt(n1 * n1 + n2 * n2)
-    den = sin_d1 * sin_d2 + cos_d1 * cos_d2 * math.cos(dra)
-    return math.degrees(math.atan2(num, den)) * 3600.0
-
-
 def _build_particle(
     epoch_mjd_tdb: float, pos_au, vel_au_d, name: str = "", gravity: str = "default solar system"
 ) -> "jorbit.Particle":
@@ -221,10 +210,21 @@ SELF_PERTURBER_UNSUPPORTED = (
 )
 
 
+# jorbit models gravity only. A row whose plan IC carries any A term would run under another
+# force model than JPL's, so it is named unsupported and never run: no term is dropped
+# silently. The words lead with the harness's own ("force model not supported").
+NONGRAV_UNSUPPORTED = (
+    "force model not supported: A1/A2/A3: jorbit models gravity only and the object's JPL "
+    "solution carries a non-gravitational acceleration"
+)
+
+
 def jorbit_unsupported_reason(row: dict) -> str | None:
     """Why jorbit does not run this row, or None."""
     if SELF_PERTURBER_NAIF & set(row.get("excluded_perturbers_naif") or ()):
         return SELF_PERTURBER_UNSUPPORTED
+    if any(row.get(k) for k in ("ic_a1", "ic_a2", "ic_a3")):
+        return NONGRAV_UNSUPPORTED
     return None
 
 
@@ -232,12 +232,6 @@ def _row_gravity(row: dict) -> str:
     """jorbit's gravity preset: the one force model, "default solar system"
     (DE440 + SB441-N16), on every row it runs. A self-perturber never reaches
     here (see jorbit_unsupported_reason)."""
-    if (row.get("ic_a1") or row.get("ic_a2") or row.get("ic_a3")) and row.get("dt_days") == 0.0:
-        print(
-            f"  {row.get('object')}: NOTE — jorbit models gravity only; the "
-            "non-grav (A1/A2/A3) signal remains in its residual",
-            file=sys.stderr,
-        )
     return "default solar system"
 
 
@@ -252,12 +246,10 @@ class _Geocenter:
     """
 
     def __init__(self, t_min_mjd_tdb: float, t_max_mjd_tdb: float) -> None:
-        from astropy.time import Time
-
         self._eph = jorbit.Ephemeris(
             ssos="default planets",
-            earliest_time=Time(t_min_mjd_tdb + _MJD_TO_JD - 1.0, format="jd", scale="tdb"),
-            latest_time=Time(t_max_mjd_tdb + _MJD_TO_JD + 1.0, format="jd", scale="tdb"),
+            earliest_time=jorbit_time([t_min_mjd_tdb + _MJD_TO_JD - 1.0])[0],
+            latest_time=jorbit_time([t_max_mjd_tdb + _MJD_TO_JD + 1.0])[0],
             de_ephemeris_version="440",
         )
 
@@ -356,12 +348,21 @@ def _propagate_with_jorbit(row: dict) -> dict | None:
         )
         return None
 
-    res: dict = {"jorbit_pos_au": pos, "jorbit_time_ms": ms}
-    ref = row.get("ref_pos_au")
-    if ref is not None:
-        d = math.sqrt(sum((pos[i] - ref[i]) ** 2 for i in range(3)))
-        res["jorbit_vs_horizons_km"] = d * _AU_KM
-    return res
+    # jorbit integrates in the barycentric ICRF frame (DE440 + the sixteen asteroids) and
+    # `integrate` returns au at the requested TDB Julian date.
+    return {
+        "jorbit_native": {
+            "frame": "icrf",
+            "origin": "ssb",
+            "time_scale": "tdb",
+            "distance_unit": "au",
+            # The epoch jorbit was handed and landed on: the Julian date as its own array holds
+            # it (a jnp array of its working precision), not the plan's number.
+            "epoch_mjd": float(np.asarray(target_jd)[0]) - _MJD_TO_JD,
+            "pos": pos,
+        },
+        "jorbit_time_ms": ms,
+    }
 
 
 def _ephemeris_with_jorbit(row: dict, geocenter: _Geocenter) -> dict | None:
@@ -384,8 +385,7 @@ def _ephemeris_with_jorbit(row: dict, geocenter: _Geocenter) -> dict | None:
         # explicitly (upstream array path is broken). The observer is
         # handed over as a barycentric position vector, so jorbit's
         # string-observer path (a live Horizons query) is never taken.
-        from astropy.time import Time
-        target_t = Time([float(row["t_mjd_tdb"]) + _MJD_TO_JD], format="jd", scale="tdb")
+        target_t = jorbit_time([float(row["t_mjd_tdb"]) + _MJD_TO_JD])
         obs_pos = geocenter.position_au(target_t)
         sky = particle.ephemeris(times=target_t, observer=obs_pos)
         # SkyCoord.ra / .dec are astropy Longitude / Latitude objects;
@@ -412,20 +412,16 @@ def _ephemeris_with_jorbit(row: dict, geocenter: _Geocenter) -> dict | None:
         return None
     ms = (time.perf_counter() - t0) * 1000.0
 
-    res: dict = {"jorbit_time_ms": ms}
-    ref_ra = row.get("ref_ra_rad")
-    ref_dec = row.get("ref_dec_rad")
-    if ref_ra is not None and ref_dec is not None:
-        sep = _angular_sep_arcsec(ra_rad, dec_rad, ref_ra, ref_dec)
-        res["jorbit_separation_arcsec"] = sep
-        res["jorbit_d_ra_arcsec"] = (
-            math.degrees((ra_rad - ref_ra) * math.cos(dec_rad)) * 3600.0
-        )
-        res["jorbit_d_dec_arcsec"] = math.degrees(dec_rad - ref_dec) * 3600.0
-    ref_rho = row.get("ref_rho_au")
-    if ref_rho is not None and rho_au is not None:
-        res["jorbit_d_rho_km"] = (rho_au - ref_rho) * _AU_KM
-    return res
+    sky: dict = {
+        "frame": "icrf",
+        "angle_unit": "rad",
+        "ra": ra_rad,
+        "dec": dec_rad,
+    }
+    if rho_au is not None:
+        sky["range"] = rho_au
+        sky["range_unit"] = "au"
+    return {"jorbit_time_ms": ms, "jorbit_native_sky": sky}
 
 
 def _peak_rss_mb(who: int) -> float:
@@ -497,59 +493,26 @@ def _executive_summary(rows: list[dict], not_attempted: SiteRowsNotAttempted) ->
         r
         for r in rows
         if r["test_type"] == "propagation"
-        and r.get("jorbit_vs_horizons_km") is not None
+        and r.get("jorbit_native") is not None
     ]
     eph = [
         r
         for r in rows
         if r["test_type"] == "ephemeris"
-        and r.get("jorbit_separation_arcsec") is not None
+        and r.get("jorbit_native_sky") is not None
     ]
-
-    def km_pct(arr: list[float], p: float) -> str:
-        if not arr:
-            return "—"
-        s = sorted(arr)
-        v = s[min(len(s) - 1, int(len(s) * p))]
-        if v < 1e-3:
-            return f"{v * 1e6:.2f} mm"
-        if v < 1.0:
-            return f"{v * 1e3:.2f} m"
-        if v < 1000.0:
-            return f"{v:.2f} km"
-        return f"{v:.0f} km"
-
-    def asec_pct(arr: list[float], p: float) -> str:
-        if not arr:
-            return "—"
-        s = sorted(arr)
-        v = s[min(len(s) - 1, int(len(s) * p))]
-        if abs(v) < 1e-3:
-            return f"{v * 1e6:.2f} µas"
-        if abs(v) < 1.0:
-            return f"{v * 1e3:.2f} mas"
-        return f"{v:.2f}″"
 
     lines = []
     lines.append("\n──── jorbit external-reference summary ─────────────────")
     lines.append(f"  Total rows: {len(rows)}")
-    lines.append(f"  Propagation rows compared: {len(prop)}")
+    lines.append(f"  Propagation rows run: {len(prop)} (compared with Horizons by the harness)")
     if prop:
-        vals = [r["jorbit_vs_horizons_km"] for r in prop]
-        lines.append(
-            f"    |jorbit - Horizons| p50={km_pct(vals, 0.5)}   p95={km_pct(vals, 0.95)}   max={km_pct(vals, 1.0)}"
-        )
         times = [r["jorbit_time_ms"] for r in prop if r.get("jorbit_time_ms")]
         if times:
             lines.append(
                 f"    Wall clock          p50={statistics.median(times):.1f} ms   max={max(times):.0f} ms"
             )
-    lines.append(f"  Ephemeris rows compared (geocentric): {len(eph)}")
-    if eph:
-        sep = [r["jorbit_separation_arcsec"] for r in eph]
-        lines.append(
-            f"    Angular sep         p50={asec_pct(sep, 0.5)}   p95={asec_pct(sep, 0.95)}   max={asec_pct(sep, 1.0)}"
-        )
+    lines.append(f"  Ephemeris rows run (geocentric): {len(eph)} (compared with Horizons by the harness)")
     if len(not_attempted):
         lines.append(
             f"  Ephemeris rows NOT ATTEMPTED (ground-site observers): {not_attempted.n_rows} "
@@ -562,12 +525,8 @@ def _executive_summary(rows: list[dict], not_attempted: SiteRowsNotAttempted) ->
 def _check(data_dir: Path) -> int:
     """Setup smoke test: stage the kernels, import jorbit offline, read DE440."""
     _load_jorbit_offline(data_dir)
-    from astropy.time import Time
-
     j2000 = 51544.5
-    earth = _Geocenter(j2000, j2000).position_au(
-        Time([j2000 + _MJD_TO_JD], format="jd", scale="tdb")
-    )
+    earth = _Geocenter(j2000, j2000).position_au(jorbit_time([j2000 + _MJD_TO_JD]))
     r = float(np.linalg.norm(np.asarray(earth)[0]))
     print(
         f"{_jorbit_source_version()} offline OK: geocentre |r| = {r:.6f} au at J2000 "

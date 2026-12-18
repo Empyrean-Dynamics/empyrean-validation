@@ -69,7 +69,6 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 _TIER_TO_INT = {"approximate": 0, "basic": 1, "standard": 2}
-_AU_KM = 149_597_870.700
 
 
 # The composite uncertainty-tag vocabulary, a LITERAL mirror of
@@ -300,6 +299,10 @@ _MEASURED_FIELDS = (
     "emp_pos_au",
     "emp_vs_horizons_km",
     "emp_time_ms",
+    "emp_ra_rad",
+    "emp_dec_rad",
+    "emp_rho_au",
+    "emp_light_time_d",
     "separation_arcsec",
     "d_ra_arcsec",
     "d_dec_arcsec",
@@ -443,10 +446,8 @@ def _build_prop_row(
     _reset_per_method(new)
     new["emp_pos_au"] = [x, y, z]
     new["emp_time_ms"] = ms
-    ref = r.get("ref_pos_au")
-    if ref:
-        d = math.sqrt(sum(([x, y, z][i] - ref[i]) ** 2 for i in range(3)))
-        new["emp_vs_horizons_km"] = d * _AU_KM
+    # The position as delivered (ICRF, SSB, au): the harness derives
+    # `emp_vs_horizons_km` from it against `ref_pos_au`.
     if method is not None:
         products, source = _split_input_cov_echo(parts[8:])
         new["input_cov_source"] = source
@@ -970,32 +971,12 @@ def main() -> int:
                 arm = _arm_of(new.get("propagation_uncertainty"))
                 if delivered is not None and arm is not None:
                     new["resolved_method"] = f"{delivered}_{arm}"
-            ref_ra = r.get("ref_ra_rad")
-            ref_dec = r.get("ref_dec_rad")
-            if ref_ra is not None and ref_dec is not None:
-                emp_ra_rad = math.radians(ra_deg)
-                emp_dec_rad = math.radians(dec_deg)
-                cos_d1 = math.cos(emp_dec_rad)
-                cos_d2 = math.cos(ref_dec)
-                sin_d1 = math.sin(emp_dec_rad)
-                sin_d2 = math.sin(ref_dec)
-                dra = ref_ra - emp_ra_rad
-                n1 = cos_d2 * math.sin(dra)
-                n2 = cos_d1 * sin_d2 - sin_d1 * cos_d2 * math.cos(dra)
-                num = math.sqrt(n1 * n1 + n2 * n2)
-                den = sin_d1 * sin_d2 + cos_d1 * cos_d2 * math.cos(dra)
-                sep_rad = math.atan2(num, den)
-                new["separation_arcsec"] = math.degrees(sep_rad) * 3600.0
-                new["d_ra_arcsec"] = (
-                    math.degrees((emp_ra_rad - ref_ra) * cos_d1) * 3600.0
-                )
-                new["d_dec_arcsec"] = math.degrees(emp_dec_rad - ref_dec) * 3600.0
-            ref_rho = r.get("ref_rho_au")
-            if ref_rho is not None:
-                new["d_rho_km"] = (rho_au - ref_rho) * _AU_KM
-            ref_lt = r.get("ref_light_time_d")
-            if ref_lt is not None and not math.isnan(lt_d):
-                new["d_light_time_s"] = (lt_d - ref_lt) * 86400.0
+            # The sky position as delivered (radians, ICRF equatorial; au; days): the
+            # harness derives every difference with Horizons from these.
+            new["emp_ra_rad"] = math.radians(ra_deg)
+            new["emp_dec_rad"] = math.radians(dec_deg)
+            new["emp_rho_au"] = rho_au
+            new["emp_light_time_d"] = None if math.isnan(lt_d) else lt_d
             out_rows.append(new)
 
         elif tt == "orbit_determination":

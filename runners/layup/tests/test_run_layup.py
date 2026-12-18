@@ -376,3 +376,42 @@ def test_walk_window_records_a_chi2_only_for_a_fit_of_the_arc():
     rec = W._window_record("X", 0, False, False, 1.0, failure=RL.layup_flag_failure(3),
                            row=_csv_row(3))
     assert rec["failure"].startswith("orbitfit_flag_3 (FLAG_NO_ROOT_CONVERGED:")
+
+
+def _cov_row(diag=1e-12):
+    row = _csv_row(0)
+    for i in range(6):
+        for j in range(6):
+            row[f"cov_{i}_{j}"] = str(diag * (1 + i) if i == j else 1e-14 * (i + j))
+    return row
+
+
+def test_the_fitted_covariance_is_read_from_the_36_columns():
+    cov = RL._covariance_from_row(_cov_row())
+    assert len(cov) == 6 and all(len(r) == 6 for r in cov)
+    assert cov[2][2] == pytest.approx(3e-12) and cov[1][4] == pytest.approx(5e-14)
+
+
+def test_a_partial_or_non_finite_covariance_is_never_written():
+    row = _cov_row()
+    row["cov_3_3"] = "nan"
+    assert RL._covariance_from_row(row) is None
+    del row["cov_3_3"]
+    assert RL._covariance_from_row(row) is None
+    assert RL._covariance_from_row(_csv_row(0)) is None
+
+
+def test_the_payload_writes_the_covariance_key():
+    # The wiring: the payload builder calls the reader and writes its result under
+    # the schema's key (the full payload needs the layup package; see above).
+    src = open(RL.__file__).read()
+    assert 'payload["layup_cov_bcart_eq"] = cov' in src
+
+
+def test_the_covariance_is_read_row_major_as_layup_writes_it():
+    row = _cov_row()
+    row["cov_1_4"], row["cov_4_1"] = "7e-14", "9e-14"
+    cov = RL._covariance_from_row(row)
+    assert cov[1][4] == pytest.approx(7e-14) and cov[4][1] == pytest.approx(9e-14)
+    src = open(RL.__file__).read()
+    assert "BCART_EQ" in src and "row-major" in src

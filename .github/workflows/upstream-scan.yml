@@ -11,10 +11,10 @@ name: Upstream Reference Scan
 #
 # What "current" means per tool (read from runners/<tool>/setup.sh):
 #   ASSIST    — PyPI `assist`, pinned `assist==1.2.3`            → compared
-#   find_orb  — git Bill-Gray/find_orb, pinned SHA 1de55cca…     → compared
+#   find_orb  — git Bill-Gray/find_orb, pinned SHA dc55f7c7…     → compared
 #   OpenOrb   — git clone oorb/oorb at HEAD (unpinned)           → HEAD reported
 #   kete      — PyPI `kete`, pinned `kete==3.3.0`                → compared
-#   jorbit    — PyPI `jorbit`, pinned `jorbit==1.7.1`            → compared
+#   jorbit    — PyPI `jorbit`, pinned `jorbit==1.7.3`            → compared
 #   layup     — PyPI `layup`, pinned `layup==1.1.0`              → compared
 #   OrbFit    — docker minorplanetcenter/orbfit:latest (unpinned)→ digest reported
 #
@@ -149,7 +149,7 @@ jobs:
                   # Pinned in runners/findorb/setup.sh (FIND_ORB_COMMIT) with
                   # its three libraries; keep this in step when the pin moves.
                   "name": "find_orb", "kind": "github", "repo": "Bill-Gray/find_orb",
-                  "current": "1de55cca12e7a585c9c7384acbb80538ea2afc3c",
+                  "current": "dc55f7c78add4acfa308db1a94269d4759eee12c",
                   "current_desc": "1de55cc (pinned SHA)",
                   "source_url": "https://github.com/Bill-Gray/find_orb",
               },
@@ -178,7 +178,7 @@ jobs:
                   # jax/jaxlib pinned beside it) — keep this in step with that
                   # default when the pin moves.
                   "name": "jorbit", "kind": "pypi", "pkg": "jorbit",
-                  "current": "1.7.1", "current_desc": "pinned 1.7.1",
+                  "current": "1.7.3", "current_desc": "pinned 1.7.3",
                   "source_url": "https://pypi.org/project/jorbit/",
                   "repo_url": "https://github.com/ben-cassese/jorbit",
               },

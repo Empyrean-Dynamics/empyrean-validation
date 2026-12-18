@@ -110,7 +110,8 @@ def test_zero_repetitions_and_a_row_listed_twice_are_refused(tmp_path):
 
 # ── the real daemon applies the count and echoes it (test mode) ──────────────
 
-_DATA_DIR = Path.home() / ".empyrean" / "data"
+# The registered kernel set (CI and every gate set EMPYREAN_DATA_DIR), not a developer's home directory.
+_DATA_DIR = Path(os.environ.get("EMPYREAN_DATA_DIR") or "/nonexistent/EMPYREAN_DATA_DIR-unset")
 
 
 def _binary() -> Path | None:

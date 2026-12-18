@@ -49,7 +49,7 @@ NPROC="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 LUNAR_COMMIT=110ab53d46e3e5f1952318360e7bb01cb4884674
 JPL_EPH_COMMIT=a73f25e54d02b99b1c0d9a9d6c61acfbb2fa3a26
 SAT_CODE_COMMIT=2814ea074e814d0f69b4ec1aab03425ea7a6d342
-FIND_ORB_COMMIT=1de55cca12e7a585c9c7384acbb80538ea2afc3c
+FIND_ORB_COMMIT=dc55f7c78add4acfa308db1a94269d4759eee12c
 
 # find_orb's lsquare.cpp inverts its normal matrix in __float128 unless it sees
 # an ARM target, but the guard tests `__aarch64_`, one underscore short of the

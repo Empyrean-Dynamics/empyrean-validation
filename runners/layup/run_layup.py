@@ -28,8 +28,9 @@ routes them onto the optical OD rows):
     layup_converged       — bool; the fit was well-conditioned (``flag == 0``)
     layup_time_ms         — wall-clock per fit
     layup_state_bcart_eq  — fitted barycentric Cartesian equatorial state
-                             [x,y,z,xdot,ydot,zdot] (au, au/day) — carried for
-                             provenance; not folded onto the ValidationResult
+                             [x,y,z,xdot,ydot,zdot] (au, au/day)
+    layup_cov_bcart_eq    — its 6x6 covariance, same frame, origin and units
+                             (from orbitfit's 36 cov_i_j columns)
     layup_epoch_mjd_tdb   — fit epoch (MJD TDB)
     layup_niter           — LM iteration count
     layup_method          — IOD/fit method layup reported
@@ -414,7 +415,35 @@ def _payload_from_row(row: dict, ms: float, sigma_report: dict) -> dict:
     payload["layup_nongrav_adopted"] = adopted
     if all(s is not None for s in state):
         payload["layup_state_bcart_eq"] = state
+        # The frame and origin of that state ("bcart_eq": barycentric Cartesian equatorial).
+        payload["layup_state_frame"] = "icrf/ssb"
+    cov = _covariance_from_row(row)
+    if cov is not None:
+        payload["layup_cov_bcart_eq"] = cov
     return payload
+
+
+def _covariance_from_row(row: dict) -> list[list[float]] | None:
+    """The fitted state's 6x6 covariance from orbitfit's 36 ``cov_<i>_<j>`` columns:
+    in the frame, origin and units of the state (barycentric Cartesian equatorial,
+    au and au/day), row-major: ``cov_<i>_<j>`` is row i, column j. That is layup's own
+    layout: orbitfit writes ``res.cov[i] for i in range(36)`` beside the state in
+    format ``BCART_EQ`` (layup 1.1.0, orbitfit.py), and reads a prior fit's covariance
+    back as ``reshape(6, 6)`` of the same flat list. ``None`` unless every one of the
+    36 values is present and finite; a partial matrix is never written."""
+    out = []
+    for i in range(6):
+        r = []
+        for j in range(6):
+            try:
+                v = float(row.get(f"cov_{i}_{j}"))
+            except (TypeError, ValueError):
+                return None
+            if v != v or v in (float("inf"), float("-inf")):
+                return None
+            r.append(v)
+        out.append(r)
+    return out
 
 
 # layup 1.1.0's orbit-fit ``flag`` values. The meanings live only in source

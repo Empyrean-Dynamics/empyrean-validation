@@ -15,6 +15,13 @@ path = "src/main.rs"
 # surface (NoiseModel, delivered noise-law / rejection, CovarianceInformation,
 # per-station rules, the fit-provenance summary).
 
+[features]
+# Tests that build an engine context (real ephemerides, the registered kernel set) are behind this
+# feature, never `#[ignore]`d or skipped: `cargo test` runs without it (no kernels, every PR, in
+# rust.yml); `cargo test --features kernel-tests` needs EMPYREAN_OFFLINE=1 and the kernel set and
+# runs in the validation prep job, which already holds the restored kernels.
+kernel-tests = []
+
 [dependencies]
 # Public API via the safe wrapper — same C ABI other channels ride.
 # Pinned to the PUBLISHED release this harness version validates, so a

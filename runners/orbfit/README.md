@@ -36,20 +36,24 @@ OrbFit's production workflow (the one the MPC uses to maintain its NEO
 catalog) never does blind IOD on a long arc — it always **refines a
 prior orbit** against the astrometry. `neofit2.x` is that refit step.
 This runner drives it exactly as the MPC does, but seeds the prior orbit
-from **empyrean's initial condition** instead of a previous MPC solution
-(a Cartesian-seeded refit, not an independent initial-orbit
-determination):
+from an **IOD-sized random offset of JPL's orbit** instead of a previous MPC
+solution. OrbFit cannot start from observations alone, and the engine returns
+no initial orbit to start it from, so the harness gives it, and GRSS, the same
+start: the size is kete's measured initial-orbit distance from JPL's orbit
+(`fixtures/od-start-scale.json`), the direction a seeded draw on JPL's
+covariance in its own element space (`src/od_start.rs`). It is never JPL's
+orbit and never a default; an object with no start is refused by name. The
+cards say so ("needed help to start") and draw OrbFit's bars differently.
 
-1. **Seed.** Each OD object's IC (Cartesian state at `epoch_mjd_tdb`,
-   from the plan's propagation/ephemeris rows — ICRF, SSB-centered) is
-   converted to OrbFit's heliocentric ecliptic-J2000 (`ECLM J2000`)
+1. **Seed.** Each OD object's start (an IOD-sized offset of its catalog
+   state at `epoch_mjd_tdb`, the `od_start` of the tool-inputs sidecar, ICRF,
+   SSB-centered) is converted to OrbFit's heliocentric ecliptic-J2000 (`ECLM J2000`)
    frame — subtract the Sun's SSB state at the IC epoch, rotate ICRF
    → ecliptic — and written as an OEF2.0 `CAR` record at
-   `epoch/<desig>.eq0`. The Sun's state comes from the registered DE440
-   (`--de440`, the `orbfit/` folder of the third-party tool set) through
-   the shared helper [`../sunstate`](../sunstate/); the plan the suite
-   runs carries none, and there is no raw-SSB fallback: the runner
-   refuses to start without the file. The SSB→heliocentric shift
+   `epoch/<desig>.eq0`. empyrean prepares the heliocentric state (epoch in
+   TT) into the plan's tool-inputs sidecar (`--tool-inputs`); the runner
+   passes it through (the rotation to ecliptic is still the runner's), and
+   there is no raw-SSB fallback: a row with no prepared seed is refused. The SSB→heliocentric shift
    matters: for deep-Earth-approaching NEOs (Apophis's 0.029 AU 2020
    encounter) the ~0.007 AU Sun–SSB offset is a large fraction of the
    encounter distance and, left in, corrupts neofit2.x's two-body

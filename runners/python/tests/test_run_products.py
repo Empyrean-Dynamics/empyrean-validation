@@ -25,6 +25,7 @@ report; here the assertions are the green side.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -35,7 +36,8 @@ import run
 from golden import apophis_input_cov, with_seed
 
 _REPO = Path(__file__).resolve().parents[3]
-_DATA_DIR = "/Users/moeyensj/projects/empyrean/data"
+# The registered kernel set (CI and every gate set EMPYREAN_DATA_DIR); never a developer's own path.
+_DATA_DIR = os.environ.get("EMPYREAN_DATA_DIR") or "/nonexistent/EMPYREAN_DATA_DIR-unset"
 _FIXTURES = _REPO / "fixtures" / "psv"
 
 # The schema crate is the single source of truth for the Monte-Carlo sample
@@ -472,10 +474,11 @@ def test_write_declined_records_the_refusal_without_residuals() -> None:
 )
 def test_vesta_exclusion_delivers_and_its_absence_is_a_declined_row(tmp_path, capsys) -> None:
     """From-engine, on Vesta's own self-perturber row: with the plan's exclusion
-    the sigma-point ephemeris DELIVERS (the core channel's request), with finite
-    residuals; with the exclusion forced off the engine declines the orbit, and
-    the runner writes ONE declined row naming the engine's text (never a skip,
-    never a NaN residual)."""
+    the sigma-point ephemeris DELIVERS (the core channel's request), with a finite
+    sky position as delivered; with the exclusion forced off the engine declines
+    the orbit, and the runner writes ONE declined row naming the engine's text
+    (never a skip, never a NaN). Neither row carries a difference with Horizons:
+    the harness derives every one (contract rule 5, no runner-computed comparison)."""
     r = _vesta_eph_row("sigma_point_detection_on")
     forced = dict(r, excluded_perturbers_naif=[], notes="forced")
     rows = _run([r, forced], tmp_path)
@@ -483,13 +486,17 @@ def test_vesta_exclusion_delivers_and_its_absence_is_a_declined_row(tmp_path, ca
     delivered, declined = rows
     assert delivered["orbit_delivered"] is True
     assert delivered["orbit_status"] == "delivered"
-    for f in ("d_ra_arcsec", "d_dec_arcsec", "d_rho_km"):
-        assert delivered[f] is not None and delivered[f] == delivered[f], f
+    for f in ("emp_ra_rad", "emp_dec_rad", "emp_rho_au", "emp_time_ms"):
+        v = delivered[f]
+        assert v is not None and math.isfinite(v), (f, v)
     assert declined["orbit_delivered"] is False
     assert declined["orbit_status"] == "failed:other"
     assert "sampled sky delivery refused" in declined["notes"], declined["notes"]
-    for f in ("emp_time_ms", "separation_arcsec", "d_ra_arcsec", "d_dec_arcsec", "d_rho_km"):
+    for f in ("emp_time_ms", "emp_ra_rad", "emp_dec_rad", "emp_rho_au"):
         assert declined[f] is None, f
+    for row in rows:
+        for f in ("separation_arcsec", "d_ra_arcsec", "d_dec_arcsec", "d_rho_km", "d_light_time_s"):
+            assert row[f] is None, f"{f}: the runner computes no comparison"
     err = capsys.readouterr().err
     assert "Loaded 2 rows; wrote 1, declined 1, skipped 0 (1 + 1 + 0 = 2)" in err, err
 
