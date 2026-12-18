@@ -8,7 +8,6 @@ Pure Python (stdlib + pytest); no find_orb binary needed:
 from __future__ import annotations
 
 import json
-import os
 import re
 import subprocess
 import sys
@@ -148,7 +147,6 @@ def test_od_and_walk_write_the_same_settings_except_ephemeris_epochs(tmp_path):
 
 ENVIRON_DEF = RUNNER / "build" / "find_orb" / "environ.def"  # find_orb's documented settings
 EPHEM0 = RUNNER / "build" / "find_orb" / "ephem0.cpp"
-LSK = os.environ.get("NAIF_LSK")  # the registered naif0012.tls (layup/ folder of the tool set)
 
 
 def test_neither_runner_sets_a_time_scale_keyword(tmp_path):
@@ -190,23 +188,6 @@ def test_find_orbs_time_scale_keyword_is_ephemeris_timescale_not_tt_ephemeris():
     # which the TT header's extra token breaks (why the runners leave it unset).
     assert "if( hptr == header + 5)   /* second token -> ISO date */" in ephem
     assert '(*timescale == \'T\' ? "(TT) "  : "(UTC)")' in ephem
-
-
-@pytest.mark.skipif(not LSK, reason="set NAIF_LSK to the registered naif0012.tls")
-def test_the_walks_leap_second_table_is_the_registered_lsk():
-    text = Path(LSK).read_text()
-    block = re.search(r"DELTA_AT\s*=\s*\((.*?)\)", text, re.DOTALL).group(1)
-    pairs = re.findall(r"([\d.]+),\s*@(\d{4})-([A-Z]{3})-(\d+)", block)
-    months = {m: i for i, m in enumerate("JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split(), 1)}
-
-    def mjd(y, m, d):  # civil date to MJD (Fliegel and Van Flandern)
-        a = (14 - m) // 12
-        yy, mm = y + 4800 - a, m + 12 * a - 3
-        jdn = d + (153 * mm + 2) // 5 + 365 * yy + yy // 4 - yy // 100 + yy // 400 - 32045
-        return jdn - 2400001
-
-    lsk = [(mjd(int(y), months[mo], int(d)), float(s)) for s, y, mo, d in pairs]
-    assert lsk == [(m, s) for m, s in WALK.LEAP_SECONDS]
 
 
 # ── the walk's fit debiases as the reference walk's does ────

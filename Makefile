@@ -1593,6 +1593,20 @@ $(ADAM_CORE_RUST_OUT): $(PLAN) $(TOOL_INPUTS) | check-plan fixtures check-data-d
 	    --sigmafill $(EMP_VAL_RUNNERS)/sigmafill/fill_json.py --python python3 \
 	    --timeout-min $(ADAM_CORE_TIMEOUT_MIN) "$$@"
 
+# The test dependencies (scripts/requirements-test.txt: the one pinned pytest) reach an interpreter ONLY
+# through this helper: no setup script and no wheel venv installs them. Every pytest run, in a recipe or in
+# a workflow step, goes through it first (scripts/tests/test_ensure_test_deps.py enforces that).
+#   make ensure-test-deps PY=<interpreter> [TEST_REQ=<requirements file>]
+ENSURE_TEST_DEPS := $(ROOT)/scripts/ensure_test_deps.sh
+TEST_REQ ?= $(ROOT)/scripts/requirements-test.txt
+.PHONY: ensure-test-deps
+ensure-test-deps:
+	@test -n "$(PY)" || { echo "ERROR: PY=<interpreter> names the interpreter that will run pytest"; exit 1; }
+	@$(ENSURE_TEST_DEPS) "$(PY)" "$(TEST_REQ)"
+# OrbFit runs in a container, so its leg builds no venv; its runner suite (the tool-free
+# runners/orbfit/tests) runs under the job's own interpreter.
+ORBFIT_PY ?= python3
+
 # A tool's runner unit tests, run with the tool installed (its venv interpreter) and the
 # registered data, where the tool-dependent tests run instead of skipping: a skipped or empty
 # suite is a failure by name. `make test-runner TOOL=<findorb|oorb|orbfit|kete|jorbit|grss|layup|assist|adam-core>`.
@@ -1600,9 +1614,10 @@ $(ADAM_CORE_RUST_OUT): $(PLAN) $(TOOL_INPUTS) | check-plan fixtures check-data-d
 # which are passed here.)
 test-runner: check-data-dir
 	@test -n "$(TOOL)" || { echo "ERROR: TOOL=<tool> names the runner suite"; exit 1; }
-	@py="$(if $(filter kete,$(TOOL)),$(KETE_PY),$(if $(filter jorbit,$(TOOL)),$(JORBIT_PY),$(if $(filter grss,$(TOOL)),$(GRSS_PY),$(if $(filter layup,$(TOOL)),$(LAYUP_PY),$(if $(filter adam-core,$(TOOL)),$(ADAM_CORE_PY),$(ASSIST_PY))))))"; \
-	test -x "$$py" || { echo "ERROR: the $(TOOL) interpreter $$py is not built: make setup-$(TOOL)"; exit 1; }; \
-	out=$$(KETE_DATA_DIR=$(KETE_DATA_DIR) JORBIT_DATA_DIR=$(JORBIT_DATA_DIR) GRSS_DATA_DIR="$(GRSS_DATA_DIR)" ADAM_CORE_DATA_DIR="$(ADAM_CORE_DATA_DIR)" $$py -m pytest -q -rs $(EMP_VAL_RUNNERS)/$(TOOL)/tests 2>&1); rc=$$?; echo "$$out" | tail -15; \
+	@py="$(if $(filter kete,$(TOOL)),$(KETE_PY),$(if $(filter jorbit,$(TOOL)),$(JORBIT_PY),$(if $(filter grss,$(TOOL)),$(GRSS_PY),$(if $(filter layup,$(TOOL)),$(LAYUP_PY),$(if $(filter adam-core,$(TOOL)),$(ADAM_CORE_PY),$(if $(filter orbfit,$(TOOL)),$(ORBFIT_PY),$(ASSIST_PY)))))))"; \
+	command -v "$$py" >/dev/null 2>&1 || { echo "ERROR: the $(TOOL) interpreter $$py is not built: make setup-$(TOOL)"; exit 1; }; \
+	$(ENSURE_TEST_DEPS) "$$py" || exit 1; \
+	out=$$(KETE_DATA_DIR=$(KETE_DATA_DIR) JORBIT_DATA_DIR=$(JORBIT_DATA_DIR) GRSS_DATA_DIR="$(GRSS_DATA_DIR)" ADAM_CORE_DATA_DIR="$(ADAM_CORE_DATA_DIR)" OORB_DATA_DIR="$(OORB_DATA_DIR)" FIXTURES_PSV="$(FIXTURES_PSV)" $$py -m pytest -q -rs $(EMP_VAL_RUNNERS)/$(TOOL)/tests 2>&1); rc=$$?; echo "$$out" | tail -15; \
 	test $$rc -eq 0 || exit $$rc; \
 	if echo "$$out" | grep -qE "[0-9]+ skipped"; then echo "ERROR: the $(TOOL) runner suite skipped tests with the tool installed (reasons above)"; exit 1; fi
 
@@ -1613,6 +1628,7 @@ test-channel-runner: check-data-dir
 	@test -n "$(CHANNEL)" || { echo "ERROR: CHANNEL=<python|c|cli> names the runner suite"; exit 1; }
 	@test -d "$(EMPYREAN_RUNNERS)/$(CHANNEL)/tests" || { echo "ERROR: runners/$(CHANNEL) has no tests directory"; exit 1; }
 	@test -x "$(WHEEL_PY)" || { echo "ERROR: the wheel interpreter $(WHEEL_PY) is not built: make build-wheel"; exit 1; }
+	@$(ENSURE_TEST_DEPS) "$(WHEEL_PY)"
 	@out=$$(EMPYREAN_LIB="$(ENGINE_LIB)" EMPYREAN_ROOT="$(EMPYREAN_ROOT)" $(DYLD) $(WHEEL_PY) -m pytest -q -rs $(EMPYREAN_RUNNERS)/$(CHANNEL)/tests 2>&1); rc=$$?; echo "$$out" | tail -15; \
 	test $$rc -eq 0 || exit $$rc; \
 	if echo "$$out" | grep -qE "[0-9]+ skipped"; then echo "ERROR: the $(CHANNEL) channel runner suite skipped tests with the engine installed (reasons above)"; exit 1; fi

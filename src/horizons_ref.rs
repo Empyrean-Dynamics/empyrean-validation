@@ -1653,7 +1653,7 @@ mod tests {
             "No ephemeris for target \"(2020 CD3)\" prior to A.D. 2014-DEC-31 23:59:07.1839 TDB",
         )
         .unwrap();
-        assert_eq!(r.units, 57_022 * 864_000_000 + 86_347_1839);
+        assert_eq!(r.units, 57_022 * 864_000_000 + 863_471_839);
         let key = "DES=2020 CD3;|x";
         let text =
             "No ephemeris for target \"(2020 CD3)\" prior to A.D. 2014-DEC-31 23:59:07.1839 TDB";

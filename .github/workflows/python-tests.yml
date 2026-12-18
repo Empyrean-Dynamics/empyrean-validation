@@ -28,15 +28,45 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      # astropy: jorbit's input wrapper test checks that `Time(jd, scale='tdb')` converts nothing,
-      # bit for bit; pinned to the version the jorbit leg resolves with jorbit 1.7.3.
+      # The declared test dependencies (scripts/requirements-python-tests.txt: pytest, numpy, the
+      # pinned astropy for jorbit's input wrapper test, the mint client's pyerfa), through the one helper.
       - name: Install the test dependencies
-        run: python3 -m pip install pytest numpy astropy==8.0.3 -r scripts/requirements-mint.txt
-      - name: scripts/tests
+        run: make ensure-test-deps PY=python3 TEST_REQ=scripts/requirements-python-tests.txt
+      # scripts/tests read the pinned inputs snapshot (the horizons mint, the fixture provenance, the
+      # optical start-scale tests): restore, then fetch and verify it exactly as rust.yml does. Public
+      # bucket, no credential.
+      - name: Read inputs snapshot id
+        id: inputs-id
+        run: python3 -c "import json; print('id=' + json.load(open('fixtures/manifest.json'))['snapshot_id'])" >> "$GITHUB_OUTPUT"
+      - name: Restore inputs snapshot
+        id: cache-inputs
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            fixtures/psv
+            fixtures/psv-radar
+            fixtures/horizons
+            fixtures/sbdb
+            fixtures/snapshot-manifest.json
+          key: inputs-${{ steps.inputs-id.outputs.id }}
+      - name: Fetch + verify the pinned inputs snapshot
+        run: make fixtures
+      - name: Save inputs snapshot
+        if: steps.cache-inputs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            fixtures/psv
+            fixtures/psv-radar
+            fixtures/horizons
+            fixtures/sbdb
+            fixtures/snapshot-manifest.json
+          key: inputs-${{ steps.inputs-id.outputs.id }}
+      - name: scripts/tests (those that need no build; the rest run in validation prep)
         run: |
           mkdir -p "$EMPYREAN_DATA_DIR"
           set -o pipefail
-          python3 -m pytest -q -rs scripts/tests | python3 scripts/check_skips.py
+          python3 -m pytest -q -rs -m "not needs_build" scripts/tests | python3 scripts/check_skips.py
         env:
           EMPYREAN_OFFLINE: "1"
           EMPYREAN_DATA_DIR: ${{ github.workspace }}/data

@@ -35,7 +35,8 @@ import run
 from golden import apophis_input_cov, with_seed
 
 _REPO = Path(__file__).resolve().parents[3]
-_DATA_DIR = "/Users/moeyensj/projects/empyrean/data"
+# The registered kernel set (CI and every gate set EMPYREAN_DATA_DIR); never a developer's own path.
+_DATA_DIR = os.environ.get("EMPYREAN_DATA_DIR") or "/nonexistent/EMPYREAN_DATA_DIR-unset"
 _FIXTURES = _REPO / "fixtures" / "psv"
 
 # The schema crate is the single source of truth for the Monte-Carlo sample

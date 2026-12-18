@@ -158,7 +158,9 @@ def test_rust_ci_holds_no_token_and_no_kernel_set_and_prep_runs_the_kernel_tests
 
 def test_a_python_ci_workflow_runs_scripts_tests_and_the_runner_suites():
     py = (ROOT / ".github" / "workflows" / "python-tests.yml").read_text()
-    assert "pytest -q -rs scripts/tests" in py
+    assert 'pytest -q -rs -m "not needs_build" scripts/tests' in py
+    # the build-dependent ones run in prep, after the build
+    assert "-m needs_build scripts/tests" in VALIDATION
     for tool in ("toolinputs", "orbfit", "oorb", "findorb", "sigmafill", "layup", "kete", "jorbit", "assist"):
         assert tool in py, tool
     # The tool-installed suites run in the external legs and a skip there fails the leg.

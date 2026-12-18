@@ -29,7 +29,7 @@ const EXCEPTIONS: [(&str, &str); 0] = [];
 
 const EXCLUDED_DIRS: [&str; 6] = ["target", ".venv", "build", "install", ".git", "results"];
 
-fn sources(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) {
+fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -38,7 +38,7 @@ fn sources(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) {
         let name = e.file_name().to_string_lossy().to_string();
         if p.is_dir() {
             if !EXCLUDED_DIRS.contains(&name.as_str()) {
-                sources(&p, root, out);
+                sources(&p, out);
             }
         } else if p.extension().and_then(|x| x.to_str()) == Some("rs") {
             out.push(p);
@@ -64,7 +64,7 @@ fn no_horizons_reference_is_read_through_the_engine() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     for d in SCANNED {
-        sources(&root.join(d), root, &mut files);
+        sources(&root.join(d), &mut files);
     }
     // A scan of nothing passes vacuously: it must have reached the places that read references.
     for must in [

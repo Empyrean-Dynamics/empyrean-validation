@@ -76,8 +76,8 @@ use crate::horizons_ref::ObserverRef;
 use crate::catalog::{DEFAULT_DT_DAYS, OBSERVER_CODES};
 use crate::catalog::{ValidationObject, is_close_approach};
 #[cfg(feature = "distribution")]
-#[cfg(feature = "distribution")]
 use crate::schema::NoReferenceRow;
+#[cfg(feature = "distribution")]
 use crate::schema::{ValidationPlan, ValidationResult};
 use crate::schema::{channels, test_types, uncertainty_modes};
 
@@ -1130,6 +1130,7 @@ mod tests {
     /// A recorded table with its `Target body name` line naming `body`: the synthesized tables of
     /// these tests stand in for another object's, and the reader checks the printed body against the
     /// command asked for.
+    #[cfg(feature = "distribution")]
     fn with_target(table: &str, body: &str) -> String {
         table
             .lines()
@@ -1285,7 +1286,7 @@ mod tests {
             plan.iter()
                 .filter(|r| r.test_type != "propagation" && r.test_type != "ephemeris")
                 .count(),
-            od_expected + usize::from(crate::catalog::has_radar_fixture(obj.name)) * 1
+            od_expected + usize::from(crate::catalog::has_radar_fixture(obj.name))
         );
 
         // The control: with every reference present (no refusal) nothing is dropped, so the

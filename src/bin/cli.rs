@@ -8757,6 +8757,8 @@ mod tests {
     /// requires, so a path renamed in `merge-external` cannot leave the gate
     /// requiring a name nothing records; every path the merge records is either
     /// in the table or one of the two STM paths that are not comparators.
+    // Runs the fit-vs-jpl comparator, which builds an engine context (the registered kernels): `kernel-tests` only.
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn the_required_paths_are_exactly_the_paths_merge_external_records() {
         let dir = tempfile::tempdir().unwrap();

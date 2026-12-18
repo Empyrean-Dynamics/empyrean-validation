@@ -155,7 +155,7 @@ def adam_core_dir(tmp_path_factory):
     if env and (Path(env) / "de440.bsp").is_file():
         d = Path(env)
     else:
-        src = Path.home() / ".empyrean" / "data"
+        src = Path(os.environ.get("EMPYREAN_DATA_DIR") or "/nonexistent/EMPYREAN_DATA_DIR-unset")
         if not all((src / n).is_file() for n in REGISTERED_SHA):
             pytest.fail("registered kernels absent (set ADAM_CORE_DATA_DIR)")
         d = tmp_path_factory.mktemp("adam-core")

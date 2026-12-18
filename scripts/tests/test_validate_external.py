@@ -84,10 +84,12 @@ def test_an_empty_array_is_a_valid_tool_that_compared_nothing(tmp_path):
 HARNESS = ROOT / "target" / "release" / "empyrean-validation"
 
 
-@pytest.mark.skipif(not HARNESS.exists(), reason="harness binary not built")
+@pytest.mark.needs_build
 @pytest.mark.parametrize("kind", sorted(BAD_BODIES))
 def test_the_rust_merge_refuses_exactly_what_this_validator_refuses(kind, tmp_path):
     """The two shape checks are mirrors; this keeps them from drifting apart."""
+    if not HARNESS.exists():
+        pytest.fail(f"{HARNESS} is not built: make build-empyrean-validation")
     base = tmp_path / "base.json"
     base.write_text("[]")
     bad = write(tmp_path, "validation_layup.json", BAD_BODIES[kind])

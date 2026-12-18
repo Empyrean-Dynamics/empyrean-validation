@@ -239,7 +239,7 @@ skip not listed here (path and reason). Each named skip runs un-skipped where it
 that tool's leg (`make test-runner`, which fails a leg that skips), `runners/sunstate` and `runners/rust` kernel tests in `prep`.
 
 - `runners/oorb/tests/test_run_oorb.py`: "set OORB_DATA_DIR and FIXTURES_PSV" (runs in the oorb leg)
-- `runners/findorb/tests/test_findorb_common.py`: "set NAIF_LSK" (runs in the findorb leg)
+- `runners/findorb/tests/test_findorb_common.py`: "find_orb source not built" (runs in the findorb leg, where setup.sh builds the source)
 - `runners/layup/tests/test_run_layup.py`: "could not import 'pandas'" (runs in the layup leg)
 - `runners/kete/tests/test_ades_psv.py`: "could not import 'kete'" (runs in the kete leg)
 - `runners/kete/tests/test_kete_cache.py`: "set KETE_DATA_DIR" (runs in the kete leg)
@@ -248,6 +248,11 @@ that tool's leg (`make test-runner`, which fails a leg that skips), `runners/sun
 - `runners/jorbit/tests/test_jorbit_offline.py`: "jorbit not installed" (runs in the jorbit leg)
 - `runners/jorbit/tests/test_run_jorbit.py`: "set JORBIT_DATA_DIR" (runs in the jorbit leg)
 - `runners/cli/tests/test_drive_products.py`: "cli runner, data dir or staged plan unavailable" (runs in the cli channel leg, `make test-channel-runner`)
+- `runners/cli/tests/test_drive_products.py`: "cli binary or data dir unavailable (offline unit tests still run)" (runs in the cli channel leg, `make test-channel-runner`)
+- `runners/cli/tests/test_drive_products.py`: "cli binary / data dir / 2018 LA fixture unavailable" (runs in the cli channel leg, `make test-channel-runner`)
+- `runners/cli/tests/test_drive_products.py`: "cli binary or data dir unavailable" (runs in the cli channel leg, `make test-channel-runner`)
+- `runners/cli/tests/test_drive_products.py`: "c runner or data dir unavailable" (runs in the cli channel leg, `make test-channel-runner`)
+- `runners/cli/tests/test_reps_override.py`: "daemon binary or data dir unavailable" (runs in the cli channel leg, `make test-channel-runner`)
 - `runners/sunstate/tests/test_de440_sun.py`: "set DE440_BSP" (runs in prep with the registered kernel set)
 
 ## Where each test suite runs
@@ -266,3 +271,11 @@ Every suite has a job that runs it; a suite no job runs is a defect (engineering
 | `runners/{findorb,oorb,orbfit,kete,jorbit,assist,layup,grss,adam-core}/tests` | the external legs, `make test-runner TOOL=<tool>` | tool installed; a skip fails the leg |
 | `runners/{python,c,cli}/tests` | the empyrean channel legs, first leg of each channel, `make test-channel-runner` | wheel and engine library installed; a skip fails the leg |
 | `runners/sunstate/tests` (DE440 cases) | `validation.yml` prep | `DE440_BSP` set; a skip fails the step |
+| `scripts/tests` marked `needs_build` | `validation.yml` prep | after `make build`; a skip fails the step; `python-tests.yml` deselects them |
+
+Every pytest run, in a workflow step or a Makefile recipe, goes through `make ensure-test-deps PY=<interpreter>` first
+(`scripts/ensure_test_deps.sh`), which installs `scripts/requirements-test.txt` (the one pinned pytest, 9.0.3) into that
+interpreter: its own pip, else `uv pip` for a pip-less `uv venv`; an interpreter that can take neither is refused by name.
+No setup script and no wheel venv installs test tools, and `scripts/tests/test_ensure_test_deps.py` fails any step or recipe
+that runs pytest without the helper. The tool-free suites' own packages are `scripts/requirements-python-tests.txt`.
+`scripts/local-gate.sh` runs the same commands locally, each in a fresh environment.

@@ -482,12 +482,32 @@ jobs:
           EMPYREAN_OFFLINE: "1"
           DE440_BSP: ${{ env.EMPYREAN_DATA_DIR }}/de440.bsp
         run: |
+          # The setup-python interpreter (engine-setup) has no pytest: the declared test dependencies.
+          make ensure-test-deps PY=python3
           rc=0
           out="$(python3 -m pytest -q -rs runners/sunstate/tests 2>&1)" || rc=$?
           echo "$out" | tail -15
           test "$rc" -eq 0 || exit "$rc"
           if echo "$out" | grep -qE "[0-9]+ skipped"; then
             echo "::error title=Runner suite skipped::runners/sunstate/tests skipped tests with DE440_BSP set (reasons above)"
+            exit 1
+          fi
+
+      # scripts/tests that read a build product (the harness binary, the rust runner the Makefile's
+      # reference rules name, the empyrean-sys crate in cargo's registry): marked `needs_build`,
+      # deselected in python-tests.yml (no build there), run here after `make build`. A skip fails.
+      - name: scripts/tests that need the build (needs_build; a skip fails)
+        working-directory: empyrean-validation
+        env:
+          EMPYREAN_OFFLINE: "1"
+        run: |
+          make ensure-test-deps PY=python3
+          rc=0
+          out="$(python3 -m pytest -q -rs -m needs_build scripts/tests 2>&1)" || rc=$?
+          echo "$out" | tail -15
+          test "$rc" -eq 0 || exit "$rc"
+          if echo "$out" | grep -qE "[0-9]+ skipped"; then
+            echo "::error title=scripts/tests skipped::a needs_build test skipped in prep (reasons above)"
             exit 1
           fi
 

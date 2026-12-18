@@ -12,6 +12,8 @@ import os
 import pathlib
 import subprocess
 
+import pytest
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
@@ -42,6 +44,7 @@ def test_a_set_data_dir_passes(tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
 
 
+@pytest.mark.needs_build  # the rust reference rules name the built runner binary as a prerequisite
 def test_every_channel_and_the_reduce_carry_the_guard(tmp_path):
     for target in ("run-python", "run-c", "run-cli", "reduce", "list-reference-rows"):
         r = make("-n", target, env={})

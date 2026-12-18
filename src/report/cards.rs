@@ -413,7 +413,7 @@ fn tool_cells_of(
         if r.channel == REFERENCE_CHANNEL
             && r.test_type == test_type
             && r.propagation_uncertainty.as_deref() == arm
-            && !excluded_for.is_some_and(|t| r.unsupported_by(t).is_some())
+            && excluded_for.is_none_or(|t| r.unsupported_by(t).is_none())
             && let Some(v) = f(r).filter(|v| v.is_finite())
         {
             acc.entry(cell_key(r)).or_default().push(v);
