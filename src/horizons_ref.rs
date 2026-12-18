@@ -604,6 +604,54 @@ fn need_value(
     }
 }
 
+/// Whether Horizons' printed `Target body name` is the body the command asked for (review E14: a
+/// response for another body, or a command that resolved to a different one, passed every other
+/// header check). A numbered body prints its number first (`99942 Apophis (2004 MN4)`), the Sun
+/// prints `Sun (10)`, and a `DES=<designation>;` command prints the designation inside the name
+/// (`103P/Hartley 2` for `DES=103P;CAP;NOFRAG`). The two interstellar comets are the exceptions
+/// Horizons prints under their comet names, named here and nowhere else.
+pub fn target_name_matches(command: &str, name: &str) -> bool {
+    // The header line is `<name>   {source: <kernel>}`: the body is what precedes the brace.
+    let name = name.split('{').next().unwrap_or("").trim();
+    let c = command.trim().trim_matches('\'');
+    // A major body or barycentre code prints as `<name> (<code>)`: `Sun (10)`, `Earth (399)`.
+    if !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit()) {
+        return name.ends_with(&format!("({c})"));
+    }
+    if let Some(n) = c.strip_suffix(';')
+        && !n.is_empty()
+        && n.bytes().all(|b| b.is_ascii_digit())
+    {
+        return name
+            .strip_prefix(n)
+            .is_some_and(|rest| rest.starts_with(' '));
+    }
+    if let Some(rest) = c.strip_prefix("DES=")
+        && let Some(des) = rest.split(';').next()
+        && !des.is_empty()
+    {
+        return match des {
+            "2I" => name.starts_with("Borisov"),
+            "3I" => name.starts_with("ATLAS"),
+            d => name.contains(d),
+        };
+    }
+    false
+}
+
+/// The header's `Target body name` must be the body the snapshot key's command asked for.
+fn need_target(file: &str, key: &str, head: &str) -> Result<(), RefError> {
+    let command = key.split('|').next().unwrap_or("");
+    need_value(
+        file,
+        key,
+        head,
+        "Target body name",
+        |v| target_name_matches(command, v),
+        &format!("the body `{command}` asked for"),
+    )
+}
+
 /// A Julian date printed as `<int>.<frac>` in units of 1e-10 day, exact. `None` unless it is a
 /// plain decimal with at most ten decimals.
 fn jd_units(s: &str) -> Option<i128> {
@@ -645,6 +693,7 @@ pub fn parse_vectors(
         |v| v == "ICRF",
         "`ICRF`",
     )?;
+    need_target(file, key, head)?;
     need_value(
         file,
         key,
@@ -774,6 +823,7 @@ pub fn parse_observer(
     }
     let (head, lines) = split_table(file, key, result)?;
     need_value(file, key, head, "Time format", |v| v == "JD", "`JD`")?;
+    need_target(file, key, head)?;
     need_value(file, key, head, "RA format", |v| v == "DEG", "`DEG`")?;
     need_value(
         file,
@@ -961,9 +1011,10 @@ mod tests {
     use crate::catalog::filter_by_name;
     use crate::jpl_fit::{FitFrame, FitOrigin};
 
-    /// The rehearsal-1 mints, which sent every epoch as a Julian date (JD input; see
-    /// `fixtures/known-answers/README.md`). They stay for the parse tests until MJD-input mints
-    /// replace them.
+    /// Copies, key for key, of the pinned snapshot `2026-12-17-c3f7d9c4ccea` (the full mint, which
+    /// sent every epoch as a modified Julian date: MJD input; see
+    /// `fixtures/known-answers/README.md`). The 2P/Encke entries are at MJD 60742.0, the SBDB
+    /// epoch of that snapshot.
     const KNOWN: &str = "fixtures/known-answers/horizons";
     const OLD: &str = "fixtures/known-answers/horizons-old-engine";
 
@@ -1071,13 +1122,97 @@ mod tests {
         assert_eq!(jd_units("2460310.50000000001"), None);
     }
 
+    /// Review E14: the printed `Target body name` is checked against the command. The rule, then
+    /// every recorded response of the pinned snapshot's header against its own key's command (the
+    /// real forms of all 51 commands), then a response for another body refused by name.
+    #[test]
+    fn the_target_body_name_is_the_body_the_command_asked_for() {
+        for (cmd, name) in [
+            ("99942;", "99942 Apophis (2004 MN4)"),
+            ("'99942;'", "99942 Apophis (2004 MN4)"),
+            ("10", "Sun (10)"),
+            ("399", "Earth (399)"),
+            ("DES=2024 YR4;", "(2024 YR4)"),
+            ("DES=103P;CAP;NOFRAG", "103P/Hartley 2"),
+            ("DES=C/2023 A3;CAP;NOFRAG", "C/2023 A3 (Tsuchinshan-ATLAS)"),
+            ("DES=2I;", "Borisov (C/2019 Q4)"),
+            ("DES=3I;", "ATLAS (C/2025 N1)"),
+        ] {
+            assert!(target_name_matches(cmd, name), "{cmd} -> {name}");
+        }
+        for (cmd, name) in [
+            ("99942;", "101955 Bennu (1999 RQ36)"),
+            ("99942;", "999420 Other"), // a longer number is another body
+            ("99942;", "Apophis"),
+            ("10", "Mercury (199)"),
+            ("399", "Moon (301)"),
+            ("DES=2024 YR4;", "(2024 YR5)"),
+            ("DES=2I;", "ATLAS (C/2025 N1)"),
+            ("499;", ""),
+            ("not a command", "anything"),
+        ] {
+            assert!(!target_name_matches(cmd, name), "{cmd} -> {name}");
+        }
+        // Every recorded response of the snapshot names the body its own key's command asks for.
+        let dirp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/horizons");
+        let mut checked = 0;
+        for e in std::fs::read_dir(&dirp).unwrap() {
+            let path = e.unwrap().path();
+            let v: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let (key, result) = (
+                v["key"].as_str().unwrap().to_string(),
+                v["response"]["result"].as_str().unwrap_or("").to_string(),
+            );
+            let Some(head) = result
+                .split("$$SOE")
+                .next()
+                .filter(|_| result.contains("$$SOE"))
+            else {
+                continue; // a sealed no-ephemeris refusal has no header
+            };
+            let cmd = key.split('|').next().unwrap();
+            let name = header_value(head, "Target body name")
+                .unwrap_or_else(|| panic!("{}: no Target body name header", path.display()));
+            assert!(
+                target_name_matches(cmd, name),
+                "{}: {cmd} -> {name}",
+                path.display()
+            );
+            checked += 1;
+        }
+        assert!(checked > 5000, "{checked}");
+    }
+
+    /// A response for another body is refused as a `Target body name` mismatch naming file and key.
+    #[test]
+    fn a_response_for_another_body_is_refused_by_name() {
+        let d = dir(KNOWN);
+        let cmd = command_of("Apophis");
+        let mjd = 59215.0;
+        let key = vectors_key(cmd, mjd);
+        let file = cache_file_name(&key);
+        let (_, result) = result_text(KNOWN, &file);
+        assert!(result.contains("99942 Apophis (2004 MN4)"));
+        let wrong = result.replacen("99942 Apophis (2004 MN4)", "101955 Bennu (1999 RQ36)", 1);
+        let e = parse_vectors(&file, &key, &wrong, mjd)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("field `Target body name`") && e.contains(&key),
+            "{e}"
+        );
+        assert!(parse_vectors(&file, &key, &result, mjd).is_ok());
+        let _ = d;
+    }
+
     /// The reader's barycentric states of two objects, minus the Sun's, are the heliocentric
     /// ICRF state the same Horizons response prints in its own header, to 1e-15 au: the parse is
     /// right to the digit, and the check does not use the reader's own output to judge itself.
     #[test]
     fn real_vectors_equal_the_state_in_their_own_header() {
         let d = dir(KNOWN);
-        for (name, mjd) in [("Apophis", 59215.0), ("2P/Encke", 60735.0)] {
+        for (name, mjd) in [("Apophis", 59215.0), ("2P/Encke", 60742.0)] {
             let cmd = command_of(name);
             let obj = read_vectors(&d, cmd, mjd).unwrap();
             let sun = read_vectors(&d, "10", mjd).unwrap();
@@ -1178,7 +1313,7 @@ mod tests {
                 -7.2e-5,
                 175.057464796,
                 -13.993154920,
-                0.23869286197246,
+                0.23869286197216,
                 1.98514800,
             ),
             (
@@ -1186,20 +1321,20 @@ mod tests {
                 "W84",
                 55562.0,
                 -8.1e-5,
-                227.078632415,
+                227.078632414,
                 -18.379201826,
-                1.57738982771404,
+                1.57738982771444,
                 13.11875117,
             ),
             (
                 "2P/Encke",
                 "500",
-                60735.0,
-                1.4e-3,
-                338.574929469,
-                -8.626960663,
-                4.99839519643487,
-                41.57038524,
+                60742.0,
+                1.482e-3,
+                340.101122623,
+                -7.962753268,
+                4.99904871824157,
+                41.57582042,
             ),
         ] {
             let r = read_observer(&FixedOffset(tdb_tt), &d, command_of(name), obs, mjd)
@@ -1230,7 +1365,7 @@ mod tests {
             &dir(KNOWN),
             command_of("2P/Encke"),
             "500",
-            60735.0,
+            60742.0,
         )
         .unwrap_err()
         .to_string();
@@ -1274,9 +1409,9 @@ mod tests {
                 "Center body name: Mars (499)",
                 "Center body name",
             ),
-            ("227.078632415", "227.07863", "R.A.___(ICRF)"),
-            ("227.078632415", "n.a.", "R.A.___(ICRF)"),
-            ("1.57738982771404", "1.9", "1-way_down_LT"),
+            ("227.078632414", "227.07863", "R.A.___(ICRF)"),
+            ("227.078632414", "n.a.", "R.A.___(ICRF)"),
+            ("1.57738982771444", "1.9", "1-way_down_LT"),
             ("  13.11875117", "  13.11875117, 9.9", "table rows"),
         ] {
             assert!(result.contains(from), "the fixture lacks `{from}`");
@@ -1600,8 +1735,8 @@ mod tests {
                 ("Apophis", "W84", 53740.0),
                 ("Bennu", "W84", 55562.0),
                 ("Bennu", "500", 55562.0),
-                ("2P/Encke", "W84", 60735.0),
-                ("2P/Encke", "500", 60735.0),
+                ("2P/Encke", "W84", 60742.0),
+                ("2P/Encke", "500", 60742.0),
             ] {
                 let r = read_observer(&engine, &dir(KNOWN), command_of(name), obs, mjd)
                     .unwrap_or_else(|e| panic!("{name} {obs} {mjd}: {e}"));
@@ -1630,12 +1765,47 @@ mod tests {
             }
         }
 
+        /// Review E14: a plan row carries no start of its own (`build_plan` never seeds one from
+        /// Horizons); `apply_catalog_state` sets it from the catalog, and refuses by name an object
+        /// whose SBDB record publishes no covariance, so no row can run from anything else.
+        #[test]
+        fn a_row_with_no_start_gets_the_catalog_state_and_an_object_without_one_is_refused_by_name()
+        {
+            let ctx = ctx();
+            let sbdb = dir("fixtures/sbdb");
+            let obj = filter_by_name(&["Apophis"])[0];
+            let seed = crate::seed::load(obj.sbdb_query, &sbdb)
+                .unwrap()
+                .expect("a covariance");
+            let mut row = crate::schema::ValidationResult::empty();
+            row.object = "Apophis".into();
+            row.test_type = "propagation".into();
+            row.epoch_mjd_tdb = seed.epoch_mjd_tdb;
+            assert!(row.ic_pos_au.is_none());
+            let mut plan = vec![row];
+            let done = crate::jpl_fit::apply_catalog_state(&ctx, &mut plan, &sbdb).unwrap();
+            assert_eq!(done.rows_set, 1);
+            assert!(plan[0].ic_pos_au.is_some() && plan[0].ic_vel_au_d.is_some());
+            // An object the SBDB record gives no covariance (so no catalog state) cannot start a row.
+            let bare = crate::catalog::all_objects()
+                .into_iter()
+                .find(|o| matches!(crate::seed::load(o.sbdb_query, &sbdb), Ok(None)));
+            if let Some(o) = bare {
+                let mut row = crate::schema::ValidationResult::empty();
+                row.object = o.name.into();
+                row.test_type = "ephemeris".into();
+                let e = crate::jpl_fit::apply_catalog_state(&ctx, &mut [row], &sbdb).unwrap_err();
+                assert!(e.contains(o.name) && e.contains("refused by name"), "{e}");
+            }
+        }
+
         /// The rehearsal's vectors at each object's catalog epoch agree with the catalog state
         /// (SBDB's state converted by the engine) within the suite's 10 m bound.
         #[test]
         fn rehearsal_vectors_at_the_catalog_epoch_agree_with_the_catalog_state_within_10_m() {
             let ctx = ctx();
-            let sbdb = dir("fixtures/known-answers/horizons-sbdb");
+            // The pinned snapshot's SBDB records, whose catalog epochs the known answers are keyed at.
+            let sbdb = dir("fixtures/sbdb");
             for name in ["Apophis", "Bennu", "2P/Encke"] {
                 let obj = filter_by_name(&[name])[0];
                 let seed = crate::seed::load(obj.sbdb_query, &sbdb)

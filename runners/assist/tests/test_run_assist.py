@@ -110,6 +110,20 @@ def test_the_reason_comes_from_excluded_perturbers_naif_not_the_name_or_populati
     assert len(runner.SELF_PERTURBER_NAIF) == 16
 
 
+def test_a_row_whose_record_carries_a_delay_is_named_unsupported_never_run_without_it(runner):
+    """ASSIST has no DT term: dropping it silently ran 67P and four more comets under a
+    force model JPL did not fit. The row is named unsupported with the harness's wording."""
+    comet = {"object": "67P", "ic_a1": 1.0e-9, "ic_a2": -6.7e-11, "ic_a3": 3.0e-10,
+             "ic_non_grav_dt": 45.67}
+    why = runner.assist_unsupported_reason(comet)
+    assert why is not None and why.startswith("force model not supported: DT")
+    # A delay with no A term changes nothing (it only delays the A terms): runs.
+    assert runner.assist_unsupported_reason({"ic_non_grav_dt": 30.0, "ic_a1": 0.0}) is None
+    # No delay, any A terms: runs (ASSIST holds A1, A2, A3 and g(r)).
+    assert runner.assist_unsupported_reason({"ic_a1": 5e-13, "ic_non_grav_dt": None}) is None
+    assert runner.assist_unsupported_reason({"ic_a2": -2.9e-14, "ic_non_grav_dt": 0.0}) is None
+
+
 def test_a_self_perturber_is_a_named_unsupported_row_never_run_or_timed(runner, monkeypatch, tmp_path):
     """Vesta (the plan excludes NAIF 2000004 from its own forces) is one of the
     sixteen perturbers ASSIST integrates: every arm of every horizon carries the

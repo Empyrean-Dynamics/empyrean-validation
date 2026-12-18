@@ -119,6 +119,275 @@ pub enum NonGravModel {
     FittedA2,
 }
 
+/// One JPL non-gravitational term of an object's SBDB solution, as a tool can hold it.
+///
+/// `A1`, `A2` and `A3` are the Marsden radial, transverse and normal accelerations, `Dt` the
+/// time delay applied to them (SBDB `DT`), and `Gr` the g(r) law's parameters (SBDB `ALN`, `R0`,
+/// `NM`, `NN`, `NK`) where they differ from the inverse-square law.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NgTerm {
+    A1,
+    A2,
+    A3,
+    Dt,
+    Gr,
+    /// SBDB `AMRAT`: the solar-radiation-pressure area-to-mass ratio, m^2/kg.
+    Amrat,
+    /// SBDB `RHO`: the bulk density a thermophysical Yarkovsky model is parameterised by,
+    /// kg/m^3 (JPL's Yarkovsky for Bennu, Farnocchia et al. 2021).
+    Rho,
+}
+
+impl NgTerm {
+    /// The term as the report words it.
+    pub fn label(self) -> &'static str {
+        match self {
+            NgTerm::A1 => "A1",
+            NgTerm::A2 => "A2",
+            NgTerm::A3 => "A3",
+            NgTerm::Dt => "DT",
+            NgTerm::Gr => "g(r)",
+            NgTerm::Amrat => "AMRAT",
+            NgTerm::Rho => "RHO",
+        }
+    }
+}
+
+/// Every term a tool that takes JPL's whole model holds.
+pub const ALL_NG_TERMS: &[NgTerm] = &[
+    NgTerm::A1,
+    NgTerm::A2,
+    NgTerm::A3,
+    NgTerm::Dt,
+    NgTerm::Gr,
+    NgTerm::Amrat,
+    NgTerm::Rho,
+];
+/// The Marsden terms with the delay: A1, A2, A3, DT and the g(r) parameters. No tool in the suite
+/// holds `AMRAT` or `RHO` in a propagation or an ephemeris row (the engine takes an AMRAT through
+/// `with_srp`, which the runners pass only on the uncertainty axes, from the covariance seed).
+pub const NG_TERMS_MARSDEN: &[NgTerm] =
+    &[NgTerm::A1, NgTerm::A2, NgTerm::A3, NgTerm::Dt, NgTerm::Gr];
+/// A1, A2, A3 and the g(r) parameters, with no delay term.
+pub const NG_TERMS_NO_DT: &[NgTerm] = &[NgTerm::A1, NgTerm::A2, NgTerm::A3, NgTerm::Gr];
+/// A gravity-only tool.
+pub const NG_TERMS_NONE: &[NgTerm] = &[];
+
+/// The reason a tool's rows of an object are excluded when the tool cannot hold the object's
+/// JPL force model: the terms the object needs and the tool lacks, named. `None` when the tool
+/// holds every required term, or when it does not start from a state and so is not asked.
+pub fn force_model_exclusion(contract: &ToolContract, required: &[NgTerm]) -> Option<String> {
+    if !contract.starts_from_state {
+        return None;
+    }
+    exclusion_for(contract.holds, required)
+}
+
+fn exclusion_for(holds: &[NgTerm], required: &[NgTerm]) -> Option<String> {
+    let missing: Vec<NgTerm> = required
+        .iter()
+        .filter(|t| !holds.contains(t))
+        .copied()
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let labels: Vec<&str> = missing.iter().map(|t| t.label()).collect();
+    let mut why = format!("{FORCE_MODEL_NOT_SUPPORTED}: {}", labels.join(", "));
+    let mut says: Vec<&str> = Vec::new();
+    if missing.contains(&NgTerm::Amrat) {
+        says.push("solar radiation pressure (AMRAT)");
+    }
+    if missing.contains(&NgTerm::Rho) {
+        says.push("a thermophysical Yarkovsky model (RHO)");
+    }
+    if !says.is_empty() {
+        why.push_str(&format!(" (JPL's model includes {})", says.join(" and ")));
+    }
+    Some(why)
+}
+
+/// The leading words of every force-model exclusion reason, the one string the harness, the
+/// runners and the report agree on.
+pub const FORCE_MODEL_NOT_SUPPORTED: &str = "force model not supported";
+
+/// How a sky position's light time is modelled. Horizons' astrometric quantity 1 is
+/// [`SkyLightTime::Newtonian`]: the distance divided by c, iterated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkyLightTime {
+    /// Distance over c, iterated.
+    Newtonian,
+    /// Newtonian plus the Sun's Shapiro delay, which Horizons' astrometric quantity does not carry.
+    ShapiroDelay,
+    /// The tool's source does not say; never compared.
+    Undeclared,
+}
+
+/// Solar light deflection in a tool's sky position. Horizons' astrometric quantity has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SolarDeflection {
+    None,
+    /// The Sun's deflection of the target's light minus that of the background stars.
+    Differential,
+    /// The Sun's deflection of the target's light alone.
+    Absolute,
+    Undeclared,
+}
+
+/// Stellar aberration in a tool's sky position. Horizons' astrometric quantity has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkyAberration {
+    None,
+    Stellar,
+    Undeclared,
+}
+
+/// The sky convention of a tool's RA/Dec: what it applies beyond the geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkyModel {
+    pub light_time: SkyLightTime,
+    pub deflection: SolarDeflection,
+    pub aberration: SkyAberration,
+}
+
+impl SkyModel {
+    /// JPL Horizons' astrometric RA/Dec (quantity 1): light time only, Newtonian, no solar
+    /// deflection, no aberration. The reference every tool's sky cell is compared with.
+    pub const HORIZONS_ASTROMETRIC: SkyModel = SkyModel {
+        light_time: SkyLightTime::Newtonian,
+        deflection: SolarDeflection::None,
+        aberration: SkyAberration::None,
+    };
+
+    /// What this convention applies that Horizons' astrometric does not, or does not declare,
+    /// in words. Empty when it equals the reference.
+    pub fn differences_from_reference(&self) -> Vec<&'static str> {
+        let mut d = Vec::new();
+        match self.deflection {
+            SolarDeflection::None => {}
+            SolarDeflection::Differential | SolarDeflection::Absolute => {
+                d.push("includes solar light deflection")
+            }
+            SolarDeflection::Undeclared => d.push("declares no solar light deflection model"),
+        }
+        match self.light_time {
+            SkyLightTime::Newtonian => {}
+            SkyLightTime::ShapiroDelay => d.push("includes the Shapiro light-time delay"),
+            SkyLightTime::Undeclared => d.push("declares no light-time model"),
+        }
+        match self.aberration {
+            SkyAberration::None => {}
+            SkyAberration::Stellar => d.push("includes stellar aberration"),
+            SkyAberration::Undeclared => d.push("declares no aberration model"),
+        }
+        d
+    }
+}
+
+/// The reason a tool's sky cells are not compared with Horizons' astrometric ones: its declared
+/// convention differs from the reference's, named. `None` when the tool reports no sky position,
+/// or its convention equals the reference's. A tool that reports a sky position and declares no
+/// convention is excluded by name.
+pub fn sky_exclusion(contract: &ToolContract) -> Option<String> {
+    contract.sky_out?;
+    let Some(model) = contract.sky_model else {
+        return Some(format!(
+            "sky convention undeclared: {} reports a sky position and declares neither light              time, deflection nor aberration; Horizons astrometric is light time only",
+            contract.id
+        ));
+    };
+    let d = model.differences_from_reference();
+    if d.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "sky convention differs from Horizons astrometric: {}; Horizons astrometric does not",
+            d.join(" and ")
+        ))
+    }
+}
+
+/// Where an orbit-determination fit starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OdStart {
+    /// The tool's own initial orbit determination from the observations.
+    OwnIod,
+    /// The initial orbit empyrean's own fit started from, made by the harness through the
+    /// engine. The 0.11.0 wrapper exposes no way to get it (`Context::determine` runs the IOD
+    /// and the differential correction in one call; `initial_orbits: None` is the only way to
+    /// run its IOD, and nothing returns the IOD state), so no tool is set up this way yet.
+    EmpyreanIod,
+    /// JPL's orbit (the plan row's catalog state): an answer the setup rules out. No tool may
+    /// declare it (a test pins that none does); it exists so that a setup that hands JPL's orbit
+    /// is a named, refused value, not an unrepresentable one.
+    JplState,
+    /// A tool that cannot start a fit from observations alone, started from a random offset of
+    /// JPL's orbit sized like a real initial orbit determination (kete's measured IOD distance
+    /// from JPL's orbit, `fixtures/od-start-scale.json`), in a direction drawn from JPL's
+    /// covariance in its own element space ([`crate::od_start`]). The engine returns no IOD state
+    /// to start them from (`determine` with `max_iterations: 0` was tried: it returns a converged
+    /// fit, not the IOD state; `tests/od_iod_route.rs`), so they need this help to start.
+    IodSizedOffset,
+}
+
+/// How an orbit-determination fit models non-gravitational forces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OdModel {
+    /// The tool chooses the model itself from the data.
+    Automatic,
+    /// The tool is told which terms to estimate (the names JPL estimated for the object), and
+    /// estimates their values itself; these are the terms it can estimate at all.
+    Estimates(&'static [NgTerm]),
+    /// The tool cannot estimate a non-gravitational term here: the fit is gravity-only.
+    GravityOnly,
+}
+
+/// How a tool's orbit-determination fit is set up, with the evidence from its source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OdSetup {
+    pub start: OdStart,
+    pub model: OdModel,
+    pub evidence: &'static str,
+}
+
+impl OdSetup {
+    /// The start as the card words it.
+    pub fn start_label(&self) -> &'static str {
+        match self.start {
+            OdStart::OwnIod => "own IOD",
+            OdStart::EmpyreanIod => "started from empyrean's IOD",
+            OdStart::JplState => "started from JPL's orbit",
+            OdStart::IodSizedOffset => crate::od_start::START_LABEL,
+        }
+    }
+
+    /// The model as the card words it.
+    pub fn model_label(&self) -> String {
+        match self.model {
+            OdModel::Automatic => "automatic".to_string(),
+            OdModel::Estimates(t) => {
+                let l: Vec<&str> = t.iter().map(|x| x.label()).collect();
+                format!(
+                    "told to estimate the terms JPL estimated, of {}",
+                    l.join(", ")
+                )
+            }
+            OdModel::GravityOnly => "gravity-only (cannot estimate non-grav)".to_string(),
+        }
+    }
+
+    /// Whether the setup hands the tool an answer (JPL's orbit).
+    pub fn gives_jpl_answer(&self) -> bool {
+        self.start == OdStart::JplState
+    }
+
+    /// Whether the tool needed help to start: it cannot start from observations alone, so its fit
+    /// is drawn apart from the tools that can (a different tone and hatching on the cards).
+    pub fn needed_help_to_start(&self) -> bool {
+        self.start == OdStart::IodSizedOffset
+    }
+}
+
 /// The declared native conventions of one tool.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ToolContract {
@@ -137,9 +406,24 @@ pub struct ToolContract {
     /// Its fitted orbit and covariance; `None` when it fits none.
     pub fit_out: Option<FitConvention>,
     pub epoch: EpochReporting,
+    /// How it treats non-gravitational terms in orbit determination.
     pub nongrav: NonGravModel,
+    /// The JPL non-gravitational terms it can hold in a propagation or an ephemeris, from its
+    /// source. An object whose SBDB solution needs a term outside this list is excluded from the
+    /// tool's propagation and ephemeris cells by name ([`force_model_exclusion`]).
+    pub holds: &'static [NgTerm],
+    /// Where the tool's source shows what it holds (file and line in its pinned source).
+    pub holds_evidence: &'static str,
+    /// How its orbit-determination fit starts and models non-grav, with the evidence; `None` for
+    /// a tool that fits nothing.
+    pub od_setup: Option<OdSetup>,
     /// The light-time model of its sky positions, in words (declared, not computed).
     pub light_time_model: &'static str,
+    /// What its sky position applies beyond light time; `None` when it reports no sky position.
+    /// Compared with Horizons' astrometric only when equal to it ([`sky_exclusion`]).
+    pub sky_model: Option<SkyModel>,
+    /// Where the tool's source shows the light-time, deflection and aberration it applies.
+    pub sky_evidence: &'static str,
     /// Whether the tool's fitted orbit carries a covariance the harness reads.
     pub fit_covariance: bool,
     /// Whether it can start from a given state. A tool that cannot (find_orb propagates the
@@ -280,6 +564,18 @@ pub fn prepare_input(
     basis: Basis,
     engine: &dyn Engine,
 ) -> Result<ToolInput, String> {
+    prepare_input_with(c, basis, engine, true)
+}
+
+/// [`prepare_input`], with the UTC target either required (the engine's conversion must succeed,
+/// else the error names the epoch) or not formed at all (an identity conversion has no engine and
+/// provides none). A UTC conversion that fails is never read as "no UTC target".
+fn prepare_input_with(
+    c: &CatalogState,
+    basis: Basis,
+    engine: &dyn Engine,
+    want_utc: bool,
+) -> Result<ToolInput, String> {
     let state = [c.pos[0], c.pos[1], c.pos[2], c.vel[0], c.vel[1], c.vel[2]];
     let s = engine.move_state(
         c.epoch_mjd_tdb,
@@ -288,9 +584,19 @@ pub fn prepare_input(
         (basis.frame, basis.origin),
     )?;
     let in_scale = |tdb: f64| basis.scale.from_tdb(tdb, engine);
-    // The UTC target is the engine's, for tools whose ephemeris task takes one; with no
-    // engine (an identity conversion) the target in UTC is simply not provided.
-    let utc = engine.mjd_utc_of_tdb(c.target_mjd_tdb).ok();
+    // The UTC target is the engine's, for tools whose ephemeris task takes one. A conversion
+    // that fails is an error naming the epoch; only an identity conversion, which has no engine,
+    // provides none.
+    let utc = if want_utc {
+        Some(engine.mjd_utc_of_tdb(c.target_mjd_tdb).map_err(|e| {
+            format!(
+                "the UTC target epoch of MJD {} TDB could not be formed by the engine: {e}",
+                c.target_mjd_tdb
+            )
+        })?)
+    } else {
+        None
+    };
     let k = 1.0 / basis.dist.to_au();
     Ok(ToolInput {
         frame: crate::convert::frame_label(basis.frame).to_string(),
@@ -314,7 +620,7 @@ pub fn identity_inputs(c: &CatalogState, contract: &ToolContract) -> Result<Tool
             contract.id
         ));
     }
-    prepare_input(c, Basis::CATALOG, &NoEngine)
+    prepare_input_with(c, Basis::CATALOG, &NoEngine, false)
 }
 
 /// Refuse, by name, a native state whose labels differ from the contract's.
@@ -409,22 +715,50 @@ pub fn identity_outputs(
     }
 }
 
+/// The Sun's Shapiro delay as a length, the largest a sky row can carry, km. A delay of
+/// \\( (1+\\gamma)\\,GM_\\odot/c^3\\,\\ln\\frac{r_o+r_t+\\rho}{r_o+r_t-\\rho} \\) is, as a length,
+/// \\( 2GM_\\odot/c^2 = 2.953 \\) km times the logarithm, which is 2 to 5 for rays that miss the Sun
+/// by more than a few degrees and stays below 14 for a ray within 0.3 degrees of it (the
+/// logarithm is \\( \\ln(4 r_o r_t / b^2) \\) for impact parameter \\( b \\)): 41 km.
+const SHAPIRO_DELAY_MAX_KM: f64 = 41.0;
+
+/// How far a range may be from c times the light time of the same ray: the largest of the Shapiro
+/// delay and one part in 1e5 of the range.
+///
+/// What the guard exists to tell apart is the range at the emission instant (light-time
+/// corrected, what the light time measures) from the range at the observation instant: they
+/// differ by \\( \\dot\\rho\\,\\tau \\), a fraction \\( \\dot\\rho/c \\) of the range, which is
+/// \\( 3\\times10^{-5} \\) at a closing speed of 9 km/s (the typical relative speed of a near-Earth
+/// object is 5 to 30 km/s). A tolerance of 1e-5 sits below that, and the Shapiro allowance sits
+/// well below it for every range over 0.01 au (41 km is 2.7e-7 of 1 au). A wrong origin (the
+/// range against twice the observer) is off by order one and is refused at any tolerance.
+pub fn range_vs_light_time_tolerance_au(range_au: f64) -> f64 {
+    (SHAPIRO_DELAY_MAX_KM / crate::compare::AU_KM).max(1.0e-5 * range_au)
+}
+
 /// A sky result in radians and au (the unit conversions of a sky position are
 /// the contract's declared units, applied once).
 pub fn sky_outputs(contract: &ToolContract, s: &NativeSky) -> Result<ComparableResult, String> {
     check_sky_labels(contract, s)?;
-    // A geometric range and a relativistic light time describe one distance: they agree to
-    // the Shapiro delay (1e-4 of the range here). If they do not, the state the tool's fields
-    // were read from is not what the runner took it for, and the row is refused by name.
+    // A geometric range and a relativistic light time describe one distance: the range at the
+    // emission instant, \\( \\rho \\), and \\( c\\,\\tau \\) with \\( \\tau \\) the light time, which
+    // differ only by the Sun's Shapiro delay. If they differ by more, the tool's state fields
+    // are not what the runner took them for, and the row is refused by name.
     if let (Some(range), Some(lt)) = (s.range_au(), s.light_time_d)
         && s.light_time_includes.is_some()
-        && !(range > 0.0 && (range - lt * crate::convert::C_AU_PER_DAY).abs() <= 1e-4 * range)
     {
-        return Err(format!(
-            "{}: the geometric range {range} au disagrees with the light time {lt} d beyond the \
-             relativistic delay: the tool's state fields are not what the runner read",
-            contract.id
-        ));
+        let c_tau = lt * crate::convert::C_AU_PER_DAY;
+        let tol = range_vs_light_time_tolerance_au(range);
+        if !(range > 0.0 && (range - c_tau).abs() <= tol) {
+            return Err(format!(
+                "{}: the range {range} au disagrees with c times the light time ({c_tau} au) by \
+                 {:.3e} au, beyond the {tol:.3e} au the relativistic delay allows: the tool's \
+                 state fields are not what the runner read (a range at the observation instant, \
+                 or one taken against the wrong origin, is not the light-time-corrected range)",
+                contract.id,
+                (range - c_tau).abs()
+            ));
+        }
     }
     Ok(ComparableResult::Sky {
         ra_rad: s.ra_rad(),
@@ -628,7 +962,12 @@ identity_adapter!(
         fit_out: None,
         epoch: EXACT,
         nongrav: NonGravModel::JplHeld,
+        holds: NG_TERMS_NO_DT,
+        holds_evidence: "runners/assist/run_assist.py:308-333 sets particle_params (A1, A2, A3) and extras.alpha, nk, nm, nn, r0 (ASSIST src/forces.c reads those and no delay); the runner has no DT argument",
+        od_setup: None,
         light_time_model: "not applicable: state propagation only",
+        sky_model: None,
+        sky_evidence: "not applicable: ASSIST integrates a state and reports no sky position",
         fit_covariance: false,
         starts_from_state: true,
     }
@@ -648,7 +987,20 @@ identity_adapter!(
         fit_out: fit(ECL, SUN, ECL, Scale::Tt),
         epoch: EXACT,
         nongrav: NonGravModel::None,
+        holds: NG_TERMS_NONE,
+        holds_evidence: "find_orb fits its own orbit and cannot start from JPL state (starts_from_state is false), so the force-model rule is not applied",
+        od_setup: Some(OdSetup {
+            start: OdStart::OwnIod,
+            model: OdModel::GravityOnly,
+            evidence: "`fo` runs on the observation file alone (run_findorb.py:308): its own IOD; no environ.dat key and no fo.cpp option (fo.cpp:625-680) selects a non-gravitational model (it is chosen from a prior-orbit file or the interactive menu, findorb.cpp:3670), so it cannot be told which terms to estimate non-interactively: gravity-only"
+        }),
         light_time_model: "find_orb own; not reported in the result",
+        sky_model: Some(SkyModel {
+            light_time: SkyLightTime::Newtonian,
+            deflection: SolarDeflection::Differential,
+            aberration: SkyAberration::None
+        }),
+        sky_evidence: "find_orb/orb_func.cpp:755 use_light_bending = 1 and :786 light_bending() inside light_time_lag (:757-790); the observables ephemeris path (ephem0.cpp:2638-2643) turns bending off only when the environment sets DISABLE_LIGHT_BENDING, which runners/findorb/run_findorb.py does not set; no aberration term in ephem0.cpp",
         fit_covariance: true,
         starts_from_state: false,
     }
@@ -670,12 +1022,24 @@ engine_adapter!(
             reports: true,
             resolution_us: OORB_EPOCH_RESOLUTION_US,
             sky_resolution_us: OORB_SKY_EPOCH_RESOLUTION_US,
-            sky_independent: true,
+            // The ephemeris task prints the UTC instant it built from the `--start-mjd-utc` it was
+            // given (oorb.f90:7111-7113, printed at 7191-7195): a round trip, not an independent
+            // epoch (CONTRACT.md row 4 says what it does check).
+            sky_independent: false,
             independent: true,
-            note: "prints its propagated epoch (MJD TT) to 8 decimals and its ephemeris epoch (MJD UTC) to 10",
+            note: "prints its propagated epoch (MJD TT) to 8 decimals; its ephemeris epoch (MJD UTC, 10 decimals) is the --start-mjd-utc it was given, built into a time and printed back: a round trip of the UTC-TT conversion, not an independent epoch",
         },
         nongrav: NonGravModel::None,
-        light_time_model: "iterative Newtonian solution (default from commit 2334c5c; at most 3 mas from the single-step commit, measured)",
+        holds: NG_TERMS_NONE,
+        holds_evidence: "classes/Orbit_class.f90 has no non-gravitational term (grep yarkovsky|nongrav|marsden: 0 matches); runners/oorb/run_oorb.py NONGRAV_UNSUPPORTED",
+        od_setup: None,
+        light_time_model: "iterative solution of distance over c plus the Sun's Shapiro delay (Orbit_class.f90:5431-5441; default from commit 2334c5c, at most 3 mas from the single-step commit, measured)",
+        sky_model: Some(SkyModel {
+            light_time: SkyLightTime::ShapiroDelay,
+            deflection: SolarDeflection::Absolute,
+            aberration: SkyAberration::None
+        }),
+        sky_evidence: "classes/Orbit_class.f90:4788-4812 applies the Sun's relativistic light deflection to the unit vector (Mignard, Karttunen p146); :5431-5441 adds the Shapiro log term 2 mu/c^3 ln(...) to the light time; no stellar aberration in getEphemeris (:4735-4815)",
         fit_covariance: false,
         starts_from_state: true,
     }
@@ -696,7 +1060,16 @@ engine_adapter!(
         fit_out: fit(ECL, SUN, ECL, Scale::Tt),
         epoch: EXACT,
         nongrav: NonGravModel::FittedA2,
+        holds: NG_TERMS_NONE,
+        holds_evidence: "orbit fit only: it fits its own A2 (OD), no propagation or ephemeris rows",
+        od_setup: Some(OdSetup {
+            start: OdStart::IodSizedOffset,
+            model: OdModel::Estimates(&[NgTerm::A2]),
+            evidence: "`neofit2.x` refits a prior and never does blind IOD (run_orbfit.py:10-40), so it cannot start from observations alone: the seed is the IOD-sized random offset of JPL's orbit the harness prepared (`od_start` in the tool-inputs sidecar, the same start as GRSS, `src/od_start.rs`), never JPL's orbit; the `.ngr` option file (fits A2) is chosen by the NAMES in `od_estimate_terms` (any of A1, A2, A3), never by JPL's values"
+        }),
         light_time_model: "not applicable: orbit fit only",
+        sky_model: None,
+        sky_evidence: "not applicable: orbit fit only",
         fit_covariance: true,
         starts_from_state: true,
     }
@@ -716,7 +1089,16 @@ identity_adapter!(
         fit_out: fit(ICRF, SSB, ICRF, Scale::Tdb),
         epoch: EXACT,
         nongrav: NonGravModel::OwnLadder,
+        holds: NG_TERMS_NONE,
+        holds_evidence: "orbit fit only: it adopts its own terms (OD), no propagation or ephemeris rows",
+        od_setup: Some(OdSetup {
+            start: OdStart::OwnIod,
+            model: OdModel::Automatic,
+            evidence: "layup.orbitfit runs its own IOD and `fit_nongrav=auto` (fit_one.py:89); no `initial_guess` is passed (`--guess` is optional in fit_one.py:42, and run_layup.py never sets it)"
+        }),
         light_time_model: "not applicable: orbit fit only",
+        sky_model: None,
+        sky_evidence: "not applicable: orbit fit only",
         fit_covariance: true,
         starts_from_state: true,
     }
@@ -736,7 +1118,20 @@ identity_adapter!(
         fit_out: fit(ICRF, SSB, ICRF, Scale::Tdb),
         epoch: STATE_ONLY,
         nongrav: NonGravModel::JplHeldNoDt,
+        holds: NG_TERMS_NO_DT,
+        holds_evidence: "grss 4.5.7 src/force.cpp:701-717 reads a1, a2, a3, alpha, r0_au, m, n, k and no delay",
+        od_setup: Some(OdSetup {
+            start: OdStart::IodSizedOffset,
+            model: OdModel::Estimates(&[NgTerm::A1, NgTerm::A2, NgTerm::A3]),
+            evidence: "GRSS has no IOD (`FitSimulation(x_init, ...)` requires a start, fit_simulation.py:491) and the engine returns no IOD state (`determine` with max_iterations 0 returns a converged fit), so it cannot start from observations alone: the start is the IOD-sized random offset of JPL's orbit the harness prepared (`od_start` in the tool-inputs sidecar, the same start as OrbFit, `src/od_start.rs`; `run_grss.py` _seed_state, carried gravity-only), never JPL's orbit; the model is set: a1/a2/a3 named in `od_estimate_terms` are free parameters of x_init (fit_simulation.py _x_dict_to_nongrav_params), no JPL value held; no DT term"
+        }),
         light_time_model: "relativistic (Shapiro) light time, solved by GRSS",
+        sky_model: Some(SkyModel {
+            light_time: SkyLightTime::ShapiroDelay,
+            deflection: SolarDeflection::Differential,
+            aberration: SkyAberration::None
+        }),
+        sky_evidence: "grss 4.5.7 src/interpolate.cpp:307 get_glb_correction (src/observe.cpp:31-136, differential solar deflection, absolute on target and relative to stars); interpolate.cpp:377-381 adds get_delta_delay_relativistic (observe.cpp:516-557, Shapiro) to the light time; stellar aberration is commented out (interpolate.cpp:197-201)",
         fit_covariance: true,
         starts_from_state: true,
     }
@@ -756,7 +1151,16 @@ engine_adapter!(
         fit_out: fit(ICRF, SSB, ICRF, Scale::Tdb),
         epoch: EXACT,
         nongrav: NonGravModel::None,
-        light_time_model: "adam-core own (aberration and light time as the tool computes them)",
+        holds: NG_TERMS_NO_DT,
+        holds_evidence: "runners/adam-core/adam_core_common.py:269-299 maps A1/A2/A3 and ALN/R0/NM/NN/NK; adam_core 0.8.0 NonGravitationalParameters has no DT, so a delay is named unsupported",
+        od_setup: Some(OdSetup {
+            start: OdStart::OwnIod,
+            model: OdModel::GravityOnly,
+            evidence: "CORE_OD_V1 carries a complete IOD stage (adam_core/orbit_determination/profiles.py:12,96-101); the pipeline has no non-gravitational fit parameter (non_gravitational_parameters is only carried from the seed, fitted_orbits.py:205)"
+        }),
+        light_time_model: "adam-core own: iterated distance over c, no stellar aberration (the option defaults to off)",
+        sky_model: Some(SkyModel::HORIZONS_ASTROMETRIC),
+        sky_evidence: "adam_core_rs_coords 0.8.0 src/ephemeris.rs:511 light time rho / c (iterated); src/propagation/ephemeris.rs:44 stellar_aberration false by default and not set by runners/adam-core; no deflection or Shapiro term in the crate (grep: none)",
         fit_covariance: true,
         starts_from_state: true,
     }
@@ -775,7 +1179,16 @@ engine_adapter!(
         fit_out: fit(ICRF, SSB, ICRF, Scale::Tdb),
         epoch: EXACT,
         nongrav: NonGravModel::None,
-        light_time_model: "adam-core own (aberration and light time as the tool computes them)",
+        holds: NG_TERMS_NO_DT,
+        holds_evidence: "runners/adam-core-rust/src/plan.rs:57-99 maps A1/A2/A3 and ALN/R0/NM/NN/NK; a non-zero DT is named unsupported (`nongrav dt`)",
+        od_setup: Some(OdSetup {
+            start: OdStart::OwnIod,
+            model: OdModel::GravityOnly,
+            evidence: "the same `CORE_OD_V1` through adam_core::run_od (runners/adam-core-rust/src/od.rs)"
+        }),
+        light_time_model: "adam-core own: iterated distance over c, no stellar aberration (the option defaults to off)",
+        sky_model: Some(SkyModel::HORIZONS_ASTROMETRIC),
+        sky_evidence: "adam_core_rs_coords 0.8.0 src/ephemeris.rs:511 light time rho / c (iterated); EphemerisOptions::default() src/propagation/ephemeris.rs:34-50 stellar_aberration false, used by runners/adam-core-rust/src/main.rs:367-372; no deflection or Shapiro term (grep: none)",
         fit_covariance: true,
         starts_from_state: true,
     }
@@ -783,7 +1196,12 @@ engine_adapter!(
 
 // kete takes an equatorial barycentric state (identity in) and returns its propagated state in
 // the ecliptic about the barycentre (its fit about the Sun, labelled per state): the output is
-// moved by the engine.
+// moved by the engine. Measured on kete 3.3.0 (one offline propagation per input frame, in
+// `runners/kete/tests/test_run_kete.py`): `propagate_n_body`, which the runner calls, returns the
+// ecliptic frame whatever frame the state went in (equatorial or ecliptic), about the centre it
+// was given; `propagate_two_body` returns the input frame, which the runner uses only for its
+// light-time step-backs and converts to equatorial itself. The runner labels the frame it reads
+// off the returned State, so the label, this contract and the harness agree on one frame.
 pub struct Kete;
 impl ToolAdapter for Kete {
     const CONTRACT: ToolContract = ToolContract {
@@ -804,7 +1222,16 @@ impl ToolAdapter for Kete {
             note: "reports the epoch of its State (an f64 JD, 40 us step); its sky evaluation reports none",
         },
         nongrav: NonGravModel::JplHeld,
+        holds: NG_TERMS_MARSDEN,
+        holds_evidence: "runners/kete/run_kete.py:326-346 passes A1, A2, A3, alpha, r_0, m, n, k and dt to NonGravModel.new_comet",
+        od_setup: Some(OdSetup {
+            start: OdStart::OwnIod,
+            model: OdModel::Estimates(&[NgTerm::A1, NgTerm::A2, NgTerm::A3]),
+            evidence: "`initial_orbit_determination` seeds `fit_orbit` (run_kete.py); the fit is told the NAMES JPL estimated (tool-inputs `od_estimate_terms`) and frees those of A1-A3 with NaN in `NonGravModel.new_comet` (kete docs: NaN terms are fit); kete cannot estimate DT, AMRAT or RHO",
+        }),
         light_time_model: "runner-composed from kete calls: three two-body step-backs with kete's own c, Newtonian",
+        sky_model: Some(SkyModel::HORIZONS_ASTROMETRIC),
+        sky_evidence: "runners/kete/run_kete.py:411-416 composes the light time by three two-body step-backs with kete's own c and subtracts positions; no deflection or aberration call",
         fit_covariance: false,
         starts_from_state: true,
     };
@@ -829,7 +1256,12 @@ identity_adapter!(
         fit_out: None,
         epoch: REQUESTED_ONLY,
         nongrav: NonGravModel::None,
+        holds: NG_TERMS_NONE,
+        holds_evidence: "runners/jorbit/run_jorbit.py:108 `none: jorbit models gravity only`; jorbit 1.7.3 has no non-gravitational term",
+        od_setup: None,
         light_time_model: "jorbit own (light travel time from dense output)",
+        sky_model: Some(SkyModel::HORIZONS_ASTROMETRIC),
+        sky_evidence: "jorbit 1.7.3 astrometry/sky_projection.py:96-165 on_sky: backward Taylor step by the light travel time, no deflection or aberration (grep of jorbit/astrometry: none)",
         fit_covariance: false,
         starts_from_state: true,
     }
@@ -850,7 +1282,12 @@ macro_rules! channel {
                 fit_out: fit(ICRF, SSB, ICRF, Scale::Tdb),
                 epoch: EXACT,
                 nongrav: NonGravModel::JplHeld,
+                holds: NG_TERMS_MARSDEN,
+                holds_evidence: "runners/rust/src/runner.rs:721-723 with_nongrav, with_g_function and with_non_grav_dt: the engine takes A1, A2, A3, g(r) and DT",
+                od_setup: Some(OdSetup { start: OdStart::OwnIod, model: OdModel::Automatic, evidence: "`determine(&obs, None, &ODConfig)` with solve_for Auto and no seed (runners/rust/src/runner.rs, od_config)" }),
                 light_time_model: "engine own, Newtonian",
+                sky_model: Some(SkyModel::HORIZONS_ASTROMETRIC),
+                sky_evidence: "the engine's ephemeris is light time only: no deflection, no aberration (owner's list, validation contract rule 4)",
                 fit_covariance: true,
                 starts_from_state: true,
             }
@@ -1412,6 +1849,324 @@ mod tests {
                 }
                 other => panic!("{other:?}"),
             }
+        }
+    }
+    /// Every tool declares, from its source, the JPL non-gravitational terms it can hold and the
+    /// sky convention of its RA/Dec, each with the evidence; a tool that reports a sky position
+    /// declares a convention and one that reports none declares none.
+    #[test]
+    fn every_tool_declares_its_force_terms_and_sky_convention_with_evidence() {
+        for a in ADAPTERS {
+            let c = a.contract;
+            assert!(
+                c.holds_evidence.len() > 20,
+                "{}: no force-model evidence",
+                c.id
+            );
+            assert!(c.sky_evidence.len() > 20, "{}: no sky evidence", c.id);
+            assert_eq!(
+                c.sky_out.is_some(),
+                c.sky_model.is_some(),
+                "{}: a sky position and its convention are declared together",
+                c.id
+            );
+        }
+    }
+
+    /// Which tools' sky cells are compared with Horizons' astrometric position, and why the
+    /// others are not: from each tool's declared convention, not hand-listed in the report.
+    #[test]
+    fn only_a_tool_whose_sky_convention_equals_horizons_is_compared() {
+        let compared = [
+            "rust",
+            "python",
+            "c",
+            "cli",
+            "core",
+            "adam-core",
+            "adam-core-rust",
+            "kete",
+            "jorbit",
+        ];
+        for id in compared {
+            let c = adapter(id).unwrap().contract;
+            assert_eq!(
+                sky_exclusion(c),
+                None,
+                "{id} is light time only and is compared"
+            );
+        }
+        for (id, words) in [
+            ("grss", vec!["includes solar light deflection", "Shapiro"]),
+            ("oorb", vec!["includes solar light deflection", "Shapiro"]),
+            ("findorb", vec!["includes solar light deflection"]),
+        ] {
+            let why = sky_exclusion(adapter(id).unwrap().contract)
+                .unwrap_or_else(|| panic!("{id} is compared"));
+            for w in words {
+                assert!(why.contains(w), "{id}: {why}");
+            }
+            assert!(
+                why.ends_with("Horizons astrometric does not"),
+                "{id}: {why}"
+            );
+        }
+        // A tool that reports no sky position has no sky cell to leave out.
+        for id in ["assist", "orbfit", "layup"] {
+            assert_eq!(sky_exclusion(adapter(id).unwrap().contract), None, "{id}");
+        }
+        // OpenOrb's light time is not "Newtonian": it carries the Shapiro term.
+        assert!(OpenOrb::CONTRACT.light_time_model.contains("Shapiro"));
+        assert!(!OpenOrb::CONTRACT.light_time_model.contains("Newtonian"));
+    }
+
+    /// An undeclared convention is excluded by name, a mismatched one is excluded and says what
+    /// differs, and a matching one is compared. Each is a planted change of one contract.
+    #[test]
+    fn an_undeclared_or_mismatched_sky_convention_is_excluded_by_name_and_a_matching_one_compared()
+    {
+        let mut k = AdamCoreRust::CONTRACT;
+        assert_eq!(sky_exclusion(&k), None, "matching: compared");
+        k.sky_model = None;
+        let why = sky_exclusion(&k).expect("undeclared is excluded");
+        assert!(
+            why.contains("adam-core-rust") && why.contains("undeclared"),
+            "{why}"
+        );
+        let mut k = AdamCoreRust::CONTRACT;
+        k.sky_model = Some(SkyModel {
+            aberration: SkyAberration::Stellar,
+            ..SkyModel::HORIZONS_ASTROMETRIC
+        });
+        let why = sky_exclusion(&k).expect("a mismatch is excluded");
+        assert!(why.contains("stellar aberration"), "{why}");
+        let mut k = AdamCoreRust::CONTRACT;
+        k.sky_model = Some(SkyModel {
+            deflection: SolarDeflection::Undeclared,
+            ..SkyModel::HORIZONS_ASTROMETRIC
+        });
+        assert!(
+            sky_exclusion(&k)
+                .unwrap()
+                .contains("declares no solar light deflection")
+        );
+    }
+
+    /// A tool is scored only on objects whose JPL force model it can hold: the terms missing are
+    /// named, and a tool that holds every term, or that is asked for none, is not excluded.
+    #[test]
+    fn a_tool_that_cannot_hold_a_required_term_is_excluded_naming_the_term() {
+        use NgTerm::*;
+        let reason =
+            |id: &str, req: &[NgTerm]| force_model_exclusion(adapter(id).unwrap().contract, req);
+        assert_eq!(
+            reason("assist", &[A1, A2, A3, Dt, Gr]).as_deref(),
+            Some("force model not supported: DT")
+        );
+        assert_eq!(reason("assist", &[A1, A2, Gr]), None);
+        assert_eq!(
+            reason("grss", &[A1, Dt]).as_deref(),
+            Some("force model not supported: DT")
+        );
+        assert_eq!(
+            reason("adam-core-rust", &[A3, Dt]).as_deref(),
+            Some("force model not supported: DT")
+        );
+        assert_eq!(
+            reason("adam-core", &[Dt]).as_deref(),
+            Some("force model not supported: DT")
+        );
+        assert_eq!(
+            reason("oorb", &[A2, Gr]).as_deref(),
+            Some("force model not supported: A2, g(r)")
+        );
+        assert_eq!(
+            reason("jorbit", &[A1]).as_deref(),
+            Some("force model not supported: A1")
+        );
+        assert_eq!(reason("oorb", &[]), None);
+        for id in ["kete", "rust", "python", "c", "cli", "core"] {
+            assert_eq!(
+                reason(id, &[A1, A2, A3, Dt, Gr]),
+                None,
+                "{id} holds every term"
+            );
+        }
+        // find_orb fits its own orbit: the force-model rule is not applied to it.
+        assert_eq!(reason("findorb", &[A1, Dt]), None);
+        // The leading words are the one string the harness, the runners and the report share.
+        assert!(FORCE_MODEL_NOT_SUPPORTED.starts_with("force model"));
+    }
+    /// The range-versus-light-time guard tells the range at the emission instant (the one c times
+    /// the light time measures) from the instantaneous one: the two differ by a fraction
+    /// rho_dot / c of the range, 3e-5 at 9 km/s, and the tolerance is below it; the Sun's
+    /// Shapiro delay (tens of km) stays inside it; a range against the wrong origin is refused.
+    #[test]
+    fn the_range_guard_separates_the_instantaneous_range_from_the_light_time_corrected_one() {
+        let c = crate::convert::C_AU_PER_DAY;
+        let sky = |range: f64, lt_range: f64| NativeSky {
+            angle: Angle::Arcsec,
+            ra: 1.0,
+            dec: 1.0,
+            range: Some((range, Dist::Au)),
+            light_time_d: Some(lt_range / c),
+            light_time_includes: Some("relativistic_delay".into()),
+            epoch: None,
+        };
+        let grss = Grss::CONTRACT;
+        let r = 1.2_f64;
+        // The same ray: the light time is the range over c plus the Shapiro delay (30 km).
+        let shapiro = 30.0 / crate::compare::AU_KM;
+        assert!(sky_outputs(&grss, &sky(r, r + shapiro)).is_ok());
+        // The instantaneous range at a closing speed of 9 km/s: 3e-5 of the range, refused.
+        let inst = r * (1.0 + 3.0e-5);
+        let e = sky_outputs(&grss, &sky(inst, r)).unwrap_err();
+        assert!(
+            e.contains("grss") && e.contains("light-time-corrected"),
+            "{e}"
+        );
+        // The old GRSS value: the observer-relative state minus the barycentric observer, which
+        // is |r_t - 2 r_o|, nowhere near the light-time range.
+        let rel = [0.5_f64, 0.0, 0.0];
+        let obs = [0.2_f64, 0.9, 0.1];
+        let old =
+            ((rel[0] - obs[0]).powi(2) + (rel[1] - obs[1]).powi(2) + (rel[2] - obs[2]).powi(2))
+                .sqrt();
+        assert!(
+            sky_outputs(&grss, &sky(old, 0.5)).is_err(),
+            "old value {old}"
+        );
+        // A tool that labels no relativistic delay is not asked (the engine's Newtonian light
+        // time and range come from one iteration).
+        let mut s = sky(old, 0.5);
+        s.light_time_includes = None;
+        s.angle = Angle::Rad;
+        assert!(sky_outputs(&EmpyreanRust::CONTRACT, &s).is_ok());
+        // The tolerance's two parts, derived in its comment: 41 km for the Shapiro delay, 1e-5 of
+        // the range, both under rho_dot / c (3e-5) beyond 0.03 au.
+        assert!(range_vs_light_time_tolerance_au(1.0) < 3.0e-5);
+        assert!(range_vs_light_time_tolerance_au(0.001) >= 41.0 / crate::compare::AU_KM);
+    }
+    /// A UTC conversion that fails is an error naming the epoch, never "no UTC target": the
+    /// engine path refuses, the identity path (no engine, no UTC) provides none.
+    #[test]
+    fn a_failed_utc_conversion_is_an_error_by_name_not_a_missing_target() {
+        let e = prepare_input(&catalog(), Basis::CATALOG, &NoEngine).unwrap_err();
+        assert!(
+            e.contains("UTC target epoch of MJD 61230.25 TDB") && e.contains("needs the engine"),
+            "{e}"
+        );
+        let ok = identity_inputs(&catalog(), &EmpyreanRust::CONTRACT).unwrap();
+        assert_eq!(ok.target_mjd_utc, None);
+        // The engine-prepared inputs of a tool that takes a UTC target carry it.
+        struct Utc;
+        impl Engine for Utc {
+            fn move_state(
+                &self,
+                _: f64,
+                s: [f64; 6],
+                _: (FitFrame, FitOrigin),
+                _: (FitFrame, FitOrigin),
+            ) -> Result<[f64; 6], String> {
+                Ok(s)
+            }
+            fn mjd_utc_of_tdb(&self, t: f64) -> Result<f64, String> {
+                Ok(t - 69.184 / 86_400.0)
+            }
+            fn mjd_tdb_of_utc(&self, t: f64) -> Result<f64, String> {
+                Ok(t + 69.184 / 86_400.0)
+            }
+        }
+        let ok = prepare_input(&catalog(), Basis::CATALOG, &Utc).unwrap();
+        assert_eq!(ok.target_mjd_utc, Some(61230.25 - 69.184 / 86_400.0));
+    }
+
+    /// Bennu's model (AMRAT and RHO) has terms no tool holds: every tool is excluded, with the
+    /// words the owner asked for.
+    #[test]
+    fn terms_no_tool_holds_exclude_every_tool() {
+        use NgTerm::*;
+        for a in ADAPTERS.iter().filter(|a| a.contract.starts_from_state) {
+            let why = force_model_exclusion(a.contract, &[Amrat, Rho]).unwrap();
+            assert!(
+                why.starts_with("force model not supported: AMRAT, RHO")
+                    && why.contains("solar radiation pressure (AMRAT)")
+                    && why.contains("a thermophysical Yarkovsky model (RHO)"),
+                "{}: {why}",
+                a.contract.id
+            );
+        }
+    }
+    /// The per-fit labels the card shows, from each tool's declared setup. The two tools with no
+    /// IOD of their own are started from an IOD-sized offset of JPL's orbit and say they needed
+    /// help (the engine returns no IOD state, `tests/od_iod_route.rs`); NO tool is started from
+    /// JPL's orbit itself; no tool holds a JPL non-grav value; every tool that fits declares how
+    /// it models non-grav. Mutations: give kete `IodSizedOffset` (the needed-help list fails), give
+    /// grss `JplState` (the label and the JPL-answer list fail).
+    #[test]
+    fn every_fit_has_a_start_and_model_label_and_only_two_needed_help_and_none_start_from_jpl() {
+        let label = |id: &str| {
+            let s = adapter(id)
+                .unwrap()
+                .contract
+                .od_setup
+                .unwrap_or_else(|| panic!("{id}"));
+            (s.start_label().to_string(), s.model_label())
+        };
+        assert_eq!(label("rust"), ("own IOD".into(), "automatic".into()));
+        assert_eq!(label("layup"), ("own IOD".into(), "automatic".into()));
+        assert_eq!(
+            label("findorb"),
+            (
+                "own IOD".into(),
+                "gravity-only (cannot estimate non-grav)".into()
+            )
+        );
+        assert_eq!(
+            label("adam-core").1,
+            "gravity-only (cannot estimate non-grav)"
+        );
+        assert!(
+            label("kete")
+                .1
+                .starts_with("told to estimate the terms JPL estimated, of A1, A2, A3")
+        );
+        for id in ["grss", "orbfit"] {
+            assert_eq!(
+                label(id).0,
+                "cannot start from observations without an initial orbit; started from an \
+                 IOD-sized offset of JPL's orbit",
+                "{id}"
+            );
+            assert!(label(id).1.starts_with("told to estimate"), "{id}");
+        }
+        let needed_help: Vec<&str> = ADAPTERS
+            .iter()
+            .filter(|a| {
+                a.contract
+                    .od_setup
+                    .is_some_and(|s| s.needed_help_to_start())
+            })
+            .map(|a| a.contract.id)
+            .collect();
+        assert_eq!(needed_help, vec!["orbfit", "grss"]);
+        let from_jpl: Vec<&str> = ADAPTERS
+            .iter()
+            .filter(|a| a.contract.od_setup.is_some_and(|s| s.gives_jpl_answer()))
+            .map(|a| a.contract.id)
+            .collect();
+        assert!(
+            from_jpl.is_empty(),
+            "a tool is started from JPL's orbit: {from_jpl:?}"
+        );
+        // A tool that reports a fit declares a setup, and one that fits nothing declares none.
+        for a in ADAPTERS {
+            assert_eq!(
+                a.contract.fit_out.is_some(),
+                a.contract.od_setup.is_some(),
+                "{}",
+                a.contract.id
+            );
         }
     }
 }

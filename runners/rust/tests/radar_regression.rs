@@ -6,9 +6,16 @@
 //! In earlier engine releases, a cold IOD-seeded joint optical+radar fit on
 //! this arc STALLED (`NotConverged`); the engine now seeds the joint fit from
 //! an optical-only orbit so it converges. This test guards that fix end-to-end
-//! across the distribution chain. Gated on the data tier being available.
+//! across the distribution chain.
+//!
+//! It builds an engine context from the registered kernel set, so it sits behind the runner's
+//! `kernel-tests` feature (never skipped, never `#[ignore]`d): `cargo test` in rust.yml runs without
+//! the feature and without kernels, and `cargo test --features kernel-tests` runs it in the
+//! validation prep job. With the feature on, a missing kernel set fails it by name (it used to
+//! print `SKIP` and pass).
+#![cfg(feature = "kernel-tests")]
 
-use empyrean::{Context, ODConfig};
+use empyrean::{Context, DataDirOptions, ODConfig};
 
 const APOPHIS_RADAR_PSV: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -17,13 +24,19 @@ const APOPHIS_RADAR_PSV: &str = concat!(
 
 #[test]
 fn apophis_optical_plus_radar_converges_through_channel() {
-    let ctx = match Context::from_data_dir(None) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("SKIP: ephemeris data tier unavailable ({e})");
-            return;
-        }
-    };
+    assert_eq!(
+        std::env::var("EMPYREAN_OFFLINE").as_deref(),
+        Ok("1"),
+        "EMPYREAN_OFFLINE=1 is required: this test builds an engine context"
+    );
+    let ctx = Context::from_data_dir_with(
+        None,
+        DataDirOptions {
+            refresh: false,
+            ..DataDirOptions::default()
+        },
+    )
+    .expect("the registered kernel set (EMPYREAN_DATA_DIR), strict offline");
 
     let psv = std::fs::read_to_string(APOPHIS_RADAR_PSV).expect("read Apophis radar fixture");
     let observations = ctx

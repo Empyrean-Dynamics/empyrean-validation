@@ -41,8 +41,8 @@ use empyrean_validation::{
         RADAR_FIXTURE_OBJECTS, ValidationObject, all_objects, filter_by_name, filter_by_population,
     },
     comparators::{
-        self, ComparatorOutcome, Folded, ToolRecord, array_of, bool_of, f64_of, f64s_of, i32s_of,
-        map_of, matrix6_of, read_tool_records, string_of, strings_of, u32_of,
+        self, ComparatorOutcome, Folded, ToolRecord, array_of, bool_of, f64_of, f64s_of, i32_of,
+        i32s_of, map_of, matrix6_of, read_tool_records, string_of, strings_of, u32_of,
     },
     inputs::{InputProduct, cache_file_name, missing_input},
     plan::{PlanConfig, build_plan},
@@ -69,6 +69,10 @@ enum Command {
     Plan(PlanArgs),
     /// Strip a channel-result JSON down to the canonical plan contract.
     StripPlan(StripPlanArgs),
+    /// Measure kete's IOD distance from JPL's orbit for every OD catalog object, with the engine:
+    /// writes `fixtures/od-start-scale.json` (run `scripts/measure_od_start_scale.py`, which calls
+    /// this after running kete). Offline.
+    OdStartScale(OdStartScaleArgs),
     /// Prepare every observation time of the PSV fixtures in UTC and TDB with the engine, for
     /// the runners that are handed observation times (GRSS).
     ObsTimes(ObsTimesArgs),
@@ -222,6 +226,37 @@ struct StripPlanArgs {
     /// because the empyrean-core replay reads the plan through a pinned schema.
     #[arg(long, default_value = "results/validation_tool_inputs.json")]
     tool_inputs_output: PathBuf,
+    /// The pinned SBDB snapshot directory: the NAMES of the terms JPL estimated per object are
+    /// read raw from it into the sidecar's orbit-determination records.
+    #[arg(long, default_value = "fixtures/sbdb")]
+    sbdb_dir: PathBuf,
+    /// The sealed fixture of kete's measured IOD error (`scripts/measure_od_start_scale.py`):
+    /// the size of the start GRSS and OrbFit are given, which cannot start from observations alone.
+    #[arg(long, default_value = empyrean_validation::od_start::FIXTURE_PATH)]
+    od_start_scale: PathBuf,
+    /// The pinned snapshot's manifest, which the fixture's provenance must match.
+    #[arg(long, default_value = "fixtures/snapshot-manifest.json")]
+    snapshot_manifest: PathBuf,
+}
+
+#[derive(Parser, Debug)]
+struct OdStartScaleArgs {
+    /// The JSON `scripts/measure_od_start_scale.py` wrote from kete's initial orbit determination
+    /// (`kete_version` and `objects`, keyed by catalog name).
+    #[arg(long)]
+    kete_iod: PathBuf,
+    /// The pinned snapshot's SBDB directory.
+    #[arg(long, default_value = "fixtures/sbdb")]
+    sbdb_dir: PathBuf,
+    /// The optical PSV directory: an object is measured when its fixture is there.
+    #[arg(long, default_value = "fixtures/psv")]
+    psv_dir: PathBuf,
+    /// The pinned snapshot's manifest (its id goes into the fixture).
+    #[arg(long, default_value = "fixtures/snapshot-manifest.json")]
+    snapshot_manifest: PathBuf,
+    /// Output fixture.
+    #[arg(short, long, default_value = empyrean_validation::od_start::FIXTURE_PATH)]
+    output: PathBuf,
 }
 
 #[derive(Parser, Debug)]
@@ -425,6 +460,11 @@ struct ReportArgs {
     /// behind a disclosure; the run id and everything else stay as published.
     #[arg(long)]
     correction_date: Option<String>,
+    /// A text file holding the errata a superseding page carries (the owner's words, shown on the
+    /// page beside the correction line). Requires `--correction-date`; the file must exist and be
+    /// non-empty.
+    #[arg(long, requires = "correction_date")]
+    errata_file: Option<PathBuf>,
     /// The orbit comparisons the report's covariance panels read: empyrean's fit
     /// against JPL's solution at JPL's covariance epoch, the file
     /// `merge-external --od-compare-out` writes. It is the ONLY source: the rust
@@ -533,6 +573,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Plan(args) => plan(args),
         Command::StripPlan(args) => strip_plan(args),
         Command::ObsTimes(args) => obs_times(args),
+        Command::OdStartScale(args) => od_start_scale(args),
         Command::MintList(args) => mint_list(args),
         Command::ArmPlan(args) => arm_plan(args),
         Command::MergeExternal(args) => merge_external(*args),
@@ -888,6 +929,71 @@ fn obs_times(args: ObsTimesArgs) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn od_start_scale(args: OdStartScaleArgs) -> Result<(), Box<dyn std::error::Error>> {
+    use empyrean_validation::od_start::{ScaleFixture, measure};
+    let kete: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&args.kete_iod)?)
+        .map_err(|e| format!("parse {}: {e}", args.kete_iod.display()))?;
+    let version = kete["kete_version"]
+        .as_str()
+        .ok_or("the kete IOD file has no kete_version")?
+        .to_string();
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&args.snapshot_manifest)?)?;
+    let snapshot_id = manifest["snapshot_id"]
+        .as_str()
+        .ok_or("the snapshot manifest has no snapshot_id")?
+        .to_string();
+    let ctx = offline_context()?;
+    let mut objects = std::collections::BTreeMap::new();
+    for obj in all_objects().into_iter().filter(|o| !o.skip_od) {
+        let psv = args
+            .psv_dir
+            .join(format!("{}.psv", obj.name.replace('/', "_")));
+        if !psv.is_file() {
+            continue;
+        }
+        let entry = measure(
+            &ctx,
+            obj,
+            &args.sbdb_dir,
+            kete["objects"].get(obj.name.replace('/', "_")),
+        );
+        eprintln!(
+            "  {:<16} {}",
+            obj.name,
+            match (&entry.position_offset_km, &entry.failure) {
+                (Some(p), _) => format!("IOD {p:.4e} km from JPL"),
+                (_, Some(f)) => format!("FAILED: {f}"),
+                _ => String::new(),
+            }
+        );
+        objects.insert(obj.name.to_string(), entry);
+    }
+    let fixture = ScaleFixture {
+        schema: 1,
+        kete_version: version,
+        snapshot_id,
+        measured_utc: chrono::Utc::now().format("%Y-%m-%d").to_string(),
+        script: "scripts/measure_od_start_scale.py".to_string(),
+        objects,
+    };
+    if let Some(parent) = args.output.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&args.output, serde_json::to_string_pretty(&fixture)? + "\n")?;
+    eprintln!(
+        "Wrote {} objects ({} measured) to {}",
+        fixture.objects.len(),
+        fixture
+            .objects
+            .values()
+            .filter(|e| e.status == "measured")
+            .count(),
+        args.output.display()
+    );
+    Ok(())
+}
+
 fn strip_plan(args: StripPlanArgs) -> Result<(), Box<dyn std::error::Error>> {
     let raw = std::fs::read_to_string(&args.input)
         .map_err(|e| format!("read {}: {e}", args.input.display()))?;
@@ -974,8 +1080,65 @@ fn strip_plan(args: StripPlanArgs) -> Result<(), Box<dyn std::error::Error>> {
                 dt_days: parsed.dt_days,
                 observer: parsed.observer,
                 tool_inputs: inputs,
+                od_estimate_terms: None,
+                od_start: None,
+                od_start_error: None,
             });
         }
+    }
+    // One orbit-determination record per object of the plan: the names JPL estimated.
+    let estimates = empyrean_validation::seed::estimate_names_by_object(&args.sbdb_dir)?;
+    let mut od_objects: std::collections::BTreeSet<String> = Default::default();
+    for row in &plan {
+        if row["test_type"].as_str() == Some(test_types::ORBIT_DETERMINATION)
+            && let Some(o) = row["object"].as_str()
+        {
+            od_objects.insert(o.to_string());
+        }
+    }
+    // The start of the two tools that cannot start from observations alone: an IOD-sized random
+    // offset of JPL's orbit, the same for both, from the sealed fixture of kete's measured IOD
+    // error. An object with no measured scale has no start, named on its record.
+    let scale = empyrean_validation::od_start::ScaleFixture::load(&args.od_start_scale)?;
+    scale.check_provenance(&args.snapshot_manifest)?;
+    let query_of: std::collections::HashMap<&str, &str> = all_objects()
+        .into_iter()
+        .map(|o| (o.name, o.sbdb_query))
+        .collect();
+    for object in od_objects {
+        let names = estimates
+            .get(&object)
+            .ok_or_else(|| format!("{object}: not a catalog object: no JPL estimate names"))?;
+        let start = match query_of.get(object.as_str()) {
+            None => Err(format!("{object}: not a catalog object: no start")),
+            Some(q) => match empyrean_validation::seed::load(q, &args.sbdb_dir) {
+                Ok(Some(seed)) => {
+                    empyrean_validation::od_start::start_record(&ctx, &object, &seed, &scale)
+                }
+                Ok(None) => Err(format!(
+                    "{object}: JPL's SBDB record publishes no covariance, so there is no \
+                     covariance to draw the start from"
+                )),
+                Err(e) => Err(format!("{object}: JPL's SBDB covariance: {e}")),
+            },
+        };
+        let (od_start, od_start_error) = match start {
+            Ok(s) => (Some(s), None),
+            Err(e) => {
+                eprintln!("  no start for GRSS and OrbFit: {e}");
+                (None, Some(e))
+            }
+        };
+        records.push(empyrean_validation::convert::ToolInputsRecord {
+            object,
+            test_type: test_types::ORBIT_DETERMINATION.to_string(),
+            dt_days: 0.0,
+            observer: None,
+            tool_inputs: Default::default(),
+            od_estimate_terms: Some(names.clone()),
+            od_start,
+            od_start_error,
+        });
     }
     if let Some(parent) = args.tool_inputs_output.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1190,21 +1353,21 @@ fn read_empyrean_fit_rows(
         out.insert(
             obj.to_string(),
             empyrean_validation::jpl_fit::EmpyreanFitRow {
-                converged: r["od_converged"].as_bool(),
-                solve_for_used: r["od_solve_for_used"].as_str().map(str::to_string),
+                converged: bool_of(&r["od_converged"], "od_converged"),
+                solve_for_used: string_of(&r["od_solve_for_used"], "od_solve_for_used"),
                 a: [
-                    r["od_a1"].as_f64(),
-                    r["od_a2"].as_f64(),
-                    r["od_a3"].as_f64(),
+                    f64_of(&r["od_a1"], "od_a1"),
+                    f64_of(&r["od_a2"], "od_a2"),
+                    f64_of(&r["od_a3"], "od_a3"),
                 ],
                 g: [
-                    r["od_g_alpha"].as_f64(),
-                    r["od_g_r0"].as_f64(),
-                    r["od_g_m"].as_f64(),
-                    r["od_g_n"].as_f64(),
-                    r["od_g_k"].as_f64(),
+                    f64_of(&r["od_g_alpha"], "od_g_alpha"),
+                    f64_of(&r["od_g_r0"], "od_g_r0"),
+                    f64_of(&r["od_g_m"], "od_g_m"),
+                    f64_of(&r["od_g_n"], "od_g_n"),
+                    f64_of(&r["od_g_k"], "od_g_k"),
                 ],
-                dt: r["od_fit_dt"].as_f64(),
+                dt: f64_of(&r["od_fit_dt"], "od_fit_dt"),
             },
         );
     }
@@ -1467,6 +1630,13 @@ fn merge_fit_vs_jpl(
 }
 
 fn merge_external(args: MergeExternalArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let r = merge_external_inner(args);
+    // The terms belong to this merge alone.
+    JPL_TERMS.with(|t| *t.borrow_mut() = None);
+    r
+}
+
+fn merge_external_inner(args: MergeExternalArgs) -> Result<(), Box<dyn std::error::Error>> {
     let raw = std::fs::read_to_string(&args.input)
         .map_err(|e| format!("read {}: {e}", args.input.display()))?;
     let mut rows: Vec<ValidationResult> = serde_json::from_str(&raw)?;
@@ -1475,6 +1645,24 @@ fn merge_external(args: MergeExternalArgs) -> Result<(), Box<dyn std::error::Err
         empyrean_validation::convert::fill_empyrean_comparisons(r);
     }
     comparators::set_plan_rows(&rows);
+    if let Some(dir) = &args.jpl_sbdb_cache {
+        // An unreadable snapshot fails the SBDB comparators by name (they are isolated merges);
+        // it is not a reason to stop the other tools' merges here.
+        match empyrean_validation::seed::terms_by_object(dir) {
+            Ok(terms) => {
+                let n = mark_reference_exclusions(&mut rows, &terms);
+                if n > 0 {
+                    eprintln!(
+                        "{n} empyrean propagation/ephemeris rows excluded: JPL's model has a term the engine channels cannot hold"
+                    );
+                }
+                JPL_TERMS.with(|t| *t.borrow_mut() = Some(terms));
+            }
+            Err(e) => {
+                eprintln!("  JPL's model terms could not be read ({e}); the SBDB merges name it")
+            }
+        }
+    }
 
     // A comparator the caller already knows did not deliver (its leg failed and
     // staged nothing) is recorded the same way as one whose file is bad, so the
@@ -1744,6 +1932,56 @@ fn parse_stm_6x6(v: &serde_json::Value) -> Option<[[f64; 6]; 6]> {
     Some(out)
 }
 
+thread_local! {
+    /// JPL's model terms of every catalog object, set by `merge-external` from the SBDB snapshot.
+    static JPL_TERMS: std::cell::RefCell<Option<std::collections::BTreeMap<String, Vec<empyrean_validation::adapter::NgTerm>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// empyrean's own propagation and ephemeris rows of an object whose JPL model has a term the
+/// engine channels cannot hold (RHO, for Bennu) are excluded like any tool's: the object leaves
+/// the cards for every tool, empyrean included, and the row says why under `empyrean`.
+fn mark_reference_exclusions(
+    rows: &mut [ValidationResult],
+    terms: &std::collections::BTreeMap<String, Vec<empyrean_validation::adapter::NgTerm>>,
+) -> usize {
+    let Some(rust) = empyrean_validation::adapter::adapter("rust") else {
+        return 0;
+    };
+    let mut n = 0;
+    for r in rows.iter_mut() {
+        if !matches!(r.test_type.as_str(), "propagation" | "ephemeris") {
+            continue;
+        }
+        let Some(t) = terms.get(&r.object) else {
+            continue;
+        };
+        if let Some(why) = empyrean_validation::adapter::force_model_exclusion(rust.contract, t) {
+            r.tool_unsupported
+                .get_or_insert_with(Default::default)
+                .insert("empyrean".to_string(), why);
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Name a record excluded from the comparison: its `<prefix>_unsupported` is the harness's reason,
+/// and a reason the runner already wrote rides along in brackets. No comparison is derived.
+fn exclude_record(rec: &mut ToolRecord, unsupported_key: &str, why: String) {
+    let theirs = rec[unsupported_key].as_str().map(str::to_string);
+    let full = match theirs {
+        Some(t)
+            if !t.starts_with(empyrean_validation::adapter::FORCE_MODEL_NOT_SUPPORTED)
+                && !t.contains(&why) =>
+        {
+            format!("{why} (runner: {t})")
+        }
+        _ => why,
+    };
+    rec.derive(unsupported_key, serde_json::json!(full));
+}
+
 /// Convert every record's native result and compute its comparison with Horizons, in the
 /// harness. A runner writes `<prefix>_native` (a labelled position, propagation rows) or
 /// `<prefix>_native_sky` (a labelled sky position, ephemeris rows) and no difference. This
@@ -1807,6 +2045,45 @@ fn convert_native_results(
     let sky_key = format!("{prefix}_native_sky");
     // The tool's adapter: a result from a tool with none is refused by name.
     let adapter = empyrean_validation::adapter::adapter_for(prefix)?;
+    // The JPL non-gravitational terms each object needs, from the plan rows' `ic_*` (read raw
+    // from SBDB), and the reasons this tool's cells are not compared: the terms it cannot hold
+    // (per object) and a sky convention that is not Horizons' astrometric one (the whole tool).
+    // JPL's raw model of every catalog object (every `model_pars` name, `AMRAT` and `RHO`
+    // included) when the merge was given the SBDB snapshot; else what the plan rows' `ic_*` carry.
+    let jpl_terms = JPL_TERMS.with(|t| t.borrow().clone());
+    let required: std::collections::HashMap<String, Vec<empyrean_validation::adapter::NgTerm>> =
+        rows.iter()
+            .filter(|r| r.ic_a1.is_some())
+            .map(|r| {
+                (
+                    r.object.clone(),
+                    empyrean_validation::seed::required_terms(
+                        [
+                            r.ic_a1.unwrap_or(0.0),
+                            r.ic_a2.unwrap_or(0.0),
+                            r.ic_a3.unwrap_or(0.0),
+                        ],
+                        r.ic_non_grav_dt,
+                        [
+                            r.ic_g_alpha.unwrap_or(f64::NAN),
+                            r.ic_g_r0.unwrap_or(f64::NAN),
+                            r.ic_g_m.unwrap_or(f64::NAN),
+                            r.ic_g_n.unwrap_or(f64::NAN),
+                            r.ic_g_k.unwrap_or(f64::NAN),
+                        ],
+                    ),
+                )
+            })
+            .chain(jpl_terms.into_iter().flatten())
+            .collect();
+    let unsupported_key = format!("{prefix}_unsupported");
+    let sky_reason = empyrean_validation::adapter::sky_exclusion(adapter.contract);
+    let force_reason = |object: &str| -> Option<String> {
+        empyrean_validation::adapter::force_model_exclusion(
+            adapter.contract,
+            required.get(object).map(Vec::as_slice).unwrap_or(&[]),
+        )
+    };
     let mut ctx: Option<empyrean::Context> = None;
     // The names the harness derives. A runner file that carries one computed its own comparison
     // with Horizons, which is the harness's alone to make: the merge refuses it by name.
@@ -1840,7 +2117,7 @@ fn convert_native_results(
             let id = format!(
                 "{tt}|{}|{}|{}|{}",
                 rec["object"].as_str().unwrap_or(""),
-                rec["dt_days"].as_f64().unwrap_or(0.0),
+                f64_of(&rec["dt_days"], "dt_days").unwrap_or(0.0),
                 rec["observer"].as_str().unwrap_or(""),
                 rec["propagation_uncertainty"].as_str().unwrap_or("")
             );
@@ -1858,13 +2135,13 @@ fn convert_native_results(
     }
     for rec in recs.iter_mut() {
         let (Some(object), Some(test_type)) = (
-            rec["object"].as_str().map(str::to_string),
-            rec["test_type"].as_str().map(str::to_string),
+            string_of(&rec["object"], "object"),
+            string_of(&rec["test_type"], "test_type"),
         ) else {
             continue;
         };
         // A propagation or ephemeris record names its horizon: a missing `dt_days` is not zero.
-        let dt = match rec["dt_days"].as_f64() {
+        let dt = match f64_of(&rec["dt_days"], "dt_days") {
             Some(d) => d as i64,
             None if matches!(test_type.as_str(), "propagation" | "ephemeris" | "assist")
                 && (rec.file_has(&state_key) || rec.file_has(&sky_key)) =>
@@ -1899,6 +2176,15 @@ fn convert_native_results(
                     }
                 }
                 let native = rec.get_conv(&state_key).filter(|v| !v.is_null()).cloned();
+                // The object's JPL force model needs a term this tool cannot hold: its row is
+                // excluded by name whether or not the tool ran it, never compared and never
+                // silently run under another model. The runner's own words, if any, ride along.
+                if test_type == "propagation"
+                    && let Some(why) = force_reason(&object)
+                {
+                    exclude_record(rec, &unsupported_key, why);
+                    continue;
+                }
                 let Some(native) = native else { continue };
                 let state = NativeState::from_json(&native)
                     .map_err(|e| format!("{prefix}: {object} dt={dt}: {e}"))?;
@@ -1909,12 +2195,14 @@ fn convert_native_results(
                         empyrean_validation::invariants::expect(
                             empyrean_validation::invariants::NATIVE_EPOCH,
                             adapter.contract.id,
+                            &object,
                         );
                     }
                     if dt == 0 && adapter.contract.starts_from_state {
                         empyrean_validation::invariants::expect(
                             empyrean_validation::invariants::ZERO_PROPAGATION,
                             adapter.contract.id,
+                            &object,
                         );
                     }
                 }
@@ -2029,16 +2317,38 @@ fn convert_native_results(
             }
             "ephemeris" => {
                 let native = rec.get_conv(&sky_key).filter(|v| !v.is_null()).cloned();
+                if let Some(why) = force_reason(&object) {
+                    exclude_record(rec, &unsupported_key, why);
+                    continue;
+                }
                 let Some(native) = native else { continue };
                 let obs = rec["observer"].as_str().unwrap_or("").to_string();
                 let sky = NativeSky::from_json(&native)
                     .map_err(|e| format!("{prefix}: {object} dt={dt} {obs}: {e}"))?;
                 empyrean_validation::adapter::check_sky_labels(adapter.contract, &sky)
                     .map_err(|e| format!("{object} dt={dt} {obs}: {e}"))?;
+                // The range and the light time a tool reports for one ray must agree to what the
+                // Shapiro delay allows: a range that is the instantaneous one, or taken against
+                // the wrong origin, is refused by name here (the tool's other rows go on).
+                if let Err(e) = empyrean_validation::adapter::sky_outputs(adapter.contract, &sky) {
+                    comparators::refuse(format!(
+                        "{prefix}: {object} dt={dt} {obs}: {e}; refusing to compare this row"
+                    ));
+                    continue;
+                }
                 let Some(&(rra, rdec, rrho, rlt)) = eph_ref.get(&(object.clone(), dt, obs.clone()))
                 else {
                     continue;
                 };
+                // This tool ran an ephemeris row of this object that has a reference: when it
+                // reports a sky epoch of its own, that epoch is measured for the object.
+                if adapter.contract.epoch.sky_independent {
+                    empyrean_validation::invariants::expect(
+                        empyrean_validation::invariants::NATIVE_EPOCH,
+                        &format!("{}:sky", adapter.contract.id),
+                        &object,
+                    );
+                }
                 // The epoch the tool reports for the sky position (OpenOrb prints its UTC) must be
                 // the instant asked for, to the larger of 50 us and half its printed step; the
                 // offending row is refused by name and the tool's other rows go on. A tool whose
@@ -2097,6 +2407,14 @@ fn convert_native_results(
                         _ => {}
                     }
                 }
+                // A sky position that differs from Horizons' astrometric one in what it applies
+                // (deflection, a Shapiro delay, aberration), or whose object needs a force-model
+                // term the tool cannot hold, is not compared: its cells leave the sky card and
+                // the row says why.
+                if let Some(why) = sky_reason.clone() {
+                    exclude_record(rec, &unsupported_key, why);
+                    continue;
+                }
                 let o = sky_offsets(sky.ra_rad(), sky.dec_rad(), rra, rdec);
                 rec.derive(&key("separation_arcsec"), o.separation_arcsec.into());
                 rec.derive(&key("d_ra_arcsec"), o.d_ra_arcsec.into());
@@ -2129,8 +2447,8 @@ fn merge_core_stm(
     let mut idx: std::collections::HashMap<(String, i64, Option<String>), &ToolRecord> =
         Default::default();
     for a in &recs {
-        if let (Some(o), Some(d)) = (a["object"].as_str(), a["dt_days"].as_f64()) {
-            let unc = a["propagation_uncertainty"].as_str().map(str::to_string);
+        if let (Some(o), Some(d)) = (a["object"].as_str(), f64_of(&a["dt_days"], "dt_days")) {
+            let unc = string_of(&a["propagation_uncertainty"], "propagation_uncertainty");
             put_unique(
                 &mut idx,
                 (o.to_string(), d as i64, unc),
@@ -2171,8 +2489,8 @@ fn merge_core_fd_stm(
     let mut idx: std::collections::HashMap<(String, i64, Option<String>), &ToolRecord> =
         Default::default();
     for a in &recs {
-        if let (Some(o), Some(d)) = (a["object"].as_str(), a["dt_days"].as_f64()) {
-            let unc = a["propagation_uncertainty"].as_str().map(str::to_string);
+        if let (Some(o), Some(d)) = (a["object"].as_str(), f64_of(&a["dt_days"], "dt_days")) {
+            let unc = string_of(&a["propagation_uncertainty"], "propagation_uncertainty");
             put_unique(
                 &mut idx,
                 (o.to_string(), d as i64, unc),
@@ -2212,11 +2530,7 @@ const ASSIST_BACKCOMPAT_CONFIG: &str = "assist_asteroid_institute";
 
 /// Read `assist_pos_au` off a raw ASSIST JSON row.
 fn assist_pos3(a: &ToolRecord) -> Option<[f64; 3]> {
-    let arr = a["assist_pos_au"].as_array()?;
-    if arr.len() != 3 {
-        return None;
-    }
-    Some([arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?])
+    array_of::<3>(&a["assist_pos_au"], "assist_pos_au")
 }
 
 /// One-line resolved-settings string for a standalone ASSIST arm row's `notes`,
@@ -2232,10 +2546,10 @@ fn assist_settings_note(a: &ToolRecord) -> String {
         "config={} integrator={} epsilon={} min_dt={} adaptive_mode={} initial_dt={} (assist {} rebound {})",
         s["config"].as_str().unwrap_or("?"),
         s["integrator"].as_str().unwrap_or("?"),
-        s["ias15_epsilon"].as_f64().unwrap_or(f64::NAN),
-        s["ias15_min_dt"].as_f64().unwrap_or(f64::NAN),
+        f64_of(&s["ias15_epsilon"], "ias15_epsilon").unwrap_or(f64::NAN),
+        f64_of(&s["ias15_min_dt"], "ias15_min_dt").unwrap_or(f64::NAN),
         s["ias15_adaptive_mode"].as_str().unwrap_or("?"),
-        s["initial_dt"].as_f64().unwrap_or(f64::NAN),
+        f64_of(&s["initial_dt"], "initial_dt").unwrap_or(f64::NAN),
         s["assist_version"].as_str().unwrap_or("?"),
         s["rebound_version"].as_str().unwrap_or("?"),
     )
@@ -2308,7 +2622,7 @@ fn merge_assist(
     for a in &assist {
         if let (Some(o), Some(d), Some(arm)) = (
             a["object"].as_str(),
-            a["dt_days"].as_f64(),
+            f64_of(&a["dt_days"], "dt_days"),
             a["propagation_uncertainty"].as_str(),
         ) {
             put_unique(
@@ -2341,9 +2655,9 @@ fn merge_assist(
         let key = (r.object.clone(), r.dt_days as i64, arm);
         let Some(a) = idx.get(&key) else { continue };
         record_tool_config(r, "assist", a, "assist");
-        r.assist_vs_horizons_km = a["assist_vs_horizons_km"].as_f64();
-        r.assist_time_ms = a["assist_time_ms"].as_f64();
-        r.assist_call_time_ms = a["assist_call_time_ms"].as_f64();
+        r.assist_vs_horizons_km = f64_of(&a["assist_vs_horizons_km"], "assist_vs_horizons_km");
+        r.assist_time_ms = f64_of(&a["assist_time_ms"], "assist_time_ms");
+        r.assist_call_time_ms = f64_of(&a["assist_call_time_ms"], "assist_call_time_ms");
         if let Some(stm) = parse_stm_6x6(&a["assist_stm"]) {
             r.assist_stm = Some(stm);
         }
@@ -2364,7 +2678,7 @@ fn merge_assist(
     for a in &assist {
         let (Some(object), Some(dt), Some(arm)) = (
             a["object"].as_str(),
-            a["dt_days"].as_f64(),
+            f64_of(&a["dt_days"], "dt_days"),
             a["propagation_uncertainty"].as_str(),
         ) else {
             continue;
@@ -2374,24 +2688,22 @@ fn merge_assist(
             continue;
         }
         let key = (object.to_string(), dt as i64);
-        let variational = a["variational"].as_bool().unwrap_or(arm.ends_with("_on"));
+        let variational = bool_of(&a["variational"], "variational").unwrap_or(arm.ends_with("_on"));
         let mut row = ValidationResult::empty();
         row.object = object.to_string();
         row.channel = "assist".to_string();
         row.test_type = "propagation".to_string();
         row.propagation_uncertainty = Some(arm.to_string());
         row.force_model = a["force_model"].as_str().unwrap_or("full").to_string();
-        row.epoch_mjd_tdb = a["epoch_mjd_tdb"].as_f64().unwrap_or(0.0);
+        row.epoch_mjd_tdb = f64_of(&a["epoch_mjd_tdb"], "epoch_mjd_tdb").unwrap_or(0.0);
         row.dt_days = dt;
-        row.t_mjd_tdb = a["t_mjd_tdb"].as_f64().unwrap_or(0.0);
-        row.population = a["population"]
-            .as_str()
-            .map(str::to_string)
+        row.t_mjd_tdb = f64_of(&a["t_mjd_tdb"], "t_mjd_tdb").unwrap_or(0.0);
+        row.population = string_of(&a["population"], "population")
             .or_else(|| core_f64.get(&key).map(|(_, _, p)| p.clone()))
             .unwrap_or_default();
-        row.assist_vs_horizons_km = a["assist_vs_horizons_km"].as_f64();
-        row.assist_time_ms = a["assist_time_ms"].as_f64();
-        row.assist_call_time_ms = a["assist_call_time_ms"].as_f64();
+        row.assist_vs_horizons_km = f64_of(&a["assist_vs_horizons_km"], "assist_vs_horizons_km");
+        row.assist_time_ms = f64_of(&a["assist_time_ms"], "assist_time_ms");
+        row.assist_call_time_ms = f64_of(&a["assist_call_time_ms"], "assist_call_time_ms");
         if let Some(stm) = parse_stm_6x6(&a["assist_stm"]) {
             row.assist_stm = Some(stm);
         }
@@ -2464,10 +2776,10 @@ fn merge_findorb(
         let Some(f) = idx.get(&(r.object.clone(), r.test_type.clone())) else {
             continue;
         };
-        r.findorb_rms_residual = f["fo_rms_residual"].as_f64();
-        r.findorb_n_obs_used = f["fo_n_obs_used"].as_u64().map(|v| v as u32);
-        r.findorb_time_ms = f["fo_time_ms"].as_f64();
-        r.findorb_n_obs_rejected = f["fo_n_obs_rejected"].as_u64().map(|v| v as u32);
+        r.findorb_rms_residual = f64_of(&f["fo_rms_residual"], "fo_rms_residual");
+        r.findorb_n_obs_used = u32_of(&f["fo_n_obs_used"], "fo_n_obs_used");
+        r.findorb_time_ms = f64_of(&f["fo_time_ms"], "fo_time_ms");
+        r.findorb_n_obs_rejected = u32_of(&f["fo_n_obs_rejected"], "fo_n_obs_rejected");
         record_tool_config(r, "findorb", f, "fo");
         fold_findorb_fields(r, f);
         n += 1;
@@ -2499,7 +2811,7 @@ fn merge_oorb(
         let Some(name) = o["object"].as_str() else {
             continue;
         };
-        let dt = o["dt_days"].as_f64().unwrap_or(0.0);
+        let dt = f64_of(&o["dt_days"], "dt_days").unwrap_or(0.0);
         match o["test_type"].as_str() {
             Some("propagation") => {
                 put_unique(
@@ -2544,16 +2856,12 @@ fn merge_oorb(
                 let Some(o) = prop_idx.get(&(r.object.clone(), r.dt_days as i64)) else {
                     continue;
                 };
-                r.oorb_vs_horizons_km = o["oorb_vs_horizons_km"].as_f64();
-                r.oorb_time_ms = o["oorb_time_ms"].as_f64();
-                if let (Some(emp), Some(arr)) = (&r.emp_pos_au, o["oorb_pos_au"].as_array())
-                    && arr.len() == 3
-                {
-                    let oo_pos = [
-                        arr[0].as_f64().unwrap_or(0.0),
-                        arr[1].as_f64().unwrap_or(0.0),
-                        arr[2].as_f64().unwrap_or(0.0),
-                    ];
+                r.oorb_vs_horizons_km = f64_of(&o["oorb_vs_horizons_km"], "oorb_vs_horizons_km");
+                r.oorb_time_ms = f64_of(&o["oorb_time_ms"], "oorb_time_ms");
+                if let (Some(emp), Some(oo_pos)) = (
+                    &r.emp_pos_au,
+                    array_of::<3>(&o["oorb_pos_au"], "oorb_pos_au"),
+                ) {
                     let dx = emp[0] - oo_pos[0];
                     let dy = emp[1] - oo_pos[1];
                     let dz = emp[2] - oo_pos[2];
@@ -2571,11 +2879,12 @@ fn merge_oorb(
                 };
                 let key = (r.object.clone(), r.dt_days as i64, obs.to_string());
                 let Some(o) = eph_idx.get(&key) else { continue };
-                r.oorb_separation_arcsec = o["oorb_separation_arcsec"].as_f64();
-                r.oorb_d_ra_arcsec = o["oorb_d_ra_arcsec"].as_f64();
-                r.oorb_d_dec_arcsec = o["oorb_d_dec_arcsec"].as_f64();
-                r.oorb_d_rho_km = o["oorb_d_rho_km"].as_f64();
-                r.oorb_time_ms = o["oorb_time_ms"].as_f64();
+                r.oorb_separation_arcsec =
+                    f64_of(&o["oorb_separation_arcsec"], "oorb_separation_arcsec");
+                r.oorb_d_ra_arcsec = f64_of(&o["oorb_d_ra_arcsec"], "oorb_d_ra_arcsec");
+                r.oorb_d_dec_arcsec = f64_of(&o["oorb_d_dec_arcsec"], "oorb_d_dec_arcsec");
+                r.oorb_d_rho_km = f64_of(&o["oorb_d_rho_km"], "oorb_d_rho_km");
+                r.oorb_time_ms = f64_of(&o["oorb_time_ms"], "oorb_time_ms");
                 record_tool_config(r, "oorb", o, "oorb");
                 fold_oorb_fields(r, o);
                 n += 1;
@@ -2624,11 +2933,11 @@ fn merge_orbfit(
         let Some(f) = idx.get(&r.object) else {
             continue;
         };
-        r.orbfit_rms_arcsec = f["orbfit_rms_arcsec"].as_f64();
-        r.orbfit_n_obs_used = f["orbfit_n_obs_used"].as_u64().map(|v| v as u32);
-        r.orbfit_n_obs_rejected = f["orbfit_n_obs_rejected"].as_u64().map(|v| v as u32);
-        r.orbfit_time_ms = f["orbfit_time_ms"].as_f64();
-        r.orbfit_error = f["orbfit_error"].as_str().map(String::from);
+        r.orbfit_rms_arcsec = f64_of(&f["orbfit_rms_arcsec"], "orbfit_rms_arcsec");
+        r.orbfit_n_obs_used = u32_of(&f["orbfit_n_obs_used"], "orbfit_n_obs_used");
+        r.orbfit_n_obs_rejected = u32_of(&f["orbfit_n_obs_rejected"], "orbfit_n_obs_rejected");
+        r.orbfit_time_ms = f64_of(&f["orbfit_time_ms"], "orbfit_time_ms");
+        r.orbfit_error = string_of(&f["orbfit_error"], "orbfit_error");
         record_tool_config(r, "orbfit", f, "orbfit");
         fold_orbfit_fields(r, f);
         n += 1;
@@ -2698,14 +3007,14 @@ fn merge_layup(
         let Some(f) = idx.get(&r.object) else {
             continue;
         };
-        r.layup_chi2 = f["layup_chi2"].as_f64();
-        r.layup_reduced_chi2 = f["layup_reduced_chi2"].as_f64();
-        r.layup_n_obs_used = f["layup_n_obs_used"].as_u64().map(|v| v as u32);
-        r.layup_converged = f["layup_converged"].as_bool();
-        r.layup_flag = f["layup_flag"].as_i64().map(|v| v as i32);
-        r.layup_flag_name = f["layup_flag_name"].as_str().map(str::to_string);
-        r.layup_flag_meaning = f["layup_flag_meaning"].as_str().map(str::to_string);
-        r.layup_time_ms = f["layup_time_ms"].as_f64();
+        r.layup_chi2 = f64_of(&f["layup_chi2"], "layup_chi2");
+        r.layup_reduced_chi2 = f64_of(&f["layup_reduced_chi2"], "layup_reduced_chi2");
+        r.layup_n_obs_used = u32_of(&f["layup_n_obs_used"], "layup_n_obs_used");
+        r.layup_converged = bool_of(&f["layup_converged"], "layup_converged");
+        r.layup_flag = i32_of(&f["layup_flag"], "layup_flag");
+        r.layup_flag_name = string_of(&f["layup_flag_name"], "layup_flag_name");
+        r.layup_flag_meaning = string_of(&f["layup_flag_meaning"], "layup_flag_meaning");
+        r.layup_time_ms = f64_of(&f["layup_time_ms"], "layup_time_ms");
         record_tool_config(r, "layup", f, "layup");
         fold_layup_fields(r, f);
         n += 1;
@@ -2846,6 +3155,7 @@ fn fold_grss_fields(r: &mut ValidationResult, o: &ToolRecord) {
     carry_run_stamps(r, "grss", o);
     r.grss_state_frame = string_of(&o["grss_state_frame"], "grss_state_frame");
     r.grss_cov = matrix6_of(&o["grss_cov"], "grss_cov");
+    r.grss_od_start = comparators::record_of(&o["grss_od_start"], "grss_od_start");
     r.grss_pos_au = array_of::<3>(&o["grss_pos_au"], "grss_pos_au");
     r.grss_vel_au_d = array_of::<3>(&o["grss_vel_au_d"], "grss_vel_au_d");
     r.grss_epoch_mjd_tdb = f64_of(&o["grss_epoch_mjd_tdb"], "grss_epoch_mjd_tdb");
@@ -2944,6 +3254,7 @@ fn fold_orbfit_fields(r: &mut ValidationResult, o: &ToolRecord) {
     r.orbfit_error_model = string_of(&o["orbfit_error_model"], "orbfit_error_model");
     r.orbfit_left_out_naif = i32s_of(&o["orbfit_left_out_naif"], "orbfit_left_out_naif");
     r.orbfit_seed_origin = string_of(&o["orbfit_seed_origin"], "orbfit_seed_origin");
+    r.orbfit_od_start = comparators::record_of(&o["orbfit_od_start"], "orbfit_od_start");
 }
 
 /// Record a tool's version, settings and unsupported reason on a row, from the tool
@@ -3103,7 +3414,7 @@ fn merge_adam_core_channel(
         };
         match o["test_type"].as_str() {
             Some("propagation") => {
-                if let Some(dt) = o["dt_days"].as_f64() {
+                if let Some(dt) = f64_of(&o["dt_days"], "dt_days") {
                     put_unique(
                         &mut prop_idx,
                         (name.to_string(), dt as i64),
@@ -3113,7 +3424,9 @@ fn merge_adam_core_channel(
                 }
             }
             Some("ephemeris") => {
-                if let (Some(dt), Some(obs)) = (o["dt_days"].as_f64(), o["observer"].as_str()) {
+                if let (Some(dt), Some(obs)) =
+                    (f64_of(&o["dt_days"], "dt_days"), o["observer"].as_str())
+                {
                     put_unique(
                         &mut eph_idx,
                         (name.to_string(), dt as i64, obs.to_string()),
@@ -3214,7 +3527,7 @@ fn merge_grss(
         let Some(name) = g["object"].as_str() else {
             continue;
         };
-        let dt = g["dt_days"].as_f64().unwrap_or(0.0) as i64;
+        let dt = f64_of(&g["dt_days"], "dt_days").unwrap_or(0.0) as i64;
         match g["test_type"].as_str() {
             Some("propagation") => {
                 put_unique(&mut prop_idx, (name.to_string(), dt), g, "merge_grss")?;
@@ -3280,16 +3593,16 @@ fn merge_grss(
         // Timing and the failure reason are axis-independent: a row that
         // failed carries `grss_error` and no numbers, which is how the report
         // tells "GRSS tried and could not" from "GRSS was never asked".
-        r.grss_time_ms = g["grss_time_ms"].as_f64();
-        r.grss_error = g["grss_error"].as_str().map(String::from);
+        r.grss_time_ms = f64_of(&g["grss_time_ms"], "grss_time_ms");
+        r.grss_error = string_of(&g["grss_error"], "grss_error");
         // A named force-model difference travels on every axis, because it
         // applies to the number on the row rather than to one kind of number.
-        r.grss_model_note = g["grss_model_note"].as_str().map(String::from);
+        r.grss_model_note = string_of(&g["grss_model_note"], "grss_model_note");
         record_tool_config(r, "grss", g, "grss");
         fold_grss_fields(r, g);
         match r.test_type.as_str() {
             "propagation" => {
-                r.grss_vs_horizons_km = g["grss_vs_horizons_km"].as_f64();
+                r.grss_vs_horizons_km = f64_of(&g["grss_vs_horizons_km"], "grss_vs_horizons_km");
                 if let (Some(emp), Some(arr)) = (&r.emp_pos_au, g["grss_pos_au"].as_array())
                     && arr.len() == 3
                 {
@@ -3305,22 +3618,24 @@ fn merge_grss(
                 }
             }
             "ephemeris" => {
-                r.grss_separation_arcsec = g["grss_separation_arcsec"].as_f64();
-                r.grss_d_ra_arcsec = g["grss_d_ra_arcsec"].as_f64();
-                r.grss_d_dec_arcsec = g["grss_d_dec_arcsec"].as_f64();
-                r.grss_d_rho_km = g["grss_d_rho_km"].as_f64();
+                r.grss_separation_arcsec =
+                    f64_of(&g["grss_separation_arcsec"], "grss_separation_arcsec");
+                r.grss_d_ra_arcsec = f64_of(&g["grss_d_ra_arcsec"], "grss_d_ra_arcsec");
+                r.grss_d_dec_arcsec = f64_of(&g["grss_d_dec_arcsec"], "grss_d_dec_arcsec");
+                r.grss_d_rho_km = f64_of(&g["grss_d_rho_km"], "grss_d_rho_km");
             }
             _ => {
-                r.grss_rms_arcsec = g["grss_rms_arcsec"].as_f64();
-                r.grss_chi2 = g["grss_chi2"].as_f64();
-                r.grss_reduced_chi2 = g["grss_reduced_chi2"].as_f64();
-                r.grss_converged = g["grss_converged"].as_bool();
-                r.grss_n_obs_used = g["grss_n_obs_used"].as_u64().map(|v| v as u32);
-                r.grss_n_obs_rejected = g["grss_n_obs_rejected"].as_u64().map(|v| v as u32);
-                r.grss_n_obs_unsupported = g["grss_n_obs_unsupported"].as_u64().map(|v| v as u32);
-                r.grss_rms_delay_us = g["grss_rms_delay_us"].as_f64();
-                r.grss_rms_doppler_hz = g["grss_rms_doppler_hz"].as_f64();
-                r.grss_n_delay_used = g["grss_n_delay_used"].as_u64().map(|v| v as u32);
+                r.grss_rms_arcsec = f64_of(&g["grss_rms_arcsec"], "grss_rms_arcsec");
+                r.grss_chi2 = f64_of(&g["grss_chi2"], "grss_chi2");
+                r.grss_reduced_chi2 = f64_of(&g["grss_reduced_chi2"], "grss_reduced_chi2");
+                r.grss_converged = bool_of(&g["grss_converged"], "grss_converged");
+                r.grss_n_obs_used = u32_of(&g["grss_n_obs_used"], "grss_n_obs_used");
+                r.grss_n_obs_rejected = u32_of(&g["grss_n_obs_rejected"], "grss_n_obs_rejected");
+                r.grss_n_obs_unsupported =
+                    u32_of(&g["grss_n_obs_unsupported"], "grss_n_obs_unsupported");
+                r.grss_rms_delay_us = f64_of(&g["grss_rms_delay_us"], "grss_rms_delay_us");
+                r.grss_rms_doppler_hz = f64_of(&g["grss_rms_doppler_hz"], "grss_rms_doppler_hz");
+                r.grss_n_delay_used = u32_of(&g["grss_n_delay_used"], "grss_n_delay_used");
                 r.grss_n_doppler_used = g["grss_n_doppler_used"].as_u64().map(|v| v as u32);
                 r.grss_sigma_pos_km = g["grss_sigma_pos_au"]
                     .as_f64()
@@ -3953,14 +4268,42 @@ fn report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
     // The like-for-like cards read every tool's value off the reference channel's rows; without
     // it the report fails by name rather than rendering cards with no tools.
     empyrean_validation::report::cards::require_reference_channel(&all)?;
-    // The rows dropped for want of a JPL reference, from the reference's dropped-row files.
-    let no_reference = empyrean_validation::schema::no_reference_rows_in(&args.dropped)?;
-    if !no_reference.is_empty() {
+    // Every row the reference engine dropped, by kind, from its dropped-row files: the rows with no
+    // JPL reference (named on the cards, counted against no tool) and the rows the engine itself
+    // refused (named on the cards, counted against empyrean's coverage only).
+    let dropped = empyrean_validation::schema::dropped_rows_in(&args.dropped)?;
+    if !dropped.no_reference.is_empty() {
         eprintln!(
             "{} rows have no JPL reference (Horizons gives no ephemeris there); named on the cards and in the summary, counted against no tool",
-            no_reference.len()
+            dropped.no_reference.len()
         );
     }
+    if !dropped.engine_refused.is_empty() {
+        eprintln!(
+            "{} rows were REFUSED by empyrean's engine; named on the cards and in the summary, counted against empyrean's coverage only",
+            dropped.engine_refused.len()
+        );
+    }
+    if !dropped.snapshot_gaps.is_empty() {
+        eprintln!(
+            "{} rows have no reference in the pinned snapshot (a gap in the inputs); named in the summary, which ci-check fails",
+            dropped.snapshot_gaps.len()
+        );
+    }
+    if let Some(d) = &args.correction_date {
+        validate_correction_date(d)?;
+    }
+    let errata = match &args.errata_file {
+        Some(f) => {
+            let t = std::fs::read_to_string(f)
+                .map_err(|e| format!("--errata-file {}: {e}", f.display()))?;
+            if t.trim().is_empty() {
+                return Err(format!("--errata-file {} is empty", f.display()).into());
+            }
+            Some(t)
+        }
+        None => None,
+    };
     empyrean_validation::report::generate_report_corrected(
         &all,
         &orbit_comparisons,
@@ -3971,7 +4314,8 @@ fn report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
         &comparator_outcomes,
         args.archive_timestamp.as_deref(),
         args.correction_date.as_deref(),
-        &no_reference,
+        errata.as_deref(),
+        &dropped,
     )
     .map_err(|e| format!("report: {e}"))?;
     eprintln!("Wrote report to {}", args.output.display());
@@ -4013,6 +4357,24 @@ fn report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("Wrote CI summary to {}", p.display());
     }
     Ok(())
+}
+
+/// A `--correction-date` is `YYYY-MM-DD`: the page prints it, and the workflow's post-publish check
+/// looks for `Corrected <date>` on the served page, so a malformed one must stop the render by name.
+fn validate_correction_date(d: &str) -> Result<(), String> {
+    let b = d.as_bytes();
+    let ok = b.len() == 10
+        && b.iter().enumerate().all(|(i, c)| match i {
+            4 | 7 => *c == b'-',
+            _ => c.is_ascii_digit(),
+        })
+        && (1..=12).contains(&d[5..7].parse::<u32>().unwrap_or(0))
+        && (1..=31).contains(&d[8..10].parse::<u32>().unwrap_or(0));
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("--correction-date must be YYYY-MM-DD, got {d:?}"))
+    }
 }
 
 /// Is this an orbit-determination row — i.e. a row produced by a
@@ -4155,8 +4517,12 @@ fn catalog_row_floors() -> Vec<RowFloor> {
 /// ASSIST's folded reference rows and its standalone per-arm rows). The names
 /// are the ones `merge-external` records in [`ComparatorOutcome::paths`].
 /// `jpl-sbdb` is not a tool of `EXTERNAL_TOOLS`: the workflow adds it, because
-/// every reduce merges the pinned SBDB OD reference.
-const COMPARATOR_MERGE_PATHS: [(&str, &str, &str); 16] = [
+/// every reduce merges the pinned SBDB OD reference. `fit-vs-jpl` is not a tool either: it is the
+/// comparison of every fitted orbit with JPL's solution at JPL's covariance epoch, the data of the
+/// orbit-determination card's accuracy and uncertainty panels, and a full-catalog run requires it
+/// non-empty and without an isolated error (review E4: it used to fail or come back empty with the
+/// gate green, because only the tools were required).
+const COMPARATOR_MERGE_PATHS: [(&str, &str, &str); 17] = [
     ("assist", "assist", "folded"),
     ("assist", "assist", "standalone"),
     ("findorb", "findorb", "od"),
@@ -4173,6 +4539,7 @@ const COMPARATOR_MERGE_PATHS: [(&str, &str, &str); 16] = [
     ("kete", "kete", "timing"),
     ("jorbit", "jorbit", "timing"),
     ("jpl-sbdb", "jpl-sbdb", "od-reference"),
+    ("fit-vs-jpl", "fit-vs-jpl", "fits"),
 ];
 
 /// Merge paths that legitimately land 0 rows on a full catalog, each with its
@@ -4616,17 +4983,127 @@ fn no_reference_outcome(summary: &serde_json::Value) -> GateOutcome {
     }
 }
 
+/// How many names a one-line gate message lists before it counts the rest.
+const GATE_NAMES_SHOWN: usize = 12;
+
+/// `a, b, c and N more`, naming at most [`GATE_NAMES_SHOWN`].
+fn name_list(names: &[String]) -> String {
+    if names.len() <= GATE_NAMES_SHOWN {
+        names.join(", ")
+    } else {
+        format!(
+            "{} and {} more",
+            names[..GATE_NAMES_SHOWN].join(", "),
+            names.len() - GATE_NAMES_SHOWN
+        )
+    }
+}
+
+fn dropped_row_name(r: &serde_json::Value) -> String {
+    format!(
+        "{} {} {} dt={}{}: {}",
+        r["object"].as_str().unwrap_or("?"),
+        r["test_type"].as_str().unwrap_or("?"),
+        r["propagation_uncertainty"].as_str().unwrap_or("?"),
+        r["dt_days"],
+        r["observer"]
+            .as_str()
+            .map(|o| format!(" {o}"))
+            .unwrap_or_default(),
+        r["reason"].as_str().unwrap_or("no reason recorded")
+    )
+}
+
+/// The rows the reference engine refused (`n_engine_refused`, `engine_refused_rows`), named in the
+/// gate's output as a NOTE: they are empyrean's own failures, counted against empyrean's coverage
+/// and against no other tool, and not an invariant failure (the other tools were never asked to
+/// run them). The rows the pinned snapshot has no reference for (`n_snapshot_gaps`) FAIL by name:
+/// a gap in the inputs makes the run something other than the validation of record. A summary that
+/// predates the counts has nothing to name.
+fn dropped_rows_outcome(summary: &serde_json::Value) -> GateOutcome {
+    let mut out = GateOutcome::default();
+    let names = |key: &str| -> Vec<String> {
+        summary[key]
+            .as_array()
+            .map(|rows| rows.iter().map(dropped_row_name).collect())
+            .unwrap_or_default()
+    };
+    let n_refused = summary["n_engine_refused"].as_u64().unwrap_or(0);
+    if n_refused > 0 {
+        out.notes.push(format!(
+            "ci-check: NOTE {n_refused} row(s) were REFUSED by empyrean's engine and dropped from the plan for every tool alike: \
+             empyrean's own failures, counted against empyrean's coverage and no other tool's [{}]",
+            name_list(&names("engine_refused_rows"))
+        ));
+    }
+    let n_gaps = summary["n_snapshot_gaps"].as_u64().unwrap_or(0);
+    if n_gaps > 0 {
+        out.failures.push(format!(
+            "{n_gaps} row(s) have no Horizons reference in the pinned inputs snapshot and no sealed Horizons refusal behind it, \
+             so they were silently absent from the run: a gap in the snapshot [{}]",
+            name_list(&names("snapshot_gap_rows"))
+        ));
+    }
+    out
+}
+
+/// The comparator records that no row took (`comparators[].unmatched`) FAIL by name: a runner
+/// record that carried values and landed on nothing was measured and then discarded, which is the
+/// silent drop this suite exists to refuse. The rows the harness refused
+/// (`comparators[].refused`) are named as a NOTE (the tool's other rows still merged) and are
+/// listed on the page.
+fn unmatched_outcome(summary: &serde_json::Value) -> GateOutcome {
+    let mut out = GateOutcome::default();
+    let Some(comparators) = summary["comparators"].as_array() else {
+        return out;
+    };
+    for c in comparators {
+        let tool = c["tool"].as_str().unwrap_or("?");
+        let lines = |key: &str| -> Vec<String> {
+            c[key]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|v| v.as_str().unwrap_or("?").to_string())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let unmatched = lines("unmatched");
+        if !unmatched.is_empty() {
+            out.failures.push(format!(
+                "comparator {tool}: {} runner record(s) carried values and no row took them (UNMATCHED) [{}]",
+                unmatched.len(),
+                name_list(&unmatched)
+            ));
+        }
+        let refused = lines("refused");
+        if !refused.is_empty() {
+            out.notes.push(format!(
+                "ci-check: NOTE comparator {tool}: {} row(s) REFUSED by the harness and left out of its merge [{}]",
+                refused.len(),
+                name_list(&refused)
+            ));
+        }
+    }
+    out
+}
+
 /// The summary-level checks `ci-check` makes beyond the per-channel ones: the
 /// declined reference radar rows, the rows with no JPL reference, and the input-covariance gate.
 fn summary_level_outcome(summary: &serde_json::Value) -> GateOutcome {
     let declined = reference_declined_outcome(summary);
     let no_reference = no_reference_outcome(summary);
+    let dropped = dropped_rows_outcome(summary);
+    let unmatched = unmatched_outcome(summary);
     let input_cov = input_cov_outcome(summary);
     let fits = fits_scored_outcome(summary);
     GateOutcome {
         failures: declined
             .failures
             .into_iter()
+            .chain(dropped.failures)
+            .chain(unmatched.failures)
             .chain(input_cov.failures)
             .chain(fits.failures)
             .collect(),
@@ -4634,6 +5111,8 @@ fn summary_level_outcome(summary: &serde_json::Value) -> GateOutcome {
             .notes
             .into_iter()
             .chain(no_reference.notes)
+            .chain(dropped.notes)
+            .chain(unmatched.notes)
             .chain(input_cov.notes)
             .collect(),
     }
@@ -5386,6 +5865,7 @@ mod tests {
                 sbdb_dir: None,
                 archive_timestamp: None,
                 correction_date: None,
+                errata_file: None,
                 od_compare: None,
                 dropped: Vec::new(),
             })
@@ -6026,6 +6506,78 @@ mod tests {
     /// holds no record (the Uncertainty card has nothing to read), and refuses a
     /// summary that predates the counts. Mutation: drop `fits_scored_outcome` from
     /// `summary_level_outcome` and the first two assertions go red.
+    /// Review E3: the rows the reference engine refused are named in the gate's output (a NOTE,
+    /// empyrean's own failure counted against no other tool), and the rows the snapshot has no
+    /// reference for fail by name.
+    #[test]
+    fn ci_check_names_the_rows_the_engine_refused_and_fails_a_snapshot_gap() {
+        let row = |object: &str, reason: &str| {
+            serde_json::json!({
+                "object": object, "test_type": "propagation", "propagation_uncertainty": "none",
+                "dt_days": 365.0, "observer": null, "force_model": "standard", "reason": reason,
+            })
+        };
+        let clean = dropped_rows_outcome(&serde_json::json!({}));
+        assert!(clean.failures.is_empty() && clean.notes.is_empty());
+        let refused = dropped_rows_outcome(&serde_json::json!({
+            "n_engine_refused": 1,
+            "engine_refused_rows": [row("2020 CD3", "empyrean FAIL (step size underflow)")],
+        }));
+        assert!(refused.failures.is_empty(), "{:?}", refused.failures);
+        assert!(
+            refused.notes[0].contains("2020 CD3")
+                && refused.notes[0].contains("step size underflow"),
+            "{:?}",
+            refused.notes
+        );
+        let gap = dropped_rows_outcome(&serde_json::json!({
+            "n_snapshot_gaps": 1,
+            "snapshot_gap_rows": [row("Bennu", empyrean_validation::schema::SNAPSHOT_GAP_VECTOR)],
+        }));
+        assert!(
+            gap.failures.len() == 1
+                && gap.failures[0].contains("Bennu")
+                && gap.failures[0].contains("pinned"),
+            "{:?}",
+            gap.failures
+        );
+        // ... and through the whole summary-level gate.
+        let whole = summary_level_outcome(&serde_json::json!({
+            "n_engine_refused": 1,
+            "engine_refused_rows": [row("2020 CD3", "empyrean FAIL (x)")],
+        }));
+        assert!(
+            whole
+                .notes
+                .iter()
+                .any(|n| n.contains("REFUSED by empyrean's engine"))
+        );
+    }
+
+    /// Review E7: an unmatched runner record fails the gate by name; a refused row is a NOTE.
+    #[test]
+    fn ci_check_fails_by_name_on_an_unmatched_record_and_notes_a_refused_row() {
+        let none = unmatched_outcome(&serde_json::json!({"comparators": [
+            {"tool": "kete", "status": "merged", "rows": 3}]}));
+        assert!(none.failures.is_empty() && none.notes.is_empty());
+        let o = unmatched_outcome(&serde_json::json!({"comparators": [
+            {"tool": "kete", "status": "merged", "rows": 3,
+             "unmatched": ["propagation Eros dt=365 (kete_time_ms)"],
+             "refused": ["orbfit 2008 TC3 native epoch off the reference"]},
+            {"tool": "assist", "status": "merged", "rows": 9}]}));
+        assert_eq!(o.failures.len(), 1, "{:?}", o.failures);
+        assert!(o.failures[0].contains("comparator kete") && o.failures[0].contains("Eros"));
+        assert!(
+            o.notes.len() == 1 && o.notes[0].contains("REFUSED by the harness"),
+            "{:?}",
+            o.notes
+        );
+        // The whole gate carries it: a summary with an unmatched record is not green.
+        let whole = summary_level_outcome(&serde_json::json!({"comparators": [
+            {"tool": "kete", "status": "merged", "rows": 3, "unmatched": ["x"]}]}));
+        assert!(whole.failures.iter().any(|f| f.contains("UNMATCHED")));
+    }
+
     #[test]
     fn ci_check_fails_by_name_when_fits_exist_but_none_was_scored() {
         let s = |fits: u64, scored: u64, cmps: u64| {
@@ -6171,6 +6723,7 @@ mod tests {
             sbdb_dir: None,
             archive_timestamp: None,
             correction_date: None,
+            errata_file: None,
             od_compare: None,
             dropped: Vec::new(),
         })
@@ -6242,6 +6795,7 @@ mod tests {
             sbdb_dir: None,
             archive_timestamp: None,
             correction_date: None,
+            errata_file: None,
             od_compare: None,
             dropped: Vec::new(),
         })
@@ -6269,6 +6823,7 @@ mod tests {
             sbdb_dir: None,
             archive_timestamp: None,
             correction_date: None,
+            errata_file: None,
             od_compare: None,
             dropped: Vec::new(),
         })
@@ -6296,6 +6851,7 @@ mod tests {
             sbdb_dir: None,
             archive_timestamp: None,
             correction_date: None,
+            errata_file: None,
             od_compare: None,
             dropped: Vec::new(),
         })
@@ -6321,6 +6877,7 @@ mod tests {
             sbdb_dir: None,
             archive_timestamp: None,
             correction_date: None,
+            errata_file: None,
             od_compare: Some(cmp),
             dropped: Vec::new(),
         })
@@ -6346,6 +6903,7 @@ mod tests {
             sbdb_dir: None,
             archive_timestamp: None,
             correction_date: None,
+            errata_file: None,
             od_compare: None,
             dropped: Vec::new(),
         })
@@ -6719,6 +7277,7 @@ mod tests {
             sbdb_dir: None,
             archive_timestamp: None,
             correction_date: None,
+            errata_file: None,
             od_compare: None,
             dropped: Vec::new(),
         })
@@ -6931,7 +7490,7 @@ mod tests {
                   "grss_native":{},"grss_time_ms":9.5}},
                 {{"object":"Eros","test_type":"ephemeris","dt_days":365.0,
                   "observer":"500","grss_native_sky":{{"frame":"icrf","angle_unit":"arcsec",
-                  "ra":{},"dec":{},"range":{},"range_unit":"au","light_time_d":0.01,"light_time_includes":"relativistic_delay"}},"grss_time_ms":11.0}},
+                  "ra":{},"dec":{},"range":{},"range_unit":"au","light_time_d":{},"light_time_includes":"relativistic_delay"}},"grss_time_ms":11.0}},
                 {{"object":"Eros","test_type":"orbit_determination",
                   "grss_rms_arcsec":0.52,"grss_chi2":100.0,
                   "grss_reduced_chi2":0.11,"grss_converged":true,
@@ -6941,7 +7500,8 @@ mod tests {
             native_pos([1.0, 2.0, 3.000001], 60365.0),
             1.0 * rad_to_arcsec + 1.0,
             0.5 * rad_to_arcsec + 2.0,
-            2.0 + 0.001
+            2.0 + 0.001,
+            (2.0 + 0.001) / empyrean_validation::convert::C_AU_PER_DAY
         )
         .unwrap();
 
@@ -6964,16 +7524,22 @@ mod tests {
         assert_eq!(prop.grss_rms_arcsec, None);
         assert_eq!(prop.grss_separation_arcsec, None);
 
-        assert!((eph.grss_d_dec_arcsec.unwrap() - 2.0).abs() < 1e-6);
-        // dRA is the offset times cos(dec) of GRSS's own declination.
-        let cos_dec = (0.5_f64 + 2.0 * ARCSEC).cos();
-        assert!((eph.grss_d_ra_arcsec.unwrap() - cos_dec).abs() < 1e-6);
-        assert!(
-            (eph.grss_separation_arcsec.unwrap() - (cos_dec.powi(2) + 4.0).sqrt()).abs() < 1e-3
-        );
-        // The range is GRSS's geometric one; its relativistic light time is not compared.
-        assert!((eph.grss_d_rho_km.unwrap() - 0.001 * au).abs() < 1e-4);
+        // GRSS's sky position applies solar light deflection and the Shapiro delay, which JPL's
+        // astrometric quantity does not: its sky cells are not compared, and the row says why.
+        assert_eq!(eph.grss_d_dec_arcsec, None);
+        assert_eq!(eph.grss_d_ra_arcsec, None);
+        assert_eq!(eph.grss_separation_arcsec, None);
+        assert_eq!(eph.grss_d_rho_km, None);
         assert_eq!(eph.grss_vs_horizons_km, None);
+        let why = eph.unsupported_by("grss").expect("the exclusion is named");
+        assert!(
+            why.contains("includes solar light deflection")
+                && why.contains("Horizons astrometric does not"),
+            "{why}"
+        );
+        // The propagation and fit rows are not sky rows: no exclusion on them.
+        assert_eq!(prop.unsupported_by("grss"), None);
+        assert_eq!(od.unsupported_by("grss"), None);
 
         assert_eq!(od.grss_rms_arcsec, Some(0.52));
         assert_eq!(od.grss_reduced_chi2, Some(0.11));
@@ -7080,8 +7646,247 @@ mod tests {
                 .abs()
                 < 1e-6
         );
-        assert!(rows[1].grss_separation_arcsec.unwrap().abs() < 1e-9);
+        // The sky row is excluded by name (deflection), not compared.
+        assert_eq!(rows[1].grss_separation_arcsec, None);
+        assert!(
+            rows[1]
+                .unsupported_by("grss")
+                .is_some_and(|w| w.contains("solar light deflection")),
+        );
         assert_eq!(rows[2].grss_rms_arcsec, Some(7.054));
+    }
+
+    /// A plan row of `object` at dt = 365 with the JPL non-gravitational terms of a Jupiter-family
+    /// comet (A1..A3, DT, JPL's default water-ice law), or none.
+    fn comet_prop_ref(object: &str, with_terms: bool) -> ValidationResult {
+        let mut p = prop_ref(365.0, [1.0, 2.0, 3.0]);
+        p.object = object.into();
+        p.t_mjd_tdb = 60365.0;
+        p.ic_a1 = Some(if with_terms { 1.04e-9 } else { 0.0 });
+        p.ic_a2 = Some(if with_terms { -6.7e-11 } else { 0.0 });
+        p.ic_a3 = Some(if with_terms { 2.96e-10 } else { 0.0 });
+        p.ic_g_alpha = Some(0.1112620426);
+        p.ic_g_r0 = Some(2.808);
+        p.ic_g_m = Some(2.15);
+        p.ic_g_n = Some(5.093);
+        p.ic_g_k = Some(4.6142);
+        p.ic_non_grav_dt = with_terms.then_some(45.67);
+        p
+    }
+
+    /// A tool is compared only on the force model it can hold and the sky convention Horizons
+    /// uses; otherwise its cells are excluded by name. GRSS holds A1..A3 and g(r) but no DT; a
+    /// comet with a DT is excluded from its propagation, an object without is compared. GRSS's sky
+    /// carries solar light deflection, so none of its sky rows is compared. kete holds DT and
+    /// carries light time only: both its rows are compared. Mutation: delete either
+    /// `exclude_record` call in `convert_native_results` and the matching assertion fails.
+    #[test]
+    fn a_tool_that_cannot_hold_the_force_model_or_whose_sky_differs_is_excluded_by_name() {
+        use std::io::Write as _;
+        let mut eph = eph_ref(365.0, "500", 1.0, 0.5, 2.0);
+        eph.t_mjd_tdb = 60365.0;
+        let mut comet_eph = eph.clone();
+        comet_eph.object = "67P".into();
+        let mut rows = vec![
+            comet_prop_ref("Eros", false),
+            comet_prop_ref("67P", true),
+            eph,
+            comet_eph,
+        ];
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        let sky = serde_json::json!({"frame":"icrf","angle_unit":"deg","ra":1.0_f64.to_degrees(),
+            "dec":0.5_f64.to_degrees(),"range":2.0,"range_unit":"au","epoch_mjd":60365.0,"time_scale":"tdb"});
+        let grss_sky = serde_json::json!({"frame":"icrf","angle_unit":"arcsec","ra":1.0 / ARCSEC,
+            "dec":0.5 / ARCSEC,"range":2.0,"range_unit":"au","epoch_mjd":60365.0,"time_scale":"tdb"});
+        let recs = |p: &str, sky: &serde_json::Value| {
+            let mut v = Vec::new();
+            for o in ["Eros", "67P"] {
+                v.push(format!(
+                    r#"{{"object":"{o}","test_type":"propagation","dt_days":365.0,"{p}_native":{},"{p}_time_ms":3.0}}"#,
+                    native_pos([1.0, 2.0, 3.000001], 60365.0)
+                ));
+                v.push(format!(
+                    r#"{{"object":"{o}","test_type":"ephemeris","dt_days":365.0,"observer":"500","{p}_native_sky":{sky},"{p}_time_ms":4.0}}"#
+                ));
+            }
+            format!("[{}]", v.join(","))
+        };
+        write!(f, "{}", recs("grss", &grss_sky)).unwrap();
+        merge_grss(&mut rows, f.path()).unwrap();
+        // Propagation: Eros compared; 67P needs DT, which GRSS cannot hold.
+        assert!(rows[0].grss_vs_horizons_km.is_some());
+        assert_eq!(rows[0].unsupported_by("grss"), None);
+        assert_eq!(rows[1].grss_vs_horizons_km, None);
+        assert_eq!(
+            rows[1].unsupported_by("grss"),
+            Some("force model not supported: DT")
+        );
+        // Sky: every GRSS row is excluded for its deflection, 67P's for the force model as well.
+        assert_eq!(rows[2].grss_separation_arcsec, None);
+        assert!(
+            rows[2].unsupported_by("grss").is_some_and(|w| w.contains(
+                "sky convention differs from Horizons astrometric: includes solar light deflection"
+            ) && w
+                .contains("includes the Shapiro light-time delay")),
+            "{:?}",
+            rows[2].unsupported_by("grss")
+        );
+        assert_eq!(rows[3].grss_separation_arcsec, None);
+        assert_eq!(
+            rows[3].unsupported_by("grss"),
+            Some("force model not supported: DT")
+        );
+
+        // kete holds every term and its sky is light time only: both objects are compared.
+        let mut rows = vec![
+            comet_prop_ref("Eros", false),
+            comet_prop_ref("67P", true),
+            {
+                let mut e = eph_ref(365.0, "500", 1.0, 0.5, 2.0);
+                e.t_mjd_tdb = 60365.0;
+                e
+            },
+        ];
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        let kete_state = serde_json::json!({"frame":"icrf","origin":"ssb","time_scale":"tdb",
+            "distance_unit":"au","epoch_mjd":60365.0,"pos":[1.0, 2.0, 3.000001]});
+        let _ = kete_state;
+        write!(
+            f,
+            r#"[{{"object":"Eros","test_type":"ephemeris","dt_days":365.0,"observer":"500","kete_native_sky":{sky},"kete_time_ms":4.0}}]"#
+        )
+        .unwrap();
+        merge_tool_times(
+            &mut rows,
+            f.path(),
+            "kete",
+            "kete_time_ms",
+            |_, _| {},
+            |r, o| {
+                r.kete_separation_arcsec = o["kete_separation_arcsec"].as_f64();
+            },
+        )
+        .unwrap();
+        assert_eq!(rows[2].unsupported_by("kete"), None);
+        assert!(
+            rows[2].kete_separation_arcsec.is_some(),
+            "kete's matching convention is compared"
+        );
+    }
+
+    /// GRSS's apparent target state is relative to the observer; its range is the vector's length,
+    /// and the value the runner once wrote (that vector minus the barycentric observer again,
+    /// |r_t - 2 r_o|) is refused by name at the merge by the range-versus-light-time guard, while
+    /// the observer-relative vector passes it. Mutation: drop the `sky_outputs` call in
+    /// `convert_native_results` and the refusal assertion fails.
+    #[test]
+    fn the_old_grss_range_is_refused_by_name_and_the_observer_relative_vector_passes_the_guard() {
+        use std::io::Write as _;
+        let c = empyrean_validation::convert::C_AU_PER_DAY;
+        let rel = [0.5_f64, 0.0, 0.0];
+        let obs = [0.2_f64, 0.9, 0.1];
+        let old =
+            ((rel[0] - obs[0]).powi(2) + (rel[1] - obs[1]).powi(2) + (rel[2] - obs[2]).powi(2))
+                .sqrt();
+        let sky = |range: serde_json::Value| {
+            let mut v = serde_json::json!({"frame":"icrf","angle_unit":"arcsec","ra":1.0/ARCSEC,
+                "dec":0.5/ARCSEC,"range_unit":"au","light_time_d":0.5/c,
+                "light_time_includes":"relativistic_delay"});
+            for (k, x) in range.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            v
+        };
+        let run = |native: serde_json::Value| {
+            let _ = comparators::take_refusals();
+            let mut e = eph_ref(30.0, "500", 1.0, 0.5, 0.5);
+            e.t_mjd_tdb = 60030.0;
+            let mut rows = vec![e];
+            let mut f = tempfile::NamedTempFile::new().unwrap();
+            write!(
+                f,
+                "{}",
+                serde_json::json!([{"object":"Eros","test_type":"ephemeris","dt_days":30.0,
+                    "observer":"500","grss_native_sky":native}])
+            )
+            .unwrap();
+            merge_grss(&mut rows, f.path()).unwrap();
+            (rows, comparators::take_refusals())
+        };
+        // The old value: a scalar range of |xrel - r_obs|.
+        let (_, refused) = run(sky(serde_json::json!({"range": old})));
+        assert!(
+            refused.len() == 1
+                && refused[0].contains("grss")
+                && refused[0].contains("Eros")
+                && refused[0].contains("light-time-corrected")
+                && refused[0].contains("refusing to compare this row"),
+            "{refused:?}"
+        );
+        // The observer-relative vector, as the runner writes it now: its length is the range.
+        let (rows, refused) = run(sky(
+            serde_json::json!({"range_vector": rel, "range_origin": "observer"}),
+        ));
+        assert!(refused.is_empty(), "{refused:?}");
+        // The row then leaves the sky card for GRSS's deflection, not for its range.
+        assert!(
+            rows[0]
+                .unsupported_by("grss")
+                .is_some_and(|w| w.contains("solar light deflection")),
+            "{:?}",
+            rows[0].unsupported_by("grss")
+        );
+    }
+
+    /// JPL's model of Bennu (AMRAT and RHO, no A term) has terms no tool holds: with the SBDB
+    /// snapshot given, every tool's rows are excluded by name, empyrean's own included, and the
+    /// words are the owner's. An object with no such term is untouched. Mutation: drop
+    /// `mark_reference_exclusions` and empyrean keeps its Bennu rows.
+    #[test]
+    fn an_object_whose_jpl_model_no_tool_holds_leaves_the_cards_for_every_tool() {
+        use std::io::Write as _;
+        let snapshot = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/sbdb");
+        let terms = empyrean_validation::seed::terms_by_object(&snapshot).unwrap();
+        let mk = |obj: &str| {
+            let mut p = prop_ref(365.0, [1.0, 2.0, 3.0]);
+            p.object = obj.into();
+            p.t_mjd_tdb = 60365.0;
+            p
+        };
+        let mut rows = vec![mk("Bennu"), mk("Eros")];
+        assert_eq!(mark_reference_exclusions(&mut rows, &terms), 1);
+        let why = rows[0].unsupported_by("empyrean").unwrap();
+        assert!(
+            why.starts_with("force model not supported: AMRAT, RHO")
+                && why.contains("solar radiation pressure (AMRAT)")
+                && why.contains("a thermophysical Yarkovsky model (RHO)"),
+            "{why}"
+        );
+        assert_eq!(rows[1].unsupported_by("empyrean"), None);
+        // An external tool's Bennu row: excluded for the same terms, from the raw model.
+        JPL_TERMS.with(|t| *t.borrow_mut() = Some(terms));
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        write!(
+            f,
+            r#"[{{"object":"Bennu","test_type":"propagation","dt_days":365.0,"grss_native":{}}},
+                {{"object":"Eros","test_type":"propagation","dt_days":365.0,"grss_native":{}}}]"#,
+            native_pos([1.0, 2.0, 3.000001], 60365.0),
+            native_pos([1.0, 2.0, 3.000001], 60365.0)
+        )
+        .unwrap();
+        let mut prows = vec![mk("Bennu"), mk("Eros")];
+        let r = merge_grss(&mut prows, f.path());
+        JPL_TERMS.with(|t| *t.borrow_mut() = None);
+        r.unwrap();
+        assert!(
+            prows[0]
+                .unsupported_by("grss")
+                .is_some_and(|w| w.starts_with("force model not supported: AMRAT, RHO")),
+            "{:?}",
+            prows[0].unsupported_by("grss")
+        );
+        assert_eq!(prows[0].grss_vs_horizons_km, None);
+        assert!(prows[1].grss_vs_horizons_km.is_some());
     }
 
     #[test]
@@ -7584,6 +8389,7 @@ mod tests {
             sbdb_dir: None,
             archive_timestamp: None,
             correction_date: None,
+            errata_file: None,
             od_compare: None,
             dropped: Vec::new(),
         })
@@ -7624,6 +8430,7 @@ mod tests {
             sbdb_dir: None,
             archive_timestamp: None,
             correction_date: None,
+            errata_file: None,
             od_compare: None,
             dropped: Vec::new(),
         })
@@ -7637,7 +8444,7 @@ mod tests {
 
     /// The run's `EXTERNAL_TOOLS` on the full-catalog hosted run 44355534056,
     /// plus `jpl-sbdb`, which the workflow adds.
-    const FULL_RUN_TOOLS: [&str; 11] = [
+    const FULL_RUN_TOOLS: [&str; 12] = [
         "assist",
         "findorb",
         "oorb",
@@ -7649,6 +8456,7 @@ mod tests {
         "orbfit",
         "grss",
         "jpl-sbdb",
+        "fit-vs-jpl",
     ];
 
     fn tools(ids: &[&str]) -> Vec<String> {
@@ -7700,6 +8508,59 @@ mod tests {
         let out = requirement(&full_summary(7), &FULL_RUN_TOOLS);
         assert!(out.failures.is_empty(), "{:?}", out.failures);
         assert!(out.notes.is_empty());
+    }
+
+    /// Review E4: the fitted-orbit comparison with JPL is required on a full catalog, named like a
+    /// tool: absent, failed (an isolated error) and empty each fail by name, and a clean one passes.
+    #[test]
+    fn fit_vs_jpl_absent_failed_or_empty_fails_by_name() {
+        let mut absent = full_summary(7);
+        absent["comparators"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|c| c["tool"] != "fit-vs-jpl");
+        let out = requirement(&absent, &FULL_RUN_TOOLS);
+        assert!(
+            out.failures
+                .iter()
+                .any(|f| f.contains("comparator fit-vs-jpl") && f.contains("ABSENT")),
+            "{:?}",
+            out.failures
+        );
+
+        let mut failed = full_summary(7);
+        for c in failed["comparators"].as_array_mut().unwrap() {
+            if c["tool"] == "fit-vs-jpl" {
+                c["status"] = serde_json::json!("failed");
+                c["reason"] = serde_json::json!("SBDB covariance block missing for 2008 TC3");
+            }
+        }
+        let out = requirement(&failed, &FULL_RUN_TOOLS);
+        assert!(
+            out.failures
+                .iter()
+                .any(|f| f.contains("comparator fit-vs-jpl")
+                    && f.contains("FAILED")
+                    && f.contains("2008 TC3")),
+            "{:?}",
+            out.failures
+        );
+
+        let mut empty = full_summary(7);
+        set_path_rows(&mut empty, "fit-vs-jpl", "fits", 0);
+        let out = requirement(&empty, &FULL_RUN_TOOLS);
+        assert!(
+            out.failures
+                .iter()
+                .any(|f| f.contains("comparator fit-vs-jpl") && f.contains("merged 0 rows")),
+            "{:?}",
+            out.failures
+        );
+        assert!(
+            requirement(&full_summary(7), &FULL_RUN_TOOLS)
+                .failures
+                .is_empty()
+        );
     }
 
     #[test]
@@ -7923,6 +8784,11 @@ mod tests {
             ],
         );
         args.jpl_sbdb_cache = Some(sbdb);
+        // The fitted-orbit comparison with JPL runs when its inputs are given (no fits: 0 rows).
+        let orbits = dir.path().join("orbits.jsonl");
+        std::fs::write(&orbits, "").unwrap();
+        args.od_orbits = Some(orbits);
+        args.od_fit_rows = Some(empty.clone());
         // No OD row, so the SBDB merge reads no cache file and lands 0 rows.
         let mut prop = ValidationResult::empty();
         prop.object = "Eros".into();
@@ -7991,6 +8857,7 @@ mod tests {
             sbdb_dir: None,
             archive_timestamp: None,
             correction_date: None,
+            errata_file: None,
             od_compare: None,
             dropped: Vec::new(),
         })
@@ -8474,6 +9341,18 @@ mod tests {
             "orbfit_seed_origin",
             r#""s""#,
         ),
+        (
+            "orbfit",
+            "orbfit_od_start",
+            "orbfit_od_start",
+            r#"{"seed":7,"draw_index":1,"n_rejected":1,"position_offset_km":1234.5,"velocity_offset_km_s":0.001,"target_position_offset_km":1234.5}"#,
+        ),
+        (
+            "grss",
+            "grss_od_start",
+            "grss_od_start",
+            r#"{"seed":7,"draw_index":1,"n_rejected":1,"position_offset_km":1234.5,"velocity_offset_km_s":0.001,"target_position_offset_km":1234.5}"#,
+        ),
     ];
 
     /// A tool's native propagated position, ICRF about the SSB in au at `epoch`.
@@ -8781,6 +9660,47 @@ mod tests {
             !dir.path().join("merged.json").exists(),
             "a failed merge writes nothing"
         );
+    }
+
+    /// Review E5: a runner value of the wrong type (a string where a float or count is expected) was
+    /// `.as_f64()` -> `None` and dropped without a word in layup, OrbFit, find_orb and the rest. It is
+    /// now a merge error that names the field, for every merge the review named.
+    #[test]
+    fn a_wrong_typed_runner_value_fails_the_merge_naming_the_field() {
+        for (flag, key, body) in [
+            ("layup", "layup_chi2", r#""10.5""#),
+            ("layup", "layup_n_obs_used", r#""12""#),
+            ("orbfit", "orbfit_rms_arcsec", r#""0.4""#),
+            ("orbfit", "orbfit_n_obs_used", r#""55""#),
+            ("findorb", "fo_rms_residual", r#""0.3""#),
+            ("findorb", "fo_n_obs_used", r#""80""#),
+        ] {
+            let json = format!(
+                r#"[{{"object":"Eros","test_type":"orbit_determination","{key}":{body}}}]"#
+            );
+            let (_dir, r) = merge_one(flag, &json);
+            let text = match r {
+                Err(e) => e,
+                Ok(()) => comparators::read_sidecar(&_dir.path().join("merged.json"))
+                    .unwrap()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|o| o.reason.clone())
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            };
+            assert!(
+                text.contains(key) && text.contains("not of the schema's type"),
+                "{flag}: a string in `{key}` must fail by name: {text:?}"
+            );
+        }
+        // The right type merges.
+        let (dir, r) = merge_one(
+            "layup",
+            r#"[{"object":"Eros","test_type":"orbit_determination","layup_chi2":10.5,"layup_n_obs_used":12}]"#,
+        );
+        r.unwrap();
+        assert_eq!(merged_rows(dir.path())[0]["layup_chi2"], 10.5);
     }
 
     #[test]
@@ -9148,16 +10068,19 @@ mod tests {
                 && refused[0].contains("refusing to compare this row"),
             "{refused:?}"
         );
+        // OpenOrb's sky epoch is a round trip, recorded as unchecked: it is listed, never passed,
+        // and a printed epoch off the reference is still refused (above).
         assert!(
             ms.iter()
-                .any(|m| m.gate == inv::NATIVE_EPOCH && m.violated())
+                .any(|m| m.gate == inv::NATIVE_EPOCH && m.tool == "oorb:sky" && m.unchecked)
         );
-        // A tool whose contract declares a sky epoch and whose record has none.
+        // OpenOrb's sky epoch is a round trip (not independent), so a record without one is no
+        // refusal; a tool whose contract declares an independent sky epoch and whose record has
+        // none is still refused (adam-core: `sky_independent` is true).
         let none = r#"[{"object":"Eros","test_type":"ephemeris","dt_days":30.0,"observer":"W84",
             "oorb_native_sky":{"frame":"icrf","angle_unit":"deg","ra":10.0,"dec":5.0,"range":2.0,"range_unit":"au"}}]"#;
         let (r, _, _) = run(none);
-        let why = r.err().unwrap_or_default();
-        assert!(why.contains("declares a sky epoch"), "{why}");
+        r.unwrap();
         // A native result with no dt_days is refused, not read as 0.
         let nodt = format!(
             r#"[{{"object":"Eros","test_type":"ephemeris","observer":"W84","oorb_native_sky":{}}}]"#,

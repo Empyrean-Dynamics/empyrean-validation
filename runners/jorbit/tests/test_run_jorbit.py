@@ -236,3 +236,16 @@ def test_the_jorbit_time_wrapper_converts_nothing_bit_for_bit():
     assert t.scale == "tdb"
     out = [t.jd1[i] + t.jd2[i] for i in range(len(jds))]
     assert [struct.pack("<d", float(a)) for a in out] == [struct.pack("<d", a) for a in jds]
+
+
+def test_a_row_with_a_non_gravitational_term_is_named_unsupported_never_run(runner):
+    """jorbit models gravity only: an A term would run under another force model than JPL's,
+    so the row is named unsupported with the harness's wording, never run and noted."""
+    why = runner.jorbit_unsupported_reason({"object": "Apophis", "ic_a2": -2.9e-14})
+    assert why == runner.NONGRAV_UNSUPPORTED and why.startswith("force model not supported")
+    assert runner.jorbit_unsupported_reason({"object": "Eros", "ic_a1": 0.0, "ic_a2": None}) is None
+    # The self-perturber reason keeps its precedence.
+    assert (
+        runner.jorbit_unsupported_reason({"ic_a1": 1e-9, "excluded_perturbers_naif": [2000004]})
+        == runner.SELF_PERTURBER_UNSUPPORTED
+    )

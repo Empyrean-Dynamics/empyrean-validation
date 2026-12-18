@@ -22,8 +22,8 @@ and covers propagation / ephemeris / optical OD; `--radar` walks the
 `fixtures/psv-radar/` directory instead and emits `orbit_determination_radar`
 rows. The radar rows cannot come from the plan — `strip-plan` removes them
 (`plan::PLAN_RUST_ONLY_TEST_TYPES`, empyrean-s1ab) — so the radar pass is
-driven by the fixtures and seeded from the plan, exactly as find_orb's is
-driven by the fixture directory.
+driven by the fixtures and started from the sidecar's `od_start`, exactly as
+find_orb's is driven by the fixture directory.
 
 Fields emitted (all `None` when not computed — never 0, never a copied input):
 
@@ -37,6 +37,10 @@ Fields emitted (all `None` when not computed — never 0, never a copied input):
     grss_vel_au_d              velocity (AU/day)
     grss_cov                   the fit's 6x6 state covariance, same frame, epoch
                                and units (OD rows)
+    grss_od_start              the start the fit was given: GRSS cannot start from
+                               observations alone, so it is started from an IOD-sized
+                               random offset of JPL's orbit the harness drew (seed,
+                               draw index, achieved offsets)             OD rows
     grss_time_ms               wall clock for this row
     grss_epoch_mjd_tdb         fit epoch (MJD TDB)                  OD rows
     grss_rms_ra_arcsec         post-fit RA·cos(Dec) residual RMS    OD rows
@@ -126,11 +130,17 @@ rather than smoothed over:
   rows without the uncertainty tag, so one GRSS row attaches to both empyrean
   modes — the same convention the OpenOrb runner uses.
 
-* **The OD fits are seeded refits, not blind IODs.** GRSS's LSQ needs an
-  initial orbit; it is the plan's IC for that object, propagated by GRSS to
-  the plan's OD epoch. Same shape as the OrbFit runner (which seeds neofit2.x
-  from empyrean's IC) and unlike find_orb / layup, which run their own initial
-  orbit determination.
+* **GRSS cannot start from observations alone, so its OD fits are started
+  from an IOD-sized offset of JPL's orbit.** GRSS's LSQ needs an initial
+  orbit and the engine returns none to give it. The start is never JPL's
+  orbit and never a default: its size is kete's measured initial-orbit
+  distance from JPL's orbit (`fixtures/od-start-scale.json`), its direction a
+  seeded draw on JPL's covariance in its own element space (`src/od_start.rs`),
+  drawn once by `strip-plan` into the tool-inputs sidecar (`od_start`) and the
+  same for OrbFit. The start is propagated by GRSS to the fit epoch; an object
+  with no start is refused by name (`grss_error`); every fit row carries
+  `grss_od_start` (seed, draw index, achieved offsets). Unlike find_orb /
+  layup, which run their own initial orbit determination.
 
 * **Analytic partials.** GRSS can build the measurement partials from its
   propagated state-transition matrix instead of by finite-differencing 12
@@ -153,6 +163,9 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "toolinputs"))
+import tool_inputs  # noqa: E402
 
 # The observation times the harness prepared with the engine (`empyrean-validation obs-times`):
 # `obsTime` without its trailing Z -> {mjd_utc, mjd_tdb}. This runner converts no time.
@@ -389,6 +402,33 @@ def _nongrav_dict(row: dict) -> dict:
         "n": row.get("ic_g_n") or 0.0,
         "k": row.get("ic_g_k") or 0.0,
     }
+
+
+# The Marsden water-sublimation g(r) law (Marsden, Sekanina & Yeomans 1973), the constants kete's
+# `new_comet` and the engine use too; the law JPL's own solutions match at every rung the suite
+# holds when a record names none (tests/nongrav_law_measurement.rs). They are the law's form, not
+# a JPL fit result. The A terms start at 0.0: the fit estimates the ones it is told to.
+OD_GR_LAW = {
+    "alpha": 0.1112620426,
+    "r0_au": 2.808,
+    "m": 2.15,
+    "n": 5.093,
+    "k": 4.6142,
+}
+ESTIMABLE = ("A1", "A2", "A3")
+
+
+def _od_nongrav_dict() -> dict:
+    """GRSS's `nongrav_info` for an orbit-determination fit: the law's form and A terms held at
+    zero. The terms the fit is told to estimate are free parameters of the state vector
+    (:func:`_od_x_init`), so no JPL value is held fixed."""
+    return {"a1": 0.0, "a2": 0.0, "a3": 0.0, **OD_GR_LAW}
+
+
+def _od_terms_to_estimate(terms: list[str]) -> list[str]:
+    """The lower-case GRSS keys of the A terms JPL estimated, in order. GRSS estimates A1-A3
+    only: DT, AMRAT and RHO are not terms it can estimate."""
+    return [t.lower() for t in ESTIMABLE if t in terms]
 
 
 def _nongrav_params(libgrss, row: dict):
@@ -837,19 +877,20 @@ def ephemeris_row(ctx, row: dict) -> dict:
     dec_arcsec = obs[1] + corr[1]
     cos_dec = math.cos(math.radians(dec_arcsec / 3600.0))
     ra_arcsec = obs[0] + corr[0] / cos_dec
-    # GRSS's own RA/Dec in arcsec and its one-way light time in days; the harness takes
-    # the astrometric range as light time times c and derives every difference.
-    # The geometric range: |apparent target state - observer state| at the evaluation time,
-    # both barycentric. GRSS's own light time includes the relativistic (Shapiro) delay, which
-    # Horizons' Newtonian light time does not, so the harness derives range from this geometry and
-    # compares light time only for what it is (labelled).
+    # GRSS's own RA/Dec in arcsec and its one-way light time in days, and the apparent target
+    # position it evaluated them from, written as GRSS holds it: `xIntegEval` is already
+    # relative to the observer (GRSS interpolate.cpp:190-196 and 303-306 form
+    # `xInterpApparent = xInterpApparentOneBody - xObserver`), so the vector is labelled
+    # `range_origin: observer` and the harness takes its length as the range. The runner
+    # subtracts and converts nothing (it once subtracted the barycentric observer a second
+    # time, giving |r_t - 2 r_o|).
     try:
-        xt, xo = sim.xIntegEval[0], sim.xObserver[0]
-        range_au = math.dist([float(v) for v in xt[:3]], [float(v) for v in xo[:3]])
+        xt = sim.xIntegEval[0]
+        range_vector = [float(v) for v in xt[:3]]
     except Exception as e:  # noqa: BLE001
-        return {"grss_error": f"GRSS gave no apparent target / observer state for the range: {e}"}
+        return {"grss_error": f"GRSS gave no apparent target state for the range: {e}"}
     light_time_d = sim.lightTimeEval[0][0]
-    # The harness checks the geometric range against this light time (the Shapiro delay apart)
+    # The harness checks the range it derives against this light time (the Shapiro delay apart)
     # and refuses the row by name if they disagree.
     return {
         "grss_time_ms": ms,
@@ -858,7 +899,8 @@ def ephemeris_row(ctx, row: dict) -> dict:
             "angle_unit": "arcsec",
             "ra": ra_arcsec,
             "dec": dec_arcsec,
-            "range": range_au,
+            "range_vector": range_vector,
+            "range_origin": "observer",
             "range_unit": "au",
             # GRSS's own one-way light time, with the relativistic delay (labelled for the harness).
             "light_time_d": light_time_d,
@@ -867,8 +909,29 @@ def ephemeris_row(ctx, row: dict) -> dict:
     }
 
 
+# The basis GRSS takes its start in (the catalog basis): ICRF about the barycentre, TDB, au.
+GRSS_START_BASIS = {"frame": "icrf", "origin": "ssb", "time_scale": "tdb", "distance_unit": "au"}
+
+
+def _od_start_row(ctx, obj: str, ic_row: dict) -> tuple[dict, dict]:
+    """The row the fit's start is propagated from, and the record of the start used.
+
+    GRSS cannot start from observations alone: its start is the IOD-sized random offset of JPL's
+    orbit the harness drew (`od_start` in the tool-inputs sidecar, the same start as OrbFit), never
+    JPL's orbit and never a default. The returned row is the plan's IC row (its force-model
+    parameters) with `ic_pos_au` / `ic_vel_au_d` replaced by the start. An object with no start,
+    or one equal to JPL's catalog state, raises `tool_inputs.OdStartError` naming the object.
+    """
+    start_in, used = tool_inputs.od_start_input(
+        obj, ctx.get("od_starts", {}).get(obj), "grss", GRSS_START_BASIS,
+        ic_row["epoch_mjd_tdb"], ic_row["ic_pos_au"], ic_row["ic_vel_au_d"],
+    )
+    return {**ic_row, "ic_pos_au": list(start_in["pos"]), "ic_vel_au_d": list(start_in["vel"])}, used
+
+
 def _seed_state(ctx, ic_row: dict, t_fit: float) -> list[float]:
-    """The plan's IC for this object, propagated by GRSS to the fit epoch."""
+    """The fit's start state (`ic_pos_au`, `ic_vel_au_d` of the row given: the harness's IOD-sized
+    offset of JPL's orbit, see `fit_object`), propagated by GRSS to the fit epoch."""
     libgrss = ctx["libgrss"]
     sim, _ = _new_sim(
         libgrss,
@@ -887,7 +950,8 @@ def _seed_state(ctx, ic_row: dict, t_fit: float) -> list[float]:
             0.0,
             list(ic_row["ic_pos_au"]),
             list(ic_row["ic_vel_au_d"]),
-            _nongrav_params(libgrss, ic_row),
+            # No JPL non-grav value anywhere in the start: the seed is carried gravity-only.
+            libgrss.NongravParameters(),
         )
     )
     sim.set_integration_parameters(t_fit)
@@ -954,7 +1018,7 @@ def fit_object(ctx, obj: str, psv_path: Path, ic_row: dict, t_fit: float) -> dic
     print(f"  {n_optical} optical + {n_radar} radar observations", file=sys.stderr)
     # Force-model caveats that apply to THIS fit, collected so they travel on
     # the row rather than living only in a log line nobody re-reads.
-    notes = [n for n in (_model_note(ic_row),) if n]
+    notes: list[str] = []
     if n_bounce:
         notes.append(
             f"{n_bounce} of {n_radar} radar records are surface-bounce (ADES "
@@ -964,13 +1028,31 @@ def fit_object(ctx, obj: str, psv_path: Path, ic_row: dict, t_fit: float) -> dic
         )
         print(f"  NOTE: {notes[-1]}", file=sys.stderr)
 
-    seed = _seed_state(ctx, ic_row, t_fit)
+    terms = ctx.get("od_terms", {}).get(obj)
+    if terms is None:
+        return {
+            "grss_error": (
+                f"{obj}: no od_estimate_terms for the object: run with --tool-inputs "
+                "(strip-plan writes the NAMES JPL estimated, beside the plan)"
+            )
+        }
+    est = _od_terms_to_estimate(terms)
+    try:
+        start_row, start_used = _od_start_row(ctx, obj, ic_row)
+    except tool_inputs.OdStartError as e:
+        return {"grss_error": str(e)}
+    seed = _seed_state(ctx, start_row, t_fit)
     x_init = dict(zip(("t", "x", "y", "z", "vx", "vy", "vz"), [t_fit] + seed))
+    # The terms JPL estimated are estimated here too, from zero: free parameters of the state.
+    for key in est:
+        x_init[key] = 0.0
+    if "DT" in terms:
+        notes.append("JPL estimated DT; GRSS has no delay term and does not estimate it")
     # Diagonal a-priori on the seed. GRSS uses `cov_init` only to size the
     # solved parameter set (its LSQ is unconstrained unless `prior_est` /
     # `prior_sig` are set, which they are not here), so this is a shape, not a
     # weight on the answer.
-    cov_init = np.diag([1e-8, 1e-8, 1e-8, 1e-10, 1e-10, 1e-10])
+    cov_init = np.diag([1e-8, 1e-8, 1e-8, 1e-10, 1e-10, 1e-10] + [1e-16] * len(est))
 
     remove = ctx["trim"].names_for(ic_row)
     cls = _fit_sim_class(ctx, remove)
@@ -987,7 +1069,7 @@ def fit_object(ctx, obj: str, psv_path: Path, ic_row: dict, t_fit: float) -> dic
         cov_init=cov_init,
         n_iter_max=ctx["n_iter_max"],
         de_kernel=ctx["de_kernel"],
-        nongrav_info=_nongrav_dict(ic_row),
+        nongrav_info=_od_nongrav_dict(),
     )
     fs.analytic_partials = ctx["analytic_partials"]
     fs.filter_lsq(verbose=ctx["verbose"])
@@ -999,6 +1081,7 @@ def fit_object(ctx, obj: str, psv_path: Path, ic_row: dict, t_fit: float) -> dic
             "grss_error": "GRSS LSQ recorded no iteration (see the log above)",
             "grss_time_ms": ms,
             "grss_model_note": note,
+            "grss_od_start": start_used,
         }
     it = fs.iters[-1]
     n_ra, rms_ra = _residual_rms(it, "ra_res")
@@ -1037,6 +1120,8 @@ def fit_object(ctx, obj: str, psv_path: Path, ic_row: dict, t_fit: float) -> dic
         "grss_rms_doppler_hz": rms_dop,
         "grss_n_delay_used": int(n_del) if n_radar else None,
         "grss_n_doppler_used": int(n_dop) if n_radar else None,
+        # The start the fit was given (an IOD-sized offset of JPL's orbit), with its seed.
+        "grss_od_start": start_used,
     }
     state_cov = _state_covariance(it.covariance)
     if state_cov is not None:
@@ -1124,7 +1209,8 @@ def run_plan_pass(ctx, plan: list[dict], fixtures_dir: Path) -> list[dict]:
         # (a second fit would be a second, slightly different record for one fit).
         if tt == "orbit_determination" and _u is not None:
             continue
-        out = dict(row)
+        # Sidecar inputs attached to the row are inputs, not results: they do not travel on.
+        out = {k: v for k, v in row.items() if k not in tool_inputs.SIDECAR_ROW_KEYS}
         out["channel"] = "grss"
         out["timestamp"] = ctx["timestamp"]
         out["source_version"] = ctx["source_version"]
@@ -1157,8 +1243,8 @@ def run_plan_pass(ctx, plan: list[dict], fixtures_dir: Path) -> list[dict]:
                     update = {
                         "grss_error": (
                             "no initial condition in the plan for this object "
-                            "(GRSS's LSQ is seeded from the plan's IC, propagated "
-                            "to the OD epoch); the plan carries no propagation or "
+                            "(the plan's IC row carries the force-model parameters of GRSS's start); "
+                            "the plan carries no propagation or "
                             "ephemeris row with ic_pos_au for it"
                         )
                     }
@@ -1490,6 +1576,14 @@ def main() -> int:
     )
     p.add_argument("--n-iter-max", type=int, default=10, help="LSQ iteration cap.")
     p.add_argument(
+        "--tool-inputs",
+        type=Path,
+        default=None,
+        help="the tool-inputs sidecar strip-plan writes beside the plan: the NAMES of the "
+        "non-gravitational terms JPL estimated per object (no JPL value), which the fit "
+        "is told to estimate.",
+    )
+    p.add_argument(
         "--numeric-partials",
         action="store_true",
         help="Build the measurement partials by finite-differencing 12 extra "
@@ -1512,6 +1606,9 @@ def main() -> int:
         print(f"ERROR: plan {args.input} does not exist.", file=sys.stderr)
         return 1
     plan = json.loads(args.input.read_text())
+    if args.tool_inputs is not None:
+        tool_inputs.attach_od_terms(plan, args.tool_inputs)
+        tool_inputs.attach_od_start(plan, args.tool_inputs)
     if not plan:
         print(
             f"ERROR: plan {args.input} carries zero rows. GRSS has nothing to replay; "
@@ -1558,6 +1655,14 @@ def main() -> int:
         "trim": trim,
         "removed": set(),
         "model_notes": {},
+        # The NAMES JPL estimated, per object (no value): what each fit is told to estimate.
+        "od_terms": {
+            r["object"]: r["od_estimate_terms"]
+            for r in plan
+            if r.get("od_estimate_terms") is not None
+        },
+        # The start each object's fit is given (or why it has none): see `fit_object`.
+        "od_starts": tool_inputs.od_starts_by_object(plan),
     }
     print(f"{ctx['source_version']}", file=sys.stderr)
     print(f"Plan: {len(plan)} rows from {args.input}", file=sys.stderr)

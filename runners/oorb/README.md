@@ -41,8 +41,10 @@ runners follow. Which objects those are comes from the data: the fixture's
 `permID` against the active lines of the indices file. In this catalog they
 are seven, Eros, Lutetia, Nysa, Iris, Vesta, Pallas and Hygiea, and
 `oorb_settings.self_perturbers` names them. OpenOrb models no
-non-gravitational acceleration, so rows whose plan carries A1/A2/A3 say so in
-`oorb_model_note` (Apophis drifts to 1.2e5 km after its 2029 encounter).
+non-gravitational acceleration, so a row whose plan carries A1/A2/A3 is a named
+unsupported row too, never run: `oorb_unsupported` says "force model not
+supported: A1/A2/A3: ..." (it was a note on a number, and Apophis drifted to
+1.2e5 km after its 2029 encounter).
 OpenOrb works in heliocentric coordinates and epochs in TT: empyrean prepares
 the catalog state heliocentric, with the epochs in TT and UTC, into the plan's
 tool-inputs sidecar (`--tool-inputs`), and OpenOrb's result is converted back by

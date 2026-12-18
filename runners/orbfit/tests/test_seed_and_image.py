@@ -39,27 +39,65 @@ def _od_case(runner, tmp_path, monkeypatch):
     ic_row = {"object": "Eros", "test_type": "propagation", "epoch_mjd_tdb": 60000.0,
               "ic_pos_au": [1.0, 0.5, 0.1], "ic_vel_au_d": [-0.005, 0.015, 0.001],
               "tool_inputs": {"orbfit": {"frame": "ecliptic_j2000", "origin": "sun", "time_scale": "tt", "distance_unit": "au", "epoch_mjd": 59999.9992, "pos": [0.995, 0.498, 0.099], "vel": [-0.0051, 0.0149, 0.00099]}}}
-    od = {"object": "Eros", "test_type": "orbit_determination"}
+    # The start the harness drew: an IOD-sized offset of JPL's orbit, in OrbFit's basis, with the
+    # JPL-prepared seed (`ic_row`) a different state.
+    od = {"object": "Eros", "test_type": "orbit_determination", "od_estimate_terms": ["A1", "A2"],
+          "od_start": {
+              "used": {"seed": 77, "draw_index": 2, "n_rejected": 2, "position_offset_km": 4321.0,
+                       "velocity_offset_km_s": 0.02, "target_position_offset_km": 4321.0},
+              "tool_inputs": {"orbfit": {"frame": "ecliptic_j2000", "origin": "sun", "time_scale": "tt",
+                                         "distance_unit": "au", "epoch_mjd": 59999.9992,
+                                         "pos": [0.9951, 0.4983, 0.0991], "vel": [-0.00509, 0.01491, 0.00099]}}}}
     return seen, ic_row, od, psv
 
 
 def test_the_seed_is_the_prepared_heliocentric_state_passed_through(runner, tmp_path, monkeypatch):
     seen, ic_row, od, psv = _od_case(runner, tmp_path, monkeypatch)
-    out = runner.process_od_row(od, {"Eros": [ic_row]}, psv, image="img", platform="p",
+    out = runner.process_od_row(od, {"Eros": [ic_row, od]}, psv, image="img", platform="p",
                                 timeout_s=1.0, source_version="v", massive=[])
     assert out["orbfit_seed_origin"].startswith("heliocentric")
-    inp = ic_row["tool_inputs"]["orbfit"]
+    inp = od["od_start"]["tool_inputs"]["orbfit"]
     desig = runner._orbfit_designation("Eros")
     want = runner.write_eq0_seed(desig, inp["pos"], inp["vel"], inp["epoch_mjd"])
-    assert seen["seed"] == want  # exactly the prepared state, its epoch in TT
+    assert seen["seed"] == want  # exactly the drawn start, its epoch in TT
     raw = runner.write_eq0_seed(desig, ic_row["ic_pos_au"], ic_row["ic_vel_au_d"], 60000.0)
     assert seen["seed"] != raw  # never the raw barycentric state
+    # And never JPL's orbit: the JPL-prepared heliocentric seed is not the seed the fit got.
+    jpl = ic_row["tool_inputs"]["orbfit"]
+    assert seen["seed"] != runner.write_eq0_seed(desig, jpl["pos"], jpl["vel"], jpl["epoch_mjd"])
+    # The row says what start the fit was given.
+    assert out["orbfit_od_start"]["seed"] == 77 and out["orbfit_od_start"]["position_offset_km"] == 4321.0
+    # The sidecar inputs on the plan row are inputs: the result row does not carry them on.
+    assert not {"od_start", "od_start_error", "od_estimate_terms"} & set(out)
+
+
+def test_an_object_with_no_start_is_refused_by_name_and_never_started_from_jpls_orbit(
+    runner, tmp_path, monkeypatch
+):
+    seen, ic_row, od, psv = _od_case(runner, tmp_path, monkeypatch)
+    del od["od_start"]
+    out = runner.process_od_row(od, {"Eros": [ic_row, od]}, psv, image="img", platform="p",
+                                timeout_s=1.0, source_version="v", massive=[])
+    assert "Eros" in out["orbfit_error"] and "no start" in out["orbfit_error"]
+    assert "seed" not in seen  # the container never ran
+    od["od_start_error"] = "Eros: kete's IOD failed (RuntimeError: no candidate orbit)"
+    out = runner.process_od_row(od, {"Eros": [ic_row, od]}, psv, image="img", platform="p",
+                                timeout_s=1.0, source_version="v", massive=[])
+    assert "no candidate orbit" in out["orbfit_error"] and "seed" not in seen
+
+
+def test_a_start_that_is_jpls_orbit_is_refused(runner, tmp_path, monkeypatch):
+    seen, ic_row, od, psv = _od_case(runner, tmp_path, monkeypatch)
+    od["od_start"]["used"]["position_offset_km"] = 0.0
+    out = runner.process_od_row(od, {"Eros": [ic_row, od]}, psv, image="img", platform="p",
+                                timeout_s=1.0, source_version="v", massive=[])
+    assert "JPL's orbit" in out["orbfit_error"] and "seed" not in seen
 
 
 def test_a_row_without_the_prepared_seed_is_refused_by_name(runner, tmp_path, monkeypatch):
     seen, ic_row, od, psv = _od_case(runner, tmp_path, monkeypatch)
     del ic_row["tool_inputs"]
-    out = runner.process_od_row(od, {"Eros": [ic_row]}, psv, image="img", platform="p",
+    out = runner.process_od_row(od, {"Eros": [ic_row, od]}, psv, image="img", platform="p",
                                 timeout_s=1.0, source_version="v", massive=[])
     assert "no heliocentric seed prepared" in out["orbfit_error"]
     assert "seed" not in seen

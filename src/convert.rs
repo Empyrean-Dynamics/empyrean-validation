@@ -239,14 +239,48 @@ impl NativeSky {
         if f != FitFrame::Icrf {
             return Err("a sky position must be labelled icrf (equatorial J2000)".into());
         }
-        let range = match v.get("range").filter(|r| !r.is_null()) {
-            None => None,
-            Some(r) => Some((
+        // The range is either the scalar the tool reports (`range`), or the apparent target
+        // position the tool evaluated (`range_vector`) with the origin it is relative to
+        // (`range_origin`, which must be `observer`): the harness takes its length. A runner
+        // that writes the vector converts nothing; one that subtracted an observer position
+        // from an already observer-relative vector (GRSS once did) is refused here, because
+        // only the `observer` label is accepted.
+        let range = match (
+            v.get("range").filter(|r| !r.is_null()),
+            v.get("range_vector").filter(|r| !r.is_null()),
+        ) {
+            (None, None) => None,
+            (Some(_), Some(_)) => {
+                return Err("a native sky carries both `range` and `range_vector`".into());
+            }
+            (Some(r), None) => Some((
                 r.as_f64()
                     .filter(|x| x.is_finite())
                     .ok_or("native `range` is not finite")?,
                 label(v, "range_unit")?,
             )),
+            (None, Some(vec)) => {
+                let origin = text(v, "range_origin")?;
+                if origin != "observer" {
+                    return Err(format!(
+                        "the native range vector is labelled relative to `{origin}`; only a vector \
+                         relative to the `observer` is a range"
+                    ));
+                }
+                let c = vec
+                    .as_array()
+                    .filter(|a| a.len() == 3)
+                    .ok_or("native `range_vector` is not three numbers")?;
+                let mut n2 = 0.0;
+                for x in c {
+                    let x = x
+                        .as_f64()
+                        .filter(|x| x.is_finite())
+                        .ok_or("native `range_vector` has a non-finite component")?;
+                    n2 += x * x;
+                }
+                Some((n2.sqrt(), label(v, "range_unit")?))
+            }
         };
         let epoch = match (
             v.get("epoch_mjd").filter(|x| !x.is_null()),
@@ -416,8 +450,24 @@ pub struct ToolInputsRecord {
     pub test_type: String,
     pub dt_days: f64,
     pub observer: Option<String>,
-    /// Tool id -> its prepared input.
+    /// Tool id -> its prepared input (empty on an orbit-determination record).
+    #[serde(default)]
     pub tool_inputs: std::collections::BTreeMap<String, ToolInput>,
+    /// On an `orbit_determination` record: the NAMES of the non-gravitational terms JPL
+    /// estimated for the object (`A1`, `A2`, `A3`, `DT`, `AMRAT`, `RHO`), from the raw SBDB
+    /// `model_pars`. A tool that cannot choose its model itself is told to estimate these, and
+    /// estimates their values itself; no JPL value is in the sidecar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_estimate_terms: Option<Vec<String>>,
+    /// On an `orbit_determination` record: the start the two tools that cannot start from
+    /// observations alone (GRSS, OrbFit) are given, an IOD-sized random offset of JPL's orbit
+    /// ([`crate::od_start`]). The same start, moved into each tool's basis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_start: Option<crate::od_start::OdStartRecord>,
+    /// Why the object has no start (no measured scale, kete's IOD failed, no covariance): GRSS and
+    /// OrbFit refuse the object by this reason, never from a default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_start_error: Option<String>,
 }
 
 #[cfg(feature = "distribution")]
@@ -546,6 +596,64 @@ pub use engine::{InputPreparer, move_state};
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::PI;
+
+    /// The J2000 mean obliquity of the ecliptic the ecliptic frame is defined by (IAU 1976,
+    /// the value JPL's ecliptic uses), arcsec.
+    pub(super) const J2000_OBLIQUITY_ARCSEC: f64 = 84381.448;
+    /// The IAU 2006 value, 0.042 arcsec smaller: a different frame, which the tolerance refuses.
+    const IAU2006_OBLIQUITY_ARCSEC: f64 = 84381.406;
+    /// Tolerance of a pure rotation of a 1 au vector, au: the conversion's precision (the
+    /// measured deviation is 6e-17), with a margin of four orders of magnitude.
+    pub(super) const ROTATION_TOL_AU: f64 = 1e-12;
+    /// The ICRS frame bias, about 17 milliarcseconds in magnitude (8e-8 rad): what the ecliptic
+    /// frame would carry if it were taken from the equinox frame rather than ICRF.
+    const FRAME_BIAS_RAD: f64 = 8.0e-8;
+
+    /// (sin, cos) of an obliquity given in arcsec.
+    pub(super) fn obliquity_sin_cos(arcsec: f64) -> (f64, f64) {
+        (arcsec * PI / 648_000.0).sin_cos()
+    }
+
+    /// The tolerance is tight enough to fail the errors it exists to catch: the IAU 2006
+    /// obliquity (0.042 arcsec, 2e-7 rad) and an 8e-8 rad frame bias each move a 1 au vector by
+    /// far more than 1e-12 au (a 1e-6 tolerance, the old one, passed both). The rotations are
+    /// applied to the vector (0, 0.6, 0.8): both y and z move.
+    #[test]
+    fn a_wrong_obliquity_or_a_frame_bias_fails_the_tolerance() {
+        let rot =
+            |(s, c): (f64, f64), v: [f64; 3]| [v[0], c * v[1] + s * v[2], -s * v[1] + c * v[2]];
+        let v = [0.0, 0.6, 0.8];
+        let truth = rot(obliquity_sin_cos(J2000_OBLIQUITY_ARCSEC), v);
+        let dist = |a: [f64; 3], b: [f64; 3]| {
+            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+        };
+        // IAU 2006 obliquity.
+        let alt = rot(obliquity_sin_cos(IAU2006_OBLIQUITY_ARCSEC), v);
+        let d = dist(alt, truth);
+        assert!(
+            d > 1e3 * ROTATION_TOL_AU && d < 1e-6,
+            "IAU 2006 obliquity moves it {d:e}"
+        );
+        // A frame bias of 8e-8 rad: a small extra rotation about z of the ecliptic vector.
+        let (s, c) = FRAME_BIAS_RAD.sin_cos();
+        let w = [
+            c * truth[0] - s * truth[1],
+            s * truth[0] + c * truth[1],
+            truth[2],
+        ];
+        let d = dist(w, truth);
+        // A rotation about z moves a vector with x = 0, y = 0.4 by 3e-8 (the y component is
+        // what turns), still 4 orders of magnitude over the tolerance.
+        assert!(d > 1e3 * ROTATION_TOL_AU, "the frame bias moves it {d:e}");
+        // Both would have passed the old 1e-6 tolerance.
+        assert!(dist(alt, truth) < 1e-6 && d < 1e-6);
+        // The J2000 value itself reproduces the constants the old test hard-coded.
+        let (s0, c0) = obliquity_sin_cos(J2000_OBLIQUITY_ARCSEC);
+        assert!((s0 - 0.397_777_155_931_913_7).abs() < 1e-15);
+        assert!((c0 - 0.917_482_062_069_181_8).abs() < 1e-15);
+    }
+
     use super::*;
 
     #[test]
@@ -809,14 +917,17 @@ mod tests {
         }
 
         /// Known answers that do not use the engine's forward-and-back path: the ecliptic basis
-        /// is the ICRF basis rotated about x by the J2000 obliquity, 84381.448 arcsec, written
-        /// here as its sine and cosine. A sign, an obliquity or a swapped-axis error moves these.
-        /// Tolerance 1e-6 au on a 1 au vector: the engine's ecliptic frame carries the ICRS
-        /// frame bias (about 17 milliarcseconds, 8e-8 rad) that the pure rotation does not.
+        /// is the ICRF basis rotated about x by the J2000 obliquity, 84381.448 arcsec (the value
+        /// JPL's ecliptic frame is defined by), computed here from that number alone. A sign, an
+        /// obliquity or a swapped-axis error moves these. The tolerance is 1e-12 au on a 1 au
+        /// vector, the conversion's own precision (measured deviation: 6e-17): the engine's
+        /// ecliptic frame IS that pure rotation, with no ICRS frame bias on top, so the old 1e-6
+        /// (which passed any obliquity error under 0.22 arcsec) is gone, and
+        /// `a_wrong_obliquity_or_a_frame_bias_fails_the_tolerance` shows the discriminating power.
         #[test]
         fn the_ecliptic_basis_is_the_obliquity_rotation_of_icrf_written_out_by_hand() {
             let ctx = ctx();
-            let (cos_e, sin_e) = (0.917_482_062_069_181_8_f64, 0.397_777_155_931_913_7_f64);
+            let (sin_e, cos_e) = super::obliquity_sin_cos(super::J2000_OBLIQUITY_ARCSEC);
             // ICRF (0, 1, 0) is ecliptic (0, cos e, -sin e); ICRF (0, 0, 1) is (0, sin e, cos e).
             let y = move_state(
                 &ctx,
@@ -835,10 +946,13 @@ mod tests {
             )
             .unwrap();
             for (got, want) in [(y[1], cos_e), (y[2], -sin_e), (z[1], sin_e), (z[2], cos_e)] {
-                assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+                assert!(
+                    (got - want).abs() < super::ROTATION_TOL_AU,
+                    "{got} vs {want}"
+                );
             }
             assert!(
-                y[0].abs() < 1e-6 && z[0].abs() < 1e-6,
+                y[0].abs() < super::ROTATION_TOL_AU && z[0].abs() < super::ROTATION_TOL_AU,
                 "x is the rotation axis"
             );
             // adam-core's prepared input for a real state is the same rotation, by hand.
@@ -869,10 +983,16 @@ mod tests {
                 -sin_e * p[1] + cos_e * p[2],
             ];
             for (i, (got, want)) in a.pos.iter().zip(by_hand).enumerate() {
-                assert!((got - want).abs() < 1e-6, "axis {i}: {got} vs {want}");
+                assert!(
+                    (got - want).abs() < super::ROTATION_TOL_AU,
+                    "axis {i}: {got} vs {want}"
+                );
             }
             // Mutation: a flipped rotation sign gives a different y/z mix.
-            assert!((a.pos[1] - (cos_e * p[1] - sin_e * p[2])).abs() > 1e-6 || p[2].abs() < 1e-3);
+            assert!(
+                (a.pos[1] - (cos_e * p[1] - sin_e * p[2])).abs() > super::ROTATION_TOL_AU
+                    || p[2].abs() < 1e-3
+            );
         }
 
         /// `target_mjd_utc` is the engine's UTC for the TDB target, as an MJD whose fraction is the
@@ -909,9 +1029,8 @@ mod tests {
         /// OrbFit's seed: Bennu's catalog state made heliocentric ecliptic J2000 by the engine,
         /// against the step the OrbFit runner used to do itself (the Sun's DE440 state by SPK
         /// evaluation, `runners/sunstate`, recorded in the fixture, then the obliquity rotation
-        /// written out by hand here). Position tolerance 1e-6 au (the engine's ecliptic carries
-        /// the ICRS frame bias, 8e-8 rad, that the pure rotation does not; the Sun origin agrees
-        /// to 1e-9 au) and velocity 1e-8 au/day; the epoch is in TT.
+        /// written out by hand here). Position and velocity agree to 1e-12 (measured 1.4e-17 au
+        /// and 1.7e-18 au/day: the Sun origin and the rotation both exact); the epoch is in TT.
         #[test]
         fn orbfits_seed_is_the_catalog_state_made_heliocentric_ecliptic() {
             let ctx = ctx();
@@ -948,7 +1067,7 @@ mod tests {
                     < 1e-12
             );
             // The fixture's heliocentric ICRF state, rotated about x by the obliquity by hand.
-            let (cos_e, sin_e) = (0.917_482_062_069_181_8_f64, 0.397_777_155_931_913_7_f64);
+            let (sin_e, cos_e) = super::obliquity_sin_cos(super::J2000_OBLIQUITY_ARCSEC);
             let rot = |v: [f64; 3]| {
                 [
                     v[0],
@@ -957,10 +1076,16 @@ mod tests {
                 ]
             };
             for (got, want) in o.pos.iter().zip(rot(v3("helio_pos_au"))) {
-                assert!((got - want).abs() < 1e-6, "pos {got} vs {want}");
+                assert!(
+                    (got - want).abs() < super::ROTATION_TOL_AU,
+                    "pos {got} vs {want}"
+                );
             }
             for (got, want) in o.vel.iter().zip(rot(v3("helio_vel_au_d"))) {
-                assert!((got - want).abs() < 1e-8, "vel {got} vs {want}");
+                assert!(
+                    (got - want).abs() < super::ROTATION_TOL_AU,
+                    "vel {got} vs {want}"
+                );
             }
             // It really moved: the Sun is 0.003-0.01 au from the barycentre.
             let moved = (o.pos[0] - row.ic_pos_au.unwrap()[0]).abs();
@@ -1029,5 +1154,33 @@ mod tests {
             );
             let _ = AU_KM;
         }
+    }
+    /// GRSS's apparent target state is relative to the observer: the range is its length, and a
+    /// vector labelled against any other origin, or a record that carries both forms, is refused.
+    #[test]
+    fn a_range_vector_relative_to_the_observer_is_the_range_by_its_length() {
+        let sky = |extra: serde_json::Value| {
+            let mut v = serde_json::json!({"frame":"icrf","angle_unit":"arcsec","ra":1.0,"dec":2.0,
+                "range_unit":"au"});
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            NativeSky::from_json(&v)
+        };
+        let ok = sky(serde_json::json!({"range_vector":[0.3,0.4,1.2],"range_origin":"observer"}))
+            .unwrap();
+        assert_eq!(ok.range_au(), Some(1.3));
+        let e = sky(serde_json::json!({"range_vector":[0.3,0.4,1.2],"range_origin":"ssb"}))
+            .unwrap_err();
+        assert!(e.contains("`ssb`") && e.contains("observer"), "{e}");
+        let e = sky(serde_json::json!({"range_vector":[0.3,0.4,1.2]})).unwrap_err();
+        assert!(e.contains("range_origin"), "{e}");
+        let e = sky(serde_json::json!({"range":1.3,"range_vector":[0.3,0.4,1.2],
+            "range_origin":"observer"}))
+        .unwrap_err();
+        assert!(e.contains("both"), "{e}");
+        let e = sky(serde_json::json!({"range_vector":[0.3,0.4],"range_origin":"observer"}))
+            .unwrap_err();
+        assert!(e.contains("three numbers"), "{e}");
     }
 }

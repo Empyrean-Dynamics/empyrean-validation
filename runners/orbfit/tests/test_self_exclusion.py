@@ -102,7 +102,13 @@ def test_the_object_runs_under_the_excluded_bodys_name(runner, tmp_path, monkeyp
         return dict(FIT), None
 
     monkeypatch.setattr(runner, "run_neofit_container", fake)
-    out = runner.process_od_row(od("Vesta", excluded), {"Vesta": [ic_row]}, tmp_path, image="img",
+    od_row = {**od("Vesta", excluded), "od_estimate_terms": [], "od_start": {
+        "used": {"seed": 1, "draw_index": 0, "n_rejected": 0, "position_offset_km": 1234.5,
+                 "velocity_offset_km_s": 0.01, "target_position_offset_km": 1234.5},
+        "tool_inputs": {"orbfit": {"frame": "ecliptic_j2000", "origin": "sun", "time_scale": "tt",
+                                   "distance_unit": "au", "epoch_mjd": 51201.9999,
+                                   "pos": [2.001, 0.0, 0.0], "vel": [0.0, 0.0101, 0.0]}}}}
+    out = runner.process_od_row(od_row, {"Vesta": [ic_row, od_row]}, tmp_path, image="img",
                                 platform="p", timeout_s=1.0, source_version="v",
                                 massive=MASSIVE)
     assert seen["desig"] == desig and seen["leave_out"] == left_out

@@ -339,6 +339,7 @@ pub fn tool_fit(tool: &str, r: &ValidationResult, engine: &dyn crate::adapter::E
                 note: join_notes([
                     why,
                     (fitted && cov.is_some()).then(|| STATE_BLOCK_NOTE.to_string()),
+                    r.orbfit_od_start.as_ref().map(|s| s.describe()),
                 ]),
                 nongrav,
             })
@@ -371,6 +372,7 @@ pub fn tool_fit(tool: &str, r: &ValidationResult, engine: &dyn crate::adapter::E
                         .is_none()
                         .then(|| "GRSS wrote no covariance in this data".to_string()),
                     why,
+                    r.grss_od_start.as_ref().map(|s| s.describe()),
                 ]),
             })
         }
@@ -913,7 +915,13 @@ mod engine {
         let mut out = CatalogStart::default();
         let mut seeds: std::collections::HashMap<String, Option<InputCovariance>> =
             std::collections::HashMap::new();
-        for row in plan.iter_mut().filter(|r| r.ic_pos_au.is_some()) {
+        // Every row that starts from a state: the propagation and ephemeris rows. `build_plan`
+        // leaves their `ic_*` unset (it never seeds one from Horizons), so each is set here or the
+        // call fails naming the row.
+        for row in plan.iter_mut().filter(|r| {
+            r.test_type == crate::schema::test_types::PROPAGATION
+                || r.test_type == crate::schema::test_types::EPHEMERIS
+        }) {
             let name = row.object.clone();
             let query = queries.get(name.as_str()).ok_or_else(|| {
                 format!("{name}: not in the catalog, no SBDB record to start from")
@@ -924,8 +932,11 @@ mod engine {
                 seeds.insert(name.clone(), seed);
             }
             let Some(seed) = seeds[&name].as_ref() else {
-                out.not_converted.insert(name);
-                continue;
+                return Err(format!(
+                    "{name}: the SBDB record publishes no covariance, so it has no catalog state \
+                     to start the {} row at dt={} from; refused by name",
+                    row.test_type, row.dt_days
+                ));
             };
             if (seed.epoch_mjd_tdb - row.epoch_mjd_tdb).abs() > 1e-9 {
                 return Err(format!(
@@ -1085,7 +1096,7 @@ mod engine {
         }
         if sigma_combined.is_some() {
             parts.push(
-                "combined σ assumes the tool's and JPL's errors are independent, though both fit overlapping astrometry"
+                "combined σ assumes the tool's and JPL's errors are independent, though both fit overlapping astrometry; correlated fits make it read low (over-conservative)"
                     .to_string(),
             );
         }

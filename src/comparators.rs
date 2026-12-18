@@ -368,7 +368,9 @@ impl ToolRecord {
         self.ledger
             .read
             .borrow_mut()
-            .insert((self.test_type.clone(), key.to_string()));
+            .entry(self.index)
+            .or_default()
+            .insert(key.to_string());
     }
 
     /// Whether the runner's own file carried `key` (a non-null value), without recording a read.
@@ -450,14 +452,28 @@ fn is_plan_echo(key: &str) -> bool {
         )
 }
 
-/// What one runner file carried and what the merges have read of it.
+/// What one runner file carried and what the merges have read of it, PER RECORD.
+///
+/// A field is dropped when a record carries it and no merge read it OF THAT RECORD. The ledger used
+/// to count per (test type, key), so one record's read satisfied the check for every record of its
+/// test type: a merge that read a field on 49 of 50 rows left the fiftieth silently dropped
+/// (review E5). Reads are now recorded by the record's index in the file, which every merge that
+/// reads the file shares.
 #[derive(Debug)]
 struct Ledger {
-    /// `(test_type, key)` -> rows carrying a non-null value for it.
-    present: BTreeMap<(String, String), usize>,
-    read: RefCell<BTreeSet<(String, String)>>,
+    /// Each record's test type, identity line and the non-null payload keys it carries.
+    records: Vec<RecordCarried>,
+    /// Record index -> the keys a merge read of that record.
+    read: RefCell<BTreeMap<usize, BTreeSet<String>>>,
     /// Indices of the file's records some merge folded onto a row.
     folded: RefCell<BTreeSet<usize>>,
+}
+
+#[derive(Debug)]
+struct RecordCarried {
+    test_type: String,
+    identity: String,
+    owned: BTreeSet<String>,
 }
 
 thread_local! {
@@ -475,8 +491,8 @@ thread_local! {
 // runner that changes a field's type fails the merge instead of losing it.
 
 thread_local! {
-    /// Wrong-typed values met since the last settle: field -> rows.
-    static UNPARSED: RefCell<BTreeMap<String, usize>> = const { RefCell::new(BTreeMap::new()) };
+    /// Wrong-typed values met since the last settle: field -> (rows, what the first one was).
+    static UNPARSED: RefCell<BTreeMap<String, (usize, String)>> = const { RefCell::new(BTreeMap::new()) };
 }
 
 fn typed<T>(
@@ -489,7 +505,12 @@ fn typed<T>(
     }
     let out = parse(v);
     if out.is_none() {
-        UNPARSED.with(|u| *u.borrow_mut().entry(key.to_string()).or_default() += 1);
+        UNPARSED.with(|u| {
+            u.borrow_mut()
+                .entry(key.to_string())
+                .or_insert_with(|| (0, format!("{}: {v}", json_kind(v))))
+                .0 += 1
+        });
     }
     out
 }
@@ -502,8 +523,18 @@ pub fn u32_of(v: &serde_json::Value, key: &str) -> Option<u32> {
     typed(v, key, |v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
 }
 
+pub fn i32_of(v: &serde_json::Value, key: &str) -> Option<i32> {
+    typed(v, key, |v| v.as_i64().and_then(|n| i32::try_from(n).ok()))
+}
+
 pub fn bool_of(v: &serde_json::Value, key: &str) -> Option<bool> {
     typed(v, key, |v| v.as_bool())
+}
+
+/// A JSON object read into a typed record; a value that does not fit the type is counted as
+/// unparsed, like every other typed read.
+pub fn record_of<T: serde::de::DeserializeOwned>(v: &serde_json::Value, key: &str) -> Option<T> {
+    typed(v, key, |v| serde_json::from_value(v.clone()).ok())
 }
 
 pub fn string_of(v: &serde_json::Value, key: &str) -> Option<String> {
@@ -582,14 +613,16 @@ pub struct DroppedField {
     pub test_type: String,
     pub field: String,
     pub rows: usize,
+    /// What names the first offending record (its identity, or what the wrong-typed value was).
+    pub first: String,
 }
 
 impl std::fmt::Display for DroppedField {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{}: field `{}` on {} {} row(s)",
-            self.tool, self.field, self.rows, self.test_type
+            "{}: field `{}` on {} {} row(s), first {}",
+            self.tool, self.field, self.rows, self.test_type, self.first
         )
     }
 }
@@ -609,25 +642,58 @@ pub fn settle_ledgers(tool: &str, folded: bool) {
     }
     DROPPED.with(|d| {
         let mut d = d.borrow_mut();
-        for (field, rows) in unparsed {
+        for (field, (rows, first)) in unparsed {
             d.push(DroppedField {
                 tool: tool.to_string(),
                 test_type: "(a value not of the schema's type)".to_string(),
                 field,
                 rows,
+                first,
             });
         }
         for l in ledgers {
             let read = l.read.borrow();
-            for ((tt, key), rows) in &l.present {
-                if !read.contains(&(tt.clone(), key.clone())) {
-                    d.push(DroppedField {
-                        tool: tool.to_string(),
-                        test_type: tt.clone(),
-                        field: key.clone(),
-                        rows: *rows,
-                    });
+            let folded = l.folded.borrow();
+            let none = BTreeSet::new();
+            // (test type, key) -> (records that carried it unread, the first of them).
+            let mut unread: BTreeMap<(String, String), (usize, String)> = BTreeMap::new();
+            // (test type, key) read of ANY record: the rule a record no merge folded is held to.
+            let read_anywhere: BTreeSet<(&str, &str)> = l
+                .records
+                .iter()
+                .enumerate()
+                .flat_map(|(i, rec)| {
+                    read.get(&i)
+                        .into_iter()
+                        .flatten()
+                        .map(move |k| (rec.test_type.as_str(), k.as_str()))
+                })
+                .collect();
+            for (i, rec) in l.records.iter().enumerate() {
+                let read_here = read.get(&i).unwrap_or(&none);
+                let is_folded = folded.contains(&i);
+                for key in rec.owned.difference(read_here) {
+                    // A folded record must have had every field read OF IT. A record no merge
+                    // folded onto a row is named unmatched (`take_unmatched`, which `ci-check`
+                    // fails), so only a field nobody read of any record is dropped for it.
+                    if !is_folded && read_anywhere.contains(&(rec.test_type.as_str(), key.as_str()))
+                    {
+                        continue;
+                    }
+                    let e = unread
+                        .entry((rec.test_type.clone(), key.clone()))
+                        .or_insert_with(|| (0, rec.identity.clone()));
+                    e.0 += 1;
                 }
+            }
+            for ((tt, key), (rows, first)) in unread {
+                d.push(DroppedField {
+                    tool: tool.to_string(),
+                    test_type: tt,
+                    field: key,
+                    rows,
+                    first,
+                });
             }
         }
     });
@@ -719,24 +785,42 @@ pub fn read_tool_records(path: &Path) -> Result<Vec<ToolRecord>, String> {
         l.borrow_mut()
             .entry(path.to_path_buf())
             .or_insert_with(|| {
-                let mut present: BTreeMap<(String, String), usize> = BTreeMap::new();
-                for rec in &records {
-                    let tt = rec["test_type"].as_str().unwrap_or("").to_string();
-                    if let Some(m) = rec.as_object() {
-                        for (k, v) in m {
-                            if !v.is_null()
-                                && !ROW_IDENTITY_KEYS.contains(&k.as_str())
-                                && !is_plan_echo(k)
-                                && !PER_OBSERVATION_PAYLOADS.contains(&k.as_str())
-                            {
-                                *present.entry((tt.clone(), k.clone())).or_default() += 1;
-                            }
+                let carried: Vec<RecordCarried> = records
+                    .iter()
+                    .map(|rec| {
+                        let id = |k: &str| match &rec[k] {
+                            serde_json::Value::Null => "-".to_string(),
+                            serde_json::Value::String(s) => s.clone(),
+                            v => v.to_string(),
+                        };
+                        RecordCarried {
+                            test_type: rec["test_type"].as_str().unwrap_or("").to_string(),
+                            identity: format!(
+                                "{} dt={} observer={}",
+                                id("object"),
+                                id("dt_days"),
+                                id("observer")
+                            ),
+                            owned: rec
+                                .as_object()
+                                .map(|m| {
+                                    m.iter()
+                                        .filter(|(k, v)| {
+                                            !v.is_null()
+                                                && !ROW_IDENTITY_KEYS.contains(&k.as_str())
+                                                && !is_plan_echo(k)
+                                                && !PER_OBSERVATION_PAYLOADS.contains(&k.as_str())
+                                        })
+                                        .map(|(k, _)| k.clone())
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
                         }
-                    }
-                }
+                    })
+                    .collect();
                 Rc::new(Ledger {
-                    present,
-                    read: RefCell::new(BTreeSet::new()),
+                    records: carried,
+                    read: RefCell::new(BTreeMap::new()),
                     folded: RefCell::new(BTreeSet::new()),
                 })
             })
@@ -920,6 +1004,64 @@ mod tests {
         let old = read_sidecar(&merged).unwrap().unwrap();
         assert_eq!(old, vec![ComparatorOutcome::merged("layup", 354)]);
         assert!(old[0].paths.is_empty());
+    }
+
+    /// Review E5: the ledger is per record. A field two folded records carry, read of one of them
+    /// only, is dropped on the other: the old per-(test type, key) ledger counted the one read for
+    /// both and let the second go unnoticed.
+    #[test]
+    fn a_field_read_of_one_record_only_is_dropped_on_the_other() {
+        let d = tempfile::tempdir().unwrap();
+        let p = write(
+            d.path(),
+            "kete.json",
+            r#"[{"object":"Eros","test_type":"propagation","dt_days":30.0,"kete_time_ms":1.0,"kete_x":2.0},
+                {"object":"Bennu","test_type":"propagation","dt_days":30.0,"kete_time_ms":1.0,"kete_x":3.0}]"#,
+        );
+        let _ = take_dropped();
+        let recs = read_tool_records(&p).unwrap();
+        for r in &recs {
+            let _ = &r["kete_time_ms"];
+            r.mark_folded();
+        }
+        let _ = &recs[0]["kete_x"]; // read of Eros only
+        drop(recs);
+        settle_ledgers("kete", true);
+        let dropped = take_dropped();
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert_eq!(dropped[0].field, "kete_x");
+        assert_eq!(dropped[0].rows, 1);
+        assert!(dropped[0].first.contains("Bennu"), "{:?}", dropped[0]);
+        // Read of both: nothing is dropped.
+        let recs = read_tool_records(&p).unwrap();
+        for r in &recs {
+            let _ = (&r["kete_time_ms"], &r["kete_x"]);
+            r.mark_folded();
+        }
+        drop(recs);
+        settle_ledgers("kete", true);
+        assert!(take_dropped().is_empty());
+    }
+
+    /// Review E5: a value of the wrong type is an error by name, with what it was.
+    #[test]
+    fn a_string_where_a_float_is_expected_is_an_error_by_name() {
+        let _ = take_dropped();
+        assert_eq!(f64_of(&serde_json::json!("12.5"), "layup_chi2"), None);
+        assert_eq!(u32_of(&serde_json::json!("7"), "layup_n_obs_used"), None);
+        assert_eq!(i32_of(&serde_json::json!(1.5), "layup_flag"), None);
+        assert_eq!(i32_of(&serde_json::json!(3), "layup_flag"), Some(3));
+        assert_eq!(f64_of(&serde_json::Value::Null, "layup_chi2"), None);
+        settle_ledgers("layup", true);
+        let dropped = take_dropped();
+        let fields: Vec<&str> = dropped.iter().map(|d| d.field.as_str()).collect();
+        assert_eq!(
+            fields,
+            ["layup_chi2", "layup_flag", "layup_n_obs_used"],
+            "{dropped:?}"
+        );
+        assert!(dropped[0].first.contains("a string") && dropped[0].first.contains("12.5"));
+        assert!(dropped_fields_error(&dropped).contains("layup_chi2"));
     }
 
     /// `fo_residuals` is the one per-observation payload the merge guard exempts, and

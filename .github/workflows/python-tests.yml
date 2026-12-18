@@ -3,7 +3,13 @@ name: Python tests
 # The suite's Python tests, which no other workflow ran: scripts/tests (the plan, schedule,
 # workflow-graph and Makefile tests) and every runner suite that needs no tool installed. The
 # tool-dependent suites run in the external legs, with the tool installed (`make test-runner`),
-# where a skip fails the leg. Cost: about 2 minutes on one runner, in parallel with Build & Lint.
+# where a skip fails the leg. Every suite runs with `-rs` and its skips go through
+# scripts/check_skips.py, which fails on any skip CONTRACT.md does not name ("Named
+# skip-conditional tests"; "Where each test suite runs" there shows every suite's job).
+# Cost: about 3 minutes on one runner, in parallel with Build & Lint.
+
+permissions:
+  contents: read
 
 on:
   push:
@@ -29,7 +35,8 @@ jobs:
       - name: scripts/tests
         run: |
           mkdir -p "$EMPYREAN_DATA_DIR"
-          python3 -m pytest -q scripts/tests
+          set -o pipefail
+          python3 -m pytest -q -rs scripts/tests | python3 scripts/check_skips.py
         env:
           EMPYREAN_OFFLINE: "1"
           EMPYREAN_DATA_DIR: ${{ github.workspace }}/data
@@ -37,9 +44,14 @@ jobs:
       - name: Runner conversion lint
         run: python3 scripts/lint_runner_conversions.py
       - name: Runner suites that need no installed tool
+        env:
+          EMPYREAN_OFFLINE: "1"
+          EMPYREAN_DATA_DIR: ${{ github.workspace }}/data
         run: |
           set -e
-          for t in toolinputs orbfit oorb findorb sigmafill layup kete jorbit assist; do
+          set -o pipefail
+          mkdir -p "$EMPYREAN_DATA_DIR"
+          for t in toolinputs orbfit oorb findorb sigmafill layup kete jorbit assist cli sunstate; do
             echo "== runners/$t"
-            python3 -m pytest -q -rs "runners/$t/tests"
+            python3 -m pytest -q -rs "runners/$t/tests" | python3 scripts/check_skips.py
           done

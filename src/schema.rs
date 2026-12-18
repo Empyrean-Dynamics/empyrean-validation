@@ -394,6 +394,142 @@ pub fn no_reference_rows_in(files: &[std::path::PathBuf]) -> Result<Vec<NoRefere
     Ok(out)
 }
 
+/// The reason of a propagation row whose Horizons vector is missing from the pinned snapshot with
+/// no sealed Horizons refusal behind it: a gap in the inputs, not an engine refusal.
+pub const SNAPSHOT_GAP_VECTOR: &str = "no Horizons vector at this epoch in the pinned snapshot";
+/// The start of the reason of every row of an object the run could not load at all: one of its
+/// inputs (its SBDB record, a Horizons vector or an observer table) is not in the pinned snapshot.
+/// The rest of the reason names the object and the missing request keys.
+pub const SNAPSHOT_GAP_OBJECT_PREFIX: &str = "the object's inputs are not in the pinned snapshot";
+/// The same for an ephemeris row's Horizons observer table.
+pub const SNAPSHOT_GAP_EPHEMERIS: &str =
+    "no Horizons ephemeris at this site and epoch in the pinned snapshot";
+
+/// Why the rust runner wrote a row to its dropped-row file, read off the reason.
+///
+/// The runner drops a row for four kinds of reason and a reader must not confuse them: Horizons has
+/// no ephemeris there (counted against no tool), the object publishes no covariance (the row is
+/// not run, by design), the pinned snapshot has a gap (the run is not the validation of record),
+/// or the reference engine REFUSED the row (empyrean's own failure, counted against empyrean's
+/// coverage and against no other tool). The last is the default: a reason this reader does not
+/// recognise is an engine refusal, never silently another kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DroppedKind {
+    NoJplReference,
+    NotRunNoCovariance,
+    SnapshotGap,
+    EngineRefused,
+}
+
+/// The kind of a dropped row, from its reason.
+pub fn dropped_kind(reason: &str) -> DroppedKind {
+    if reason.starts_with(NO_JPL_REFERENCE_PREFIX) {
+        DroppedKind::NoJplReference
+    } else if reason == input_cov_source::NOT_RUN_NO_COVARIANCE {
+        DroppedKind::NotRunNoCovariance
+    } else if reason == SNAPSHOT_GAP_VECTOR
+        || reason == SNAPSHOT_GAP_EPHEMERIS
+        || reason.starts_with(SNAPSHOT_GAP_OBJECT_PREFIX)
+    {
+        DroppedKind::SnapshotGap
+    } else {
+        DroppedKind::EngineRefused
+    }
+}
+
+/// A row the reference engine refused (or whose inputs the runner could not build), with the
+/// engine's own reason. Identity is the harness-wide row key, so a refusal under one uncertainty
+/// method is not folded into the refusal of another.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RefusedRow {
+    pub object: String,
+    pub test_type: String,
+    pub propagation_uncertainty: String,
+    pub dt_days: f64,
+    #[serde(default)]
+    pub observer: Option<String>,
+    pub force_model: String,
+    pub reason: String,
+}
+
+/// Every dropped row of the dropped-row files, sorted into its kind. Nothing is left out: the
+/// four counts add up to the entries read.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct DroppedRows {
+    pub no_reference: Vec<NoReferenceRow>,
+    pub engine_refused: Vec<RefusedRow>,
+    pub snapshot_gaps: Vec<RefusedRow>,
+    pub not_run_no_covariance: usize,
+    /// Entries read, over all kinds (before the no-reference rows are deduplicated).
+    pub n_entries: usize,
+}
+
+/// Read every entry of the dropped-row files (see [`no_reference_rows_in`] for the shape) and sort
+/// it into its [`DroppedKind`]. A file that is not a list, or an entry that is not a row with an
+/// object, test type, force model, horizon and reason, is an error by name.
+pub fn dropped_rows_in(files: &[std::path::PathBuf]) -> Result<DroppedRows, String> {
+    let mut out = DroppedRows::default();
+    for f in files {
+        let raw = std::fs::read_to_string(f).map_err(|e| format!("read {}: {e}", f.display()))?;
+        let entries: Vec<serde_json::Value> = serde_json::from_str(&raw)
+            .map_err(|e| format!("{} is not a list of dropped rows: {e}", f.display()))?;
+        for (i, v) in entries.into_iter().enumerate() {
+            let reason = v["reason"]
+                .as_str()
+                .ok_or_else(|| format!("{}: entry {i} has no string `reason`", f.display()))?
+                .to_string();
+            out.n_entries += 1;
+            match dropped_kind(&reason) {
+                DroppedKind::NoJplReference => {}
+                DroppedKind::NotRunNoCovariance => {
+                    out.not_run_no_covariance += 1;
+                    continue;
+                }
+                kind => {
+                    let row: RefusedRow = serde_json::from_value(v).map_err(|e| {
+                        format!("{}: entry {i}: not a dropped row: {e}", f.display())
+                    })?;
+                    if kind == DroppedKind::SnapshotGap {
+                        out.snapshot_gaps.push(row);
+                    } else {
+                        out.engine_refused.push(row);
+                    }
+                    continue;
+                }
+            }
+            let row: NoReferenceRow = serde_json::from_value(v)
+                .map_err(|e| format!("{}: entry {i}: not a no-reference row: {e}", f.display()))?;
+            out.no_reference.push(row);
+        }
+    }
+    out.no_reference.sort_by(|a, b| {
+        a.object
+            .cmp(&b.object)
+            .then_with(|| a.test_type.cmp(&b.test_type))
+            .then_with(|| a.dt_days.total_cmp(&b.dt_days))
+            .then_with(|| a.observer.cmp(&b.observer))
+    });
+    out.no_reference.dedup_by(|a, b| {
+        a.object == b.object
+            && a.test_type == b.test_type
+            && a.dt_days == b.dt_days
+            && a.observer == b.observer
+    });
+    for rows in [&mut out.engine_refused, &mut out.snapshot_gaps] {
+        rows.sort_by(|a, b| {
+            a.object
+                .cmp(&b.object)
+                .then_with(|| a.test_type.cmp(&b.test_type))
+                .then_with(|| a.propagation_uncertainty.cmp(&b.propagation_uncertainty))
+                .then_with(|| a.force_model.cmp(&b.force_model))
+                .then_with(|| a.dt_days.total_cmp(&b.dt_days))
+                .then_with(|| a.observer.cmp(&b.observer))
+        });
+        rows.dedup();
+    }
+    Ok(out)
+}
+
 /// The values of [`ValidationResult::input_cov_source`].
 ///
 /// A source is the object's own SBDB covariance (`sbdb:<orbit_id>`) or the
@@ -1586,6 +1722,11 @@ pub struct ValidationResult {
     /// radius.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grss_model_note: Option<String>,
+    /// The start GRSS's fit was given: GRSS cannot start from observations alone, so it is
+    /// started from an IOD-sized random offset of JPL's orbit (seed, draw index, achieved offsets;
+    /// [`crate::od_start`]). `None` on a row that is not an orbit-determination fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grss_od_start: Option<crate::od_start::OdStartUsed>,
     /// GRSS per-row failure message. Distinguishes "attempted and failed"
     /// from "never attempted" (both leave the numeric fields `None`), for
     /// the same reason [`orbfit_error`](Self::orbfit_error) exists: a fit
@@ -1995,6 +2136,9 @@ pub struct ValidationResult {
     /// (heliocentric, Sun from the registered DE440).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orbfit_seed_origin: Option<String>,
+    /// The start OrbFit's fit was given, as [`grss_od_start`](Self::grss_od_start).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbfit_od_start: Option<crate::od_start::OdStartUsed>,
 
     /// The fit epoch as OrbFit writes it, MJD TT (its `TDT` line);
     /// `orbfit_epoch_mjd_tdb` is the same epoch converted to TDB. New runner
@@ -2481,6 +2625,7 @@ impl ValidationResult {
             grss_n_doppler_used: None,
             grss_sigma_pos_km: None,
             grss_model_note: None,
+            grss_od_start: None,
             grss_error: None,
             orbfit_epoch_mjd_tt: None,
             orbfit_epoch_scale: None,
@@ -2596,6 +2741,7 @@ impl ValidationResult {
             orbfit_error_model: None,
             orbfit_left_out_naif: None,
             orbfit_seed_origin: None,
+            orbfit_od_start: None,
             source_version: None,
             timestamp: String::new(),
             notes: String::new(),
@@ -2835,6 +2981,95 @@ mod tests {
                 .unwrap_err()
                 .contains("not a list")
         );
+    }
+
+    /// Review E3: every entry of a dropped-row file is sorted into its kind, none is left out, and
+    /// an unrecognised reason is an engine refusal (the default), never another kind.
+    #[test]
+    fn every_dropped_entry_is_sorted_into_a_kind_and_none_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("dropped.json");
+        let entry = |object: &str, why: &str, dt: f64| {
+            serde_json::json!({
+                "object": object, "test_type": "propagation", "dt_days": dt,
+                "observer": null, "propagation_uncertainty": "none", "force_model": "standard",
+                "reason": why,
+            })
+        };
+        let no_ref = no_jpl_reference("2020 CD3", "2014-DEC-31 23:59:07.1839", "TDB");
+        std::fs::write(
+            &f,
+            serde_json::json!([
+                entry("2020 CD3", &no_ref, -5475.0),
+                entry("Eros", "no published covariance", 30.0),
+                entry("Bennu", SNAPSHOT_GAP_VECTOR, 365.0),
+                entry("Apophis", "empyrean FAIL (step size underflow)", 365.0),
+                entry("Apophis", "empyrean FAIL (step size underflow)", 365.0),
+                entry("Didymos", "something the reader has never seen", 730.0),
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let d = dropped_rows_in(std::slice::from_ref(&f)).unwrap();
+        assert_eq!(d.n_entries, 6);
+        assert_eq!(d.no_reference.len(), 1);
+        assert_eq!(d.not_run_no_covariance, 1);
+        assert_eq!(d.snapshot_gaps.len(), 1);
+        assert_eq!(d.snapshot_gaps[0].object, "Bennu");
+        // The repeated refusal is one row; the unknown reason is an engine refusal.
+        let named: Vec<&str> = d.engine_refused.iter().map(|r| r.object.as_str()).collect();
+        assert_eq!(named, ["Apophis", "Didymos"], "{d:?}");
+        assert_eq!(dropped_kind("anything else"), DroppedKind::EngineRefused);
+        // A malformed entry is an error by name, not a skipped row.
+        std::fs::write(
+            &f,
+            serde_json::json!([{"object": "X", "reason": "boom"}]).to_string(),
+        )
+        .unwrap();
+        assert!(
+            dropped_rows_in(std::slice::from_ref(&f))
+                .unwrap_err()
+                .contains("not a dropped row")
+        );
+        std::fs::write(&f, serde_json::json!([{"object": "X"}]).to_string()).unwrap();
+        assert!(
+            dropped_rows_in(&[f])
+                .unwrap_err()
+                .contains("no string `reason`")
+        );
+    }
+
+    /// An object the run could not load (a missing SBDB record or Horizons vector) is named in the
+    /// dropped-row file with the object and the missing request, and the reader files it as a
+    /// snapshot gap that the report and ci-check name, never as an engine refusal. Mutation: drop
+    /// the prefix arm of `dropped_kind` (the entries become engine refusals).
+    #[test]
+    fn an_object_dropped_for_a_missing_input_is_read_back_as_a_named_snapshot_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("x.dropped.json");
+        let reason = format!(
+            "{SNAPSHOT_GAP_OBJECT_PREFIX}: Bennu (Bennu: SBDB record not in the pinned inputs snapshot (request `Bennu` under fixtures/sbdb))"
+        );
+        let entry = |dt: f64| {
+            serde_json::json!({
+                "object": "Bennu", "test_type": "propagation",
+                "propagation_uncertainty": "none_detection_on", "dt_days": dt,
+                "observer": null, "force_model": "standard", "reason": reason,
+            })
+        };
+        std::fs::write(
+            &f,
+            serde_json::json!([entry(30.0), entry(60.0)]).to_string(),
+        )
+        .unwrap();
+        let d = dropped_rows_in(&[f]).unwrap();
+        assert_eq!(d.engine_refused.len(), 0, "{d:?}");
+        assert_eq!(d.snapshot_gaps.len(), 2);
+        assert!(
+            d.snapshot_gaps[0].reason.contains("Bennu")
+                && d.snapshot_gaps[0].reason.contains("request `Bennu`")
+        );
+        assert_eq!(dropped_kind(&reason), DroppedKind::SnapshotGap);
     }
 
     use super::*;

@@ -11,7 +11,7 @@ change only with the owner's approval.
 | 1 | Every row starts from JPL's catalog state at the catalog epoch (the SBDB covariance-block epoch); Horizons is the reference at catalog epoch + dt, never the start. | `runners/rust/src/runner.rs` `load_object_data`, `src/plan.rs`, `src/jpl_fit.rs` `catalog_state`; test `the_runner_starts_every_row_from_the_catalog_state`; the `catalog_vs_horizons` gate (`src/invariants.rs`: the bound in code is 10 m; the measured value on the 10-object run is 2.0 m, the 2 m figure the contract document quotes for the first ten objects). | enforced |
 | 2 | Runners convert nothing and compare nothing: they pass the prepared input through and write native, labelled results. | `scripts/lint_runner_conversions.py` (CI: `python-tests.yml`), tests `scripts/tests/test_lint_runner_conversions.py`; the merge refuses a runner-written comparison or raw position (`src/bin/cli.rs` `convert_native_results`). | enforced: the lint reports zero findings. One owner-approved exception (2026-12-15): `runners/jorbit/jorbit_input.py`, "Time(value, scale='tdb') labels an empyrean-prepared TDB value; converts nothing" (test: value in equals value out, bit for bit) |
 | 3 | Every tool has one adapter in the harness: a declared contract, `convert_inputs` and `convert_outputs` (either an explicit identity, a claim the known-answer tests cover), through the empyrean engine. | `src/adapter.rs` (`ToolContract`, `ToolAdapter`, `ADAPTERS`), tests `adapter::tests` (a registered tool or a `runners/` directory with no adapter fails; an identity claim on a non-catalog basis fails; labels that differ from the contract are refused by name). | enforced for ASSIST, find_orb, OpenOrb, OrbFit, layup, GRSS, adam-core (Python, Rust), kete, jorbit and the five empyrean channels |
-| 4 | Every comparison with Horizons is made by the harness, at the same instant: a native epoch (state or sky) more than the larger of 50 microseconds and half the tool's printed step from the reference refuses that row by name (the tool's other rows go on). A printed value rounds to within half its step, so half the step is the resolution the owner's ruling means: 432 us for OpenOrb's propagated epoch (8 decimals), 4.3 us for its UTC ephemeris epoch (10 decimals), under the floor for the rest. | `src/adapter.rs` `epoch_tolerance_us` and `sky_epoch_tolerance_us`, `src/bin/cli.rs` `convert_native_results` (refusals ride `ComparatorOutcome::refused`), the `native_epoch` gate; tests `every_converting_merge_refuses_...`, `sky_epochs_are_checked_...`, `every_tool_tolerance_is_max_50_us_and_half_the_printed_step`. | enforced. Tools whose epoch is their own: ASSIST (the simulation clock, formed `epoch + (sim.t - t0)`), GRSS (`sim.t`, state only), kete (`state.jd`, 40 us step, state only), adam-core and adam-core-rust (the coordinates' time, state and sky), OpenOrb (printed MJD TT and UTC). jorbit, and the sky of GRSS and kete, evaluate at the requested instant and report no independent epoch: listed "not independently checkable" by ci-check, never passed. |
+| 4 | Every comparison with Horizons is made by the harness, at the same instant: a native epoch (state or sky) more than the larger of 50 microseconds and half the tool's printed step from the reference refuses that row by name (the tool's other rows go on). A printed value rounds to within half its step, so half the step is the resolution the owner's ruling means: 432 us for OpenOrb's propagated epoch (8 decimals), 4.3 us for its UTC ephemeris epoch (10 decimals), under the floor for the rest. | `src/adapter.rs` `epoch_tolerance_us` and `sky_epoch_tolerance_us`, `src/bin/cli.rs` `convert_native_results` (refusals ride `ComparatorOutcome::refused`), the `native_epoch` gate; tests `every_converting_merge_refuses_...`, `sky_epochs_are_checked_...`, `every_tool_tolerance_is_max_50_us_and_half_the_printed_step`. | enforced. Tools whose epoch is their own: ASSIST (the simulation clock, formed `epoch + (sim.t - t0)`), GRSS (`sim.t`, state only), kete (`state.jd`, 40 us step, state only), adam-core and adam-core-rust (the coordinates' time, state and sky), OpenOrb's propagated state (the printed MJD TT, 8 decimals). OpenOrb's SKY epoch is NOT independent: its ephemeris task prints the UTC instant it built from the `--start-mjd-utc` the harness sent (`oorb.f90:7111-7113`, printed at `7191-7195`), so the check is a round trip. It shows that the printed UTC survives OpenOrb's UTC to TT to UTC conversion and the engine's inverse (a leap-second or conversion disagreement between the two), to the 10-decimal print (8.6 us); it does not show that OpenOrb evaluated the geometry at that instant. The record is kept, marked unchecked and listed "not independently checkable" by ci-check, never passed; a printed epoch more than the tolerance from the reference still refuses the row. jorbit, and the sky of GRSS and kete, evaluate at the requested instant and report no independent epoch: listed "not independently checkable" by ci-check, never passed. |
 | 5 | A tool is asked for its fit at the catalog epoch only where that costs it no convergence; otherwise the fit is carried and labelled with the days carried and the model. | `runners/grss/run_grss.py` `_fit_epoch`, `src/jpl_fit.rs` `fit_note`, test `a_carried_fit_says_how_far_...`. | enforced |
 | 6 | ci-check invariants on every run, each failure named by tool, object and value: at dt = 0 every tool equals the catalog state within conversion precision; the catalog state is within 10 m of Horizons at the catalog epoch; every native epoch matches its reference. | `src/invariants.rs`; `merge-external` writes `<merged>_invariants.json`, `ci-check --invariants` fails on any violated measurement and on a gate that measured nothing; tests plant a violation of each gate. | enforced |
 
@@ -73,8 +73,8 @@ the leg fails by name: "Horizons does not resolve MJD input below 1 us: measured
 measured value is printed in the leg's log and written to its canary report (`--canary-report`, uploaded as
 `canary-<slug>` and gathered into the mint report). The canary's evaluation is unit-tested on the probe's
 recorded responses: the MJD rows pass and the same instants as Julian dates (30.24 us apart, measured 0.000 us)
-fail by name. The rehearsal-1 fixtures in `fixtures/known-answers/horizons/` are JD-input mints, kept for the
-reader's parse tests (README there) until MJD-input mints replace them.
+fail by name. The fixtures in `fixtures/known-answers/horizons/` are copies, key for key, of the pinned MJD-input
+snapshot `2026-12-17-c3f7d9c4ccea` (run 49969898821); the rehearsal-1 JD-input files they replaced are gone.
 
 A reference may be absent, and only in one way (owner's ruling 2026-12-16: "We still want to compare what we can
 for 2020 CD3"). Horizons can decline an ephemeris before the start of an object's span, as it now does for
@@ -119,3 +119,147 @@ kernel-tests` with `EMPYREAN_OFFLINE=1`), NOT on every PR. A kernel test that is
 `cargo test` in `rust.yml` by name (no kernel set there). Guards: `scripts/tests/test_kernel_tests_feature.py`
 (scan: every test that builds a context or reads the kernels is gated; no `#[ignore]`) and
 `test_rust_ci_holds_no_token_and_no_kernel_set_and_prep_runs_the_kernel_tests`.
+
+Sky convention and force model (owner's rulings 2026-12-17, independent dynamics review at b903c7b). A tool's sky
+cells are compared with Horizons' astrometric RA/Dec (quantity 1: light time only, Newtonian, no solar light
+deflection, no aberration) only when the tool's declared convention EQUALS that one; otherwise they leave the sky
+card and the tool's coverage says why ("includes solar light deflection; Horizons astrometric does not"). A tool's
+propagation and ephemeris cells of an object are compared only when the tool can hold the force model of JPL's
+solution; otherwise the object is excluded from the tool's cells, named, with "force model not supported: DT" (or
+the terms missing). Both are declared in `ToolContract` (`sky_model`, `holds`, each with its evidence from the
+tool's pinned source), enforced once in `convert_native_results` (`src/bin/cli.rs`) and read by the cards
+(`src/report/cards.rs`, which score no row a tool is named unsupported on); the ASSIST text on the page is derived
+from the exclusion list. A runner that cannot hold a term writes an unsupported reason and never runs the row
+(ASSIST: DT; OpenOrb and jorbit: any A term).
+
+| tool | sky: light time / deflection / aberration | evidence | holds (JPL terms) | evidence |
+|---|---|---|---|---|
+| rust, python, c, cli, core | Newtonian / none / none (= Horizons) | the engine's ephemeris is light time only | A1 A2 A3 DT g(r) | `runners/rust/src/runner.rs` `with_nongrav`, `with_g_function`, `with_non_grav_dt` |
+| adam-core, adam-core-rust | Newtonian / none / none (= Horizons) | adam_core_rs_coords 0.8.0 `src/ephemeris.rs:511`, `src/propagation/ephemeris.rs:44` (`stellar_aberration: false`) | A1 A2 A3 g(r), no DT | `runners/adam-core/adam_core_common.py:269-299`, `runners/adam-core-rust/src/plan.rs:57-99` |
+| kete | Newtonian / none / none (= Horizons) | `runners/kete/run_kete.py:411-416` (runner-composed light time) | A1 A2 A3 DT g(r) | `run_kete.py:326-346` (`NonGravModel.new_comet`) |
+| jorbit | Newtonian / none / none (= Horizons) | jorbit 1.7.3 `astrometry/sky_projection.py:96-165` | none (gravity only) | `runners/jorbit/run_jorbit.py` |
+| GRSS 4.5.7 | Shapiro / differential / none: NOT compared | `src/interpolate.cpp:307` and `src/observe.cpp:31-136` (deflection), `interpolate.cpp:377-381`, `observe.cpp:516-557` (Shapiro), stellar aberration commented out at `interpolate.cpp:197-201` | A1 A2 A3 g(r), no DT | `src/force.cpp:701-717` |
+| OpenOrb | Shapiro / absolute (Sun) / none: NOT compared | `classes/Orbit_class.f90:4788-4812` (deflection), `5431-5441` (Shapiro) | none (gravity only) | no non-gravitational term in `Orbit_class.f90` |
+| find_orb | Newtonian / differential / none: NOT compared | `find_orb/orb_func.cpp:755`, `:786` (`use_light_bending`, on unless `DISABLE_LIGHT_BENDING`), `ephem0.cpp:2638-2643` | fits its own orbit; the rule is not applied | not a propagation from JPL's state |
+| ASSIST | reports no sky | | A1 A2 A3 g(r), no DT | `runners/assist/run_assist.py` (`particle_params`, `alpha`, `nk`, `nm`, `nn`, `r0`) |
+| OrbFit, layup | report no sky | | orbit fits only | |
+
+JPL's solution is read RAW from the SBDB record (`src/seed.rs` `load_nongrav`: A1-A3, DT, ALN, R0, NM, NN, NK), never
+through the engine's SBDB reader (its Marsden alpha is 0.1113, not JPL's 0.1112620426: bead empyrean-xm3k8); a g(r)
+parameter the record omits takes the Marsden water-sublimation constant (`seed::JPL_DEFAULT_*`, Marsden, Sekanina &
+Yeomans 1973). JPL documents no g(r) default for a record that omits them (the SBDB API names `A1`, `A2`, ... only), so
+the law is chosen by measurement, `tests/nongrav_law_measurement.rs`: against the sealed Horizons vectors water-ice
+matches at every rung of every object with A terms and no g(r) (Toutatis 0.3 to 9.7 km against inverse-square's 0.8 to
+29 km at 5 to 15 years; the comets 0.04 to 2 km against hundreds to hundreds of thousands). Test `the_plan_and_the_runner_do_not_use_the_engines_sbdb_reader` scans for the old read.
+
+"Within 3 sigma" is the chi-square quantile (`src/chi2.rs`): a distance of k dimensions is within 3 sigma when
+d^2 <= the 99.73 % quantile, 20.06 for k = 6 and 14.16 for k = 3, that is sigma_eq = sqrt(d^2/k) <= 1.83 and 2.17;
+the old sigma_eq <= 3 admitted d^2 <= 54, about 6.2 sigma. The cards show the model's expected median (0.94 for
+k = 6) beside it, and state that sigma_eq adds Sigma_fit + Sigma_JPL as if the two fits' errors were independent
+though both fit overlapping astrometry: correlated fits make it read low (over-conservative).
+
+GRSS's range: its `xIntegEval` is already relative to the observer (`interpolate.cpp:190-196`, `303-306`); the runner
+writes that vector labelled `range_origin: observer` and the harness takes its length. The range-versus-light-time
+guard (`adapter::sky_outputs`) runs in the merge and refuses a row by name when the range and c times the
+light time differ by more than the Shapiro delay (41 km) or 1e-5 of the range (below rho_dot / c, 3e-5 at 9 km/s).
+
+Orbit determination (owner's ruling 2026-12-17: "no answers, sensible setup"). A tool is never given JPL's answer: no JPL
+orbit or catalog state as a fit's start, no JPL non-grav value held fixed; the NAMES of the terms JPL estimated (`model_pars`
+of kind EST) are allowed, carried in the tool-inputs sidecar (`od_estimate_terms`, written by `strip-plan --sbdb-dir`), and a
+tool without automatic model choice estimates those it can (kete: A1-A3, freed with NaN; GRSS: a1-a3 free parameters of its
+state; OrbFit: the `.ngr` option file, A2) and fits gravity-only where it cannot (find_orb: `fo` has no option or environ key
+that selects a non-gravitational model; adam-core and adam-core-rust: `CORE_OD_V1` has no non-grav fit parameter). empyrean
+and layup choose their model themselves (Auto). Each fit's start and model are declared in `ToolContract.od_setup` and shown
+on the card ("own IOD", "cannot start from observations without an initial orbit; started from an IOD-sized offset of JPL's orbit";
+"automatic", "told to estimate ...", "gravity-only"). Every fit is scored on every object. Two tools cannot start a fit from
+observations alone: GRSS has no IOD and OrbFit's `neofit2.x` never does blind IOD, and the engine returns no IOD state
+(`determine` with `max_iterations: 0` returns a converged fit, `tests/od_iod_route.rs`, bead empyrean-g5w9c). They are never started
+from JPL's orbit; they are given an IOD-sized random start (`src/od_start.rs`), the same start for both:
+
+- the SIZE is measured, once, and sealed: kete's `initial_orbit_determination` (kete 3.3.0, offline) on the same observations the OD
+  tools get, its state's distance from JPL's orbit at the IOD epoch (JPL's catalog state propagated there by the engine, under JPL's
+  own non-gravitational model), in `fixtures/od-start-scale.json` (kete version, snapshot id, date), regenerated by
+  `scripts/measure_od_start_scale.py` and checked against the pinned snapshot by `scripts/tests/test_od_start_scale.py` and
+  `src/od_start.rs`. An object where kete's IOD fails has an entry stating the failure; GRSS and OrbFit have no start for it, named on
+  the page, never a default;
+- the DIRECTION is drawn, in JPL's own element space: z ~ N(0, Sigma_JPL) over the six cometary elements of the SBDB covariance block
+  at the catalog epoch, seed = a stable hash (FNV-1a) of the object name, then scaled by one factor, through the engine, until the
+  position offset from JPL's catalog state equals the measured IOD offset (to 1e-9, relative). A scaled draw that is unphysical (q not
+  positive, e changing class, i outside 0 to 180 degrees, a refused conversion, a scale that does not converge) is rejected and the
+  next draw of the same stream is used; the draw index and every rejection (index, reason) are recorded, never a silent default;
+- `strip-plan` writes the start once, in ICRF about the barycentre, and each adapter moves it into its tool's basis, in the tool-inputs
+  sidecar (`od_start`, or `od_start_error` for an object with none). A start equal to JPL's orbit is refused by name
+  (`od_start::check_start`, `tool_inputs.od_start_input`); the runners refuse an object with no start by name;
+- the seed, the draw index and the achieved position and velocity offsets travel on the fit's row (`grss_od_start`,
+  `orbfit_od_start`) and show in the per-fit detail. The velocity offset is the draw's, not matched to kete's measured velocity.
+
+On every card where their fits appear (the OD accuracy, post-fit RMS and timing cards, the arcs-fit bars, the OD panels), their bars
+are drawn in another tone with hatching, with the text "needed help to start" and a legend ("needed help to start: cannot start from
+observations without an initial orbit; started from an IOD-sized offset of JPL's orbit"), never the colour alone. The Uncertainty card
+plots empyrean's sigma_eq only and carries no tool bars. empyrean's second, A2-triggered fit and its non_grav_recovery axis and panel are deleted.
+
+Engineering review fixes (owner's rulings 2026-12-17, independent review at b903c7b):
+
+- Republish is a one-time supersede, in `validation.yml`, never a rewrite. `workflow_dispatch` inputs `supersede_release` (the exact
+  version) and `errata` (text) are allowed only on `refs/heads/main`, for the full catalog, when the publish gate passes, and only for
+  the version `runners/rust/Cargo.toml` pins (`scripts/validate_dispatch.py supersede`, which refuses every other case by name:
+  `supersede_not_on_main`, `supersede_not_dispatched`, `supersede_on_a_subset`, `supersede_gate_closed`,
+  `supersede_version_not_pinned`, `supersede_without_errata`, `errata_without_supersede`). `scripts/publish-release.sh` copies the old
+  release's files, no-clobber, to `releases/v<version>/superseded-<UTC date>/` (never deleted; a second supersede the same day is refused),
+  then writes the new page, which carries the correction date and the errata; the post-publish check requires this run's archive
+  timestamp (and `Corrected <date>`) on the served page.
+- Dispatch inputs are data, never code. Every job that runs make validates them first (`scripts/validate_dispatch.py inputs`: `objects`
+  by exact membership in the catalog's names, the numbers as plain numbers), they reach jobs only through `env:`, and the Makefile reads
+  each as data (`override X := $(value X)` and `"$$X"` in recipes, so a `$(shell ...)` or a `"` runs and breaks nothing).
+- Rows the reference engine refuses are named, not dropped: the page lists them as empyrean's own failures (counted against empyrean's
+  coverage and no other tool's), `ci-check` prints them, and the dropped-row files are published under `archive/<ts>/dropped/`. Rows the
+  pinned snapshot has no reference for fail `ci-check` by name. Runner records no row took (unmatched) fail `ci-check` by name and are
+  listed on the page with the rows the harness refused.
+- `fit-vs-jpl` is a required comparator on a full run, like a tool: absent, failed or empty fails by name.
+- Every merge read of a runner value goes through a typed reader; a wrong type (a string where a float is expected) is an error by name,
+  and the dropped-field ledger counts per record.
+- The invariant gates expect a measurement for every (gate, tool, object) a tool ran; each missing one is named.
+- Channel artifacts are staged by the exact names the job matrices imply (`scripts/stage_channels.py`); an unexpected artifact or file, a
+  collision, or a missing empyrean leg is refused by name. The kernel cache is verified by sha256 against the registered dataset's
+  manifest (`scripts/verify_kernel_set.py`).
+- A multi-path artifact upload is preceded by `scripts/require_paths.py` over its paths. A plan row never starts from Horizons' vector:
+  `build_plan` sets no start state and `apply_catalog_state` refuses by name an object with no catalog state. The mint and the reader
+  check Horizons' `Target body name` against the requested object. A card's cell is the mean of its rows for empyrean and for every tool.
+- The upstream seal (`scripts/seal-upstream.sh`) is a denylist of six hosts in `/etc/hosts`, not an egress firewall: a client that reaches
+  any other host, or an address directly, is not stopped. It keeps the validation jobs off JPL, NAIF and the MPC (the three sources of the
+  inputs the suite pins); it does not prove a tool talks to nobody else. No egress firewall is built (owner's ruling).
+
+## Named skip-conditional tests
+
+`python-tests.yml` runs the tool-free suites with `-rs` and pipes the output through `scripts/check_skips.py`, which fails on any
+skip not listed here (path and reason). Each named skip runs un-skipped where its tool or data is installed: a tool's runner suite in
+that tool's leg (`make test-runner`, which fails a leg that skips), `runners/sunstate` and `runners/rust` kernel tests in `prep`.
+
+- `runners/oorb/tests/test_run_oorb.py`: "set OORB_DATA_DIR and FIXTURES_PSV" (runs in the oorb leg)
+- `runners/findorb/tests/test_findorb_common.py`: "set NAIF_LSK" (runs in the findorb leg)
+- `runners/layup/tests/test_run_layup.py`: "could not import 'pandas'" (runs in the layup leg)
+- `runners/kete/tests/test_ades_psv.py`: "could not import 'kete'" (runs in the kete leg)
+- `runners/kete/tests/test_kete_cache.py`: "set KETE_DATA_DIR" (runs in the kete leg)
+- `runners/kete/tests/test_run_kete.py`: "set KETE_DATA_DIR" (runs in the kete leg)
+- `runners/kete/tests/test_run_kete.py`: "the kete venv" (runs in the kete leg)
+- `runners/jorbit/tests/test_jorbit_offline.py`: "jorbit not installed" (runs in the jorbit leg)
+- `runners/jorbit/tests/test_run_jorbit.py`: "set JORBIT_DATA_DIR" (runs in the jorbit leg)
+- `runners/cli/tests/test_drive_products.py`: "cli runner, data dir or staged plan unavailable" (runs in the cli channel leg, `make test-channel-runner`)
+- `runners/sunstate/tests/test_de440_sun.py`: "set DE440_BSP" (runs in prep with the registered kernel set)
+
+## Where each test suite runs
+
+Every suite has a job that runs it; a suite no job runs is a defect (engineering review E6).
+
+| suite | job | note |
+|---|---|---|
+| `cargo test` (harness) | `rust.yml` test | no kernels |
+| `cargo test --features kernel-tests` (harness) | `validation.yml` prep | registered kernel set, offline |
+| `runners/rust` `cargo test` | `rust.yml` test | no kernels; the fixtures snapshot is restored first |
+| `runners/rust` `cargo test --features kernel-tests` | `validation.yml` prep | the 31 unit tests and `tests/radar_regression.rs` that build an engine context |
+| `runners/adam-core-rust` `cargo test --locked` | `rust.yml` build-lint | |
+| `scripts/tests` | `python-tests.yml` | |
+| `runners/{toolinputs,orbfit,oorb,findorb,sigmafill,layup,kete,jorbit,assist,cli,sunstate}/tests` | `python-tests.yml` | tool-free; skips checked by `scripts/check_skips.py` |
+| `runners/{findorb,oorb,orbfit,kete,jorbit,assist,layup,grss,adam-core}/tests` | the external legs, `make test-runner TOOL=<tool>` | tool installed; a skip fails the leg |
+| `runners/{python,c,cli}/tests` | the empyrean channel legs, first leg of each channel, `make test-channel-runner` | wheel and engine library installed; a skip fails the leg |
+| `runners/sunstate/tests` (DE440 cases) | `validation.yml` prep | `DE440_BSP` set; a skip fails the step |

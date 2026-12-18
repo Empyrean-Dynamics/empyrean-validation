@@ -88,9 +88,19 @@ SELF_PERTURBER_UNSUPPORTED = (
     "self-perturber: BC430 includes the object and OpenOrb's n-body force model "
     "cannot leave a body out, so the object would perturb itself"
 )
-NONGRAV_NOTE = (
-    "OpenOrb models no non-gravitational acceleration; the plan's A1/A2/A3 are not applied"
+# OpenOrb's force model is gravity only (classes/Orbit_class.f90 has no non-gravitational term).
+# A row whose plan IC carries any A term would run under another force model than JPL's, so it
+# is named unsupported and never run: no term is dropped silently. The words lead with the
+# harness's own ("force model not supported").
+NONGRAV_UNSUPPORTED = (
+    "force model not supported: A1/A2/A3: OpenOrb models gravity only and the object's JPL "
+    "solution carries a non-gravitational acceleration"
 )
+
+
+def has_nongrav(row: dict) -> bool:
+    """Whether the plan row's JPL solution carries a non-gravitational acceleration."""
+    return any(row.get(k) for k in ("ic_a1", "ic_a2", "ic_a3"))
 
 
 def bc430_numbers(data_dir: Path) -> set[int]:
@@ -418,7 +428,7 @@ OORB_SETTINGS = {
     "perturbers": "planets, Moon, Pluto and every BC430 asteroid the indices file "
     "lists (300; Baer & Chesley 2017)",
     "self_perturbers": "",  # the plan's BC430 bodies, named unsupported; set in main()
-    "non_grav": NONGRAV_NOTE,
+    "non_grav": "none: gravity only; an object with a non-gravitational term is a named unsupported row",
     "relativity": "on (as shipped)",
     "planetary_ephemeris": "de440.dat from the oorb/ folder",
     "frame": "the catalog state made heliocentric (equatorial, epochs in TT) by empyrean "
@@ -628,8 +638,11 @@ def main() -> int:
             new["oorb_unsupported"] = SELF_PERTURBER_UNSUPPORTED
             n_unsupported += 1
             continue
-        if any(r.get(k) for k in ("ic_a1", "ic_a2", "ic_a3")):
-            new["oorb_model_note"] = NONGRAV_NOTE
+        if has_nongrav(r):
+            # A named unsupported row: never run under a gravity-only model, never dropped.
+            new["oorb_unsupported"] = NONGRAV_UNSUPPORTED
+            n_unsupported += 1
+            continue
         jobs.append((r, new))
     if n_unsupported:
         print(f"{n_unsupported} rows named unsupported: {SELF_PERTURBER_UNSUPPORTED}", file=sys.stderr)

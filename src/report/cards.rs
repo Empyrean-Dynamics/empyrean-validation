@@ -21,7 +21,7 @@ use serde::Serialize;
 
 use super::summary::{GAIA_FLOOR_MAS, axis_text};
 use super::*;
-use crate::schema::NoReferenceRow;
+use crate::schema::{NoReferenceRow, RefusedRow};
 
 /// The cards' style: the dot-and-band lanes, the coverage column, the disclosure
 /// rows and the 3 by 2 grid.
@@ -185,12 +185,20 @@ pub struct LflRow {
     pub not_run_why: Vec<NotRun>,
     /// A named difference in what the row measures.
     pub note: Option<String>,
-    /// Orbit determination: how many of the scored fits lie within JPL's 3 sigma
-    /// (within, of), shown on the card face beside the row's km numbers.
-    pub within_3: Option<(usize, usize)>,
+    /// Orbit determination: how many of the scored fits lie within JPL's 99.73% bound, the
+    /// chi-square quantile for the fit's degrees of freedom (sigma_eq at most 1.83 for k = 6,
+    /// 2.17 for k = 3; never sigma_eq at most 3), (within, of), shown on the card face beside
+    /// the row's km numbers.
+    pub within_bound: Option<(usize, usize)>,
     /// Further lines for the disclosure (the combined metric, what a score could
     /// not use).
     pub lines: Vec<String>,
+    /// Orbit determination: the tool cannot start a fit from observations alone and was started
+    /// from an IOD-sized offset of JPL's orbit ([`crate::od_start`]). Its marks are drawn in
+    /// another tone with hatching, labelled "needed help to start", and the card carries the
+    /// legend.
+    #[serde(default)]
+    pub needed_help: bool,
 }
 
 /// A shared log axis.
@@ -228,6 +236,11 @@ pub struct LflCard {
     /// 2014-12-31)`). The plan holds none of them, so they are in no tool's numerator and in
     /// every tool's denominator alike; this is where the page names them.
     pub no_reference: Vec<String>,
+    /// Rows the reference engine (empyrean) refused, by object, with its reason
+    /// (`2020 CD3: 3 rows refused by empyrean's engine (FAIL (...))`). empyrean's own failures:
+    /// the plan holds none of them for any tool, so they are counted against empyrean's coverage
+    /// and against no other tool's.
+    pub engine_refused: Vec<String>,
 }
 
 /// The lines naming the rows with no JPL reference of one test type (`propagation` or
@@ -252,6 +265,35 @@ pub fn no_reference_lines(rows: &[NoReferenceRow], test_type: &str) -> Vec<Strin
                 "{object}: {n} {} no JPL reference (Horizons gives no ephemeris before {})",
                 if n == 1 { "row has" } else { "rows have" },
                 dates.into_iter().collect::<Vec<_>>().join(", ")
+            )
+        })
+        .collect()
+}
+
+/// The lines naming the rows empyrean's engine refused of one test type, one per object, in object
+/// order, each with the distinct reasons (at most three, then a count of the rest). Empty when the
+/// engine refused none.
+pub fn engine_refused_lines(rows: &[RefusedRow], test_type: &str) -> Vec<String> {
+    let mut by_object: BTreeMap<&str, (usize, BTreeSet<String>)> = BTreeMap::new();
+    for r in rows.iter().filter(|r| r.test_type == test_type) {
+        let e = by_object.entry(r.object.as_str()).or_default();
+        e.0 += 1;
+        e.1.insert(r.reason.clone());
+    }
+    by_object
+        .into_iter()
+        .map(|(object, (n, reasons))| {
+            let total = reasons.len();
+            let shown: Vec<String> = reasons.into_iter().take(3).collect();
+            let more = if total > shown.len() {
+                format!("; and {} more reason(s)", total - shown.len())
+            } else {
+                String::new()
+            };
+            format!(
+                "{object}: {n} {} refused by empyrean's engine ({}{more})",
+                if n == 1 { "row" } else { "rows" },
+                shown.join("; ")
             )
         })
         .collect()
@@ -290,8 +332,21 @@ fn cell_key(r: &ValidationResult) -> CellKey {
     )
 }
 
+/// The line every object-by-horizon card carries about how a cell is read.
+const CELL_AGGREGATION_NOTE: &str = "a cell is one object at one horizon; where it has several rows (observing sites, replicas) its value is the mean of them, for empyrean and for every tool alike";
+
+/// One value per cell from the rows that fall in it: the MEAN of the rows' finite values. The one
+/// aggregation both empyrean's cells ([`emp_cells`]) and every tool's ([`tool_cells_of`]) use, so a
+/// cell reads the same way for both (empyrean's was a mean over rows and a tool's the first row,
+/// review E14); the cards' disclosure says which.
+fn mean_cells(acc: BTreeMap<CellKey, Vec<f64>>) -> CellVals {
+    acc.into_iter()
+        .map(|(k, v)| (k, v.iter().sum::<f64>() / v.len() as f64))
+        .collect()
+}
+
 /// empyrean's cells: the rust channel's rows of `test_type` on `arm`
-/// (`None` = the untagged row), a cell with several rows meaned.
+/// (`None` = the untagged row), a cell with several rows meaned ([`mean_cells`]).
 fn emp_cells(
     results: &[ValidationResult],
     test_type: &str,
@@ -303,19 +358,19 @@ fn emp_cells(
         if r.channel == "rust"
             && r.test_type == test_type
             && r.propagation_uncertainty.as_deref() == arm
+            && r.unsupported_by("empyrean").is_none()
             && let Some(v) = f(r).filter(|v| v.is_finite())
         {
             acc.entry(cell_key(r)).or_default().push(v);
         }
     }
-    acc.into_iter()
-        .map(|(k, v)| (k, v.iter().sum::<f64>() / v.len() as f64))
-        .collect()
+    mean_cells(acc)
 }
 
 /// A tool's cells: the reference channel's rows of `test_type` on the same arm
-/// as empyrean's, where the merge folded the tool's value; the first row of a
-/// cell wins (the merge copies a tool's value onto every row of its object).
+/// as empyrean's, where the merge folded the tool's value; a cell with several rows is their mean
+/// ([`mean_cells`], the aggregation empyrean's cells use too; the merge copies a tool's value onto
+/// every row of its object, so rows of one cell agree unless a merge wrote them differently).
 /// The like-for-like cards read every tool's value off the reference channel's (`core`) rows.
 /// Without them the cards would render with no tools and no word about it: that is a failure by
 /// name, not an empty report.
@@ -340,14 +395,51 @@ fn tool_cells(
     arm: Option<&str>,
     f: &dyn Fn(&ValidationResult) -> Option<f64>,
 ) -> CellVals {
-    let mut out = CellVals::new();
+    tool_cells_of(results, test_type, arm, None, f)
+}
+
+/// A tool's cells, leaving out every row the tool is named unsupported on (`excluded_for`): a
+/// row excluded for its force model or its sky convention is no cell, whatever number a runner
+/// wrote on it. The leaving-out is reported by [`excluded_rows`], never silent.
+fn tool_cells_of(
+    results: &[ValidationResult],
+    test_type: &str,
+    arm: Option<&str>,
+    excluded_for: Option<&str>,
+    f: &dyn Fn(&ValidationResult) -> Option<f64>,
+) -> CellVals {
+    let mut acc: BTreeMap<CellKey, Vec<f64>> = BTreeMap::new();
     for r in results {
         if r.channel == REFERENCE_CHANNEL
             && r.test_type == test_type
             && r.propagation_uncertainty.as_deref() == arm
+            && !excluded_for.is_some_and(|t| r.unsupported_by(t).is_some())
             && let Some(v) = f(r).filter(|v| v.is_finite())
         {
-            out.entry(cell_key(r)).or_insert(v);
+            acc.entry(cell_key(r)).or_default().push(v);
+        }
+    }
+    mean_cells(acc)
+}
+
+/// The objects a tool is named unsupported on, on the rows of one card, grouped by the tool's
+/// reason (the first line of it): `reason -> objects`.
+fn excluded_rows(
+    results: &[ValidationResult],
+    test_type: &str,
+    arm: Option<&str>,
+    tool: &str,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for r in results {
+        if r.channel == REFERENCE_CHANNEL
+            && r.test_type == test_type
+            && r.propagation_uncertainty.as_deref() == arm
+            && let Some(why) = r.unsupported_by(tool)
+        {
+            out.entry(why.lines().next().unwrap_or("").to_string())
+                .or_default()
+                .insert(r.object.clone());
         }
     }
     out
@@ -423,6 +515,9 @@ struct ToolCells {
     /// empyrean's cells for THIS row where they are not the card's own (a
     /// position-only row compared at the plan epoch).
     emp_cells: Option<CellVals>,
+    /// The objects the tool is named unsupported on (force model, sky convention, a
+    /// self-perturber), by reason: they are no cell, and the card says why.
+    excluded: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// The registry externals a card shows, in registry order (the registry holds one
@@ -446,6 +541,9 @@ struct CardSpec<'a> {
     /// empyrean has a cell for (an object empyrean's own fit was refused on is still
     /// one of the run's objects).
     total: Option<usize>,
+    /// The objects empyrean's own cells leave out because JPL's model of them has a term the
+    /// engine cannot hold, by reason (the object leaves the card for every tool).
+    empyrean_excluded: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Build one card from empyrean's cells and each tool's cells.
@@ -473,10 +571,18 @@ fn build_card(
         cells: emp_cells_all.len(),
         closer_cells: None,
         not_run: Vec::new(),
-        not_run_why: Vec::new(),
+        not_run_why: spec
+            .empyrean_excluded
+            .iter()
+            .map(|(why, objects)| NotRun {
+                population: why.clone(),
+                objects: objects.iter().cloned().collect(),
+            })
+            .collect(),
         note: None,
-        within_3: None,
+        within_bound: None,
         lines: Vec::new(),
+        needed_help: false,
     };
     let mut rows = Vec::new();
     let mut not_compared = Vec::new();
@@ -488,6 +594,17 @@ fn build_card(
         let emp_for = t.emp_cells.as_ref().unwrap_or(emp);
         let pairs = paired(&t.cells, emp_for, spec.how);
         if pairs.is_empty() {
+            // A tool every one of whose rows is excluded is named with the reasons.
+            if t.cells.is_empty() && !t.excluded.is_empty() {
+                not_compared.push((
+                    t.label,
+                    format!(
+                        "not compared: {}",
+                        t.excluded.keys().cloned().collect::<Vec<_>>().join("; ")
+                    ),
+                ));
+                continue;
+            }
             // A tool with cells but none shared with empyrean is named, never dropped.
             if !t.cells.is_empty() {
                 not_compared.push((
@@ -513,13 +630,28 @@ fn build_card(
                 .closer
                 .then(|| pairs.iter().filter(|(_, t, e)| e < t).count()),
             not_run: group_not_run(&not_run, pops),
-            not_run_why: Vec::new(),
+            // The objects the tool was named unsupported on, by the reason: the disclosure lists
+            // these instead of the populations.
+            not_run_why: t
+                .excluded
+                .into_iter()
+                .map(|(why, objects)| NotRun {
+                    population: why,
+                    objects: objects.into_iter().collect(),
+                })
+                .collect(),
             note: t.note.map(str::to_string),
-            within_3: None,
+            within_bound: None,
             lines: Vec::new(),
+            needed_help: false,
         });
     }
     let axis = axis_of(spec.unit, &empyrean, &rows, spec.floor);
+    // Say how a cell is read, once, for the cards whose cells are object-by-horizon values.
+    let mut empyrean_notes = spec.empyrean_notes;
+    if spec.cell_label.starts_with("cells") {
+        empyrean_notes.push(CELL_AGGREGATION_NOTE.to_string());
+    }
     LflCard {
         anchor: spec.anchor.into(),
         title: spec.title.into(),
@@ -527,12 +659,13 @@ fn build_card(
         unit: spec.unit,
         total,
         cell_label: spec.cell_label.into(),
-        empyrean_notes: spec.empyrean_notes,
+        empyrean_notes,
         axis,
         empyrean,
         tools: rows,
         not_compared,
         no_reference: Vec::new(),
+        engine_refused: Vec::new(),
     }
 }
 
@@ -590,8 +723,13 @@ fn tools_of(
     registry_tools()
         .filter_map(|spec| {
             let f = pick(spec)?;
-            let cells = tool_cells(results, test_type, arm, &|r| (f.get)(r).map(|v| v * scale));
-            if cells.is_empty() {
+            let cells = tool_cells_of(results, test_type, arm, Some(spec.slug), &|r| {
+                (f.get)(r).map(|v| v * scale)
+            });
+            let excluded = excluded_rows(results, test_type, arm, spec.slug);
+            // A tool with no cell and no named exclusion has nothing to say here; one whose
+            // every row is excluded is named, never dropped.
+            if cells.is_empty() && excluded.is_empty() {
                 return None;
             }
             let (qualifier, note) = per_tool_note(spec.slug);
@@ -602,6 +740,7 @@ fn tools_of(
                 note,
                 cells,
                 emp_cells: None,
+                excluded,
             })
         })
         .collect()
@@ -633,6 +772,7 @@ pub fn propagation_card(results: &[ValidationResult], pops: &BTreeMap<String, St
             closer: true,
             how: Reduce::Mean,
             total: None,
+            empyrean_excluded: excluded_rows(results, "propagation", arm, "empyrean"),
         },
         &emp,
         tools,
@@ -665,6 +805,7 @@ pub fn ephemeris_card(results: &[ValidationResult], pops: &BTreeMap<String, Stri
             closer: true,
             how: Reduce::Mean,
             total: None,
+            empyrean_excluded: excluded_rows(results, "ephemeris", arm, "empyrean"),
         },
         &emp,
         tools,
@@ -702,6 +843,7 @@ pub fn propagation_timing_card(
             closer: false,
             how: Reduce::Median,
             total: None,
+            empyrean_excluded: excluded_rows(results, "propagation", arm, "empyrean"),
         },
         &emp,
         tools,
@@ -735,6 +877,7 @@ pub fn ephemeris_timing_card(
             closer: false,
             how: Reduce::Median,
             total: None,
+            empyrean_excluded: excluded_rows(results, "ephemeris", arm, "empyrean"),
         },
         &emp,
         tools,
@@ -775,10 +918,11 @@ pub fn od_timing_card(results: &[ValidationResult], pops: &BTreeMap<String, Stri
                 note: None,
                 cells,
                 emp_cells: None,
+                excluded: BTreeMap::new(),
             })
         })
         .collect();
-    build_card(
+    let mut card = build_card(
         CardSpec {
             anchor: "s-od-c",
             title: "Orbit determination timing",
@@ -793,11 +937,14 @@ pub fn od_timing_card(results: &[ValidationResult], pops: &BTreeMap<String, Stri
             closer: false,
             how: Reduce::Median,
             total: None,
+            empyrean_excluded: BTreeMap::new(),
         },
         &emp,
         tools,
         pops,
-    )
+    );
+    mark_needed_help(&mut card);
+    card
 }
 
 /// The post-fit RMS rows of the orbit-determination card: fit quality, not accuracy.
@@ -814,10 +961,11 @@ pub fn od_rms_card(results: &[ValidationResult], pops: &BTreeMap<String, String>
                 note: None,
                 cells,
                 emp_cells: None,
+                excluded: BTreeMap::new(),
             })
         })
         .collect();
-    build_card(
+    let mut card = build_card(
         CardSpec {
             anchor: "s08b",
             title: "Orbit determination",
@@ -831,11 +979,14 @@ pub fn od_rms_card(results: &[ValidationResult], pops: &BTreeMap<String, String>
             closer: false,
             how: Reduce::Median,
             total: None,
+            empyrean_excluded: BTreeMap::new(),
         },
         &emp,
         tools,
         pops,
-    )
+    );
+    mark_needed_help(&mut card);
+    card
 }
 
 // ───────────────────────── the orbit-determination card ─────────────────────────
@@ -849,6 +1000,10 @@ pub struct FitRow {
     pub not_converged: usize,
     pub not_attempted: usize,
     pub total: usize,
+    /// The tool cannot start from observations alone (see [`LflRow::needed_help`]): its bar is
+    /// drawn in the other tone with hatching.
+    #[serde(default)]
+    pub needed_help: bool,
 }
 
 /// The orbit-determination card: every tool's fitted orbit against JPL's solution at
@@ -1007,6 +1162,7 @@ pub(super) fn od_card(
             note: None,
             cells,
             emp_cells,
+            excluded: BTreeMap::new(),
         });
     }
     let mut accuracy = build_card(
@@ -1024,11 +1180,13 @@ pub(super) fn od_card(
             closer: false,
             how: Reduce::Median,
             total: Some(plain.len()),
+            empyrean_excluded: BTreeMap::new(),
         },
         &emp,
         tools,
         pops,
     );
+    mark_needed_help(&mut accuracy);
     // Each row's disclosure: the non-gravitational treatment, JPL's sigma and the
     // combined metric, the split by what JPL fits, what the score could not use, and
     // why each object was not run.
@@ -1081,6 +1239,20 @@ pub(super) fn od_card(
                 format!("{} fits; {shared} shared with empyrean", objs.len())
             }
         };
+        // How the tool's fits are set up: where they start and how they model non-grav, from the
+        // tool's declared contract (nothing is excused: every fit is scored on every object).
+        let id = if row.slug == "empyrean" {
+            "rust"
+        } else {
+            row.slug.as_str()
+        };
+        if let Some(setup) = crate::adapter::adapter(id).and_then(|a| a.contract.od_setup) {
+            row.lines.push(format!(
+                "start: {}; model: {}",
+                setup.start_label(),
+                setup.model_label()
+            ));
+        }
         // The treatments the tool's fits were carried under, with their counts.
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for f in plain
@@ -1125,12 +1297,41 @@ pub(super) fn od_card(
                 fits_of_set(&sig_objs)
             ));
         }
-        // How many of the scored fits lie within JPL's 3 sigma (Cartesian).
+        // How many of the scored fits lie within JPL's 3 sigma (Cartesian): a distance
+        // d^2 = delta' S^-1 delta of k degrees of freedom is within 3 sigma when it is at or
+        // below the chi-square quantile at 99.73 %, that is sigma_eq = sqrt(d^2/k) at or below
+        // sqrt(quantile / k) (1.83 for k = 6, 2.17 for k = 3), never sigma_eq <= 3.
         if !sig.is_empty() {
-            let within = sig.iter().filter(|v| **v <= 3.0).count();
-            row.within_3 = Some((within, sig.len()));
+            let mut within = 0;
+            let mut ks: BTreeSet<u32> = BTreeSet::new();
+            for ((obj, _, _), v) in &sig_cells {
+                let Some(fk) = plain
+                    .get(obj.as_str())
+                    .and_then(|r| r.fit_vs_jpl.as_ref()?.get(key))
+                    .map(|f| u32::from(f.k))
+                else {
+                    continue;
+                };
+                ks.insert(fk);
+                if *v <= crate::chi2::bound_sigma_eq(fk) {
+                    within += 1;
+                }
+            }
+            row.within_bound = Some((within, sig.len()));
+            let model = ks
+                .iter()
+                .map(|k| {
+                    format!(
+                        "k = {k}: sigma_eq at most {:.2} (d\u{b2} at most {:.2}), median {:.2} expected",
+                        crate::chi2::bound_sigma_eq(*k),
+                        crate::chi2::bound_d2(*k),
+                        crate::chi2::median_sigma_eq(*k)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
             row.lines.push(format!(
-                "within JPL 3\u{3c3}: {within} of {} ({})",
+                "within JPL's 99.73% bound: {within} of {} ({}); the bound is the chi-square 99.73% quantile ({model})",
                 sig.len(),
                 fits_of_set(&sig_objs)
             ));
@@ -1187,6 +1388,34 @@ pub(super) fn od_card(
         if let Some(n) = note {
             row.lines.push(n);
         }
+        // The start each fit was given, per fit: a tool that cannot start from observations alone
+        // is started from an IOD-sized random offset of JPL's orbit; the seed, the draw and the
+        // achieved offset are shown, and an object that had no start is named by the not-run reason.
+        if tool_needed_help(&row.slug) {
+            let items: Vec<String> = plain
+                .iter()
+                .filter_map(|(obj, r)| {
+                    let s = match key {
+                        "grss" => r.grss_od_start.as_ref(),
+                        "orbfit" => r.orbfit_od_start.as_ref(),
+                        _ => None,
+                    }?;
+                    Some(format!(
+                        "{obj}: seed {}, draw {}, offset {} km",
+                        s.seed,
+                        s.draw_index,
+                        sig3(s.position_offset_km)
+                    ))
+                })
+                .collect();
+            if !items.is_empty() {
+                row.lines.push(format!(
+                    "start of each fit ({}): {}",
+                    crate::od_start::START_LABEL,
+                    items.join("; ")
+                ));
+            }
+        }
         {
             let ran: BTreeSet<String> =
                 cells_of(key, &offset).keys().map(|k| k.0.clone()).collect();
@@ -1222,6 +1451,7 @@ pub(super) fn od_card(
                 not_converged: p.counts.not_converged,
                 not_attempted: p.counts.not_attempted,
                 total: p.counts.total(),
+                needed_help: tool_needed_help(p.tool_slug),
             })
             .collect(),
         rms,
@@ -1243,10 +1473,12 @@ pub(super) fn build_cards(
     results: &[ValidationResult],
     od: &OdPanelSet<'_>,
     no_reference: &[NoReferenceRow],
+    engine_refused: &[RefusedRow],
 ) -> LflCards {
     let pops = populations(results);
     let named = |mut card: LflCard, test_type: &str| {
         card.no_reference = no_reference_lines(no_reference, test_type);
+        card.engine_refused = engine_refused_lines(engine_refused, test_type);
         card
     };
     LflCards {
@@ -1296,6 +1528,7 @@ fn lane(
     with_floor: bool,
     label: &str,
     title: &str,
+    needed_help: bool,
 ) -> String {
     let (ea, eb) = (pos(axis, emp.median), pos(axis, emp.p90));
     let floor = axis
@@ -1314,7 +1547,8 @@ fn lane(
         })
         .unwrap_or_default();
     format!(
-        "<span class=\"vq-lane\" role=\"img\" aria-label=\"{}\" title=\"{}\"><span class=\"vq-plot\"><i class=\"eb\" style=\"left:{ea:.2}%;width:{:.2}%\"></i>{floor}{mark}</span></span>",
+        "<span class=\"vq-lane{}\" role=\"img\" aria-label=\"{}\" title=\"{}\"><span class=\"vq-plot\"><i class=\"eb\" style=\"left:{ea:.2}%;width:{:.2}%\"></i>{floor}{mark}</span></span>",
+        if needed_help { " help" } else { "" },
         esc(label),
         esc(title),
         eb - ea
@@ -1408,6 +1642,12 @@ fn tool_more(card: &LflCard, r: &LflRow) -> String {
             groups.join(" · ")
         ));
     }
+    if r.needed_help {
+        h.push_str(&format!(
+            "<div><b>{NEEDED_HELP_LABEL}</b>: {}</div>",
+            esc(crate::od_start::START_LABEL)
+        ));
+    }
     for l in &r.lines {
         h.push_str(&format!("<div>{}</div>", esc(l)));
     }
@@ -1424,11 +1664,15 @@ fn row_html(card: &LflCard, r: &LflRow, me: bool, solo_axis: Option<String>) -> 
     let (Some(stat), Some(emp)) = (&r.stat, &r.emp_same) else {
         return String::new();
     };
-    let qual = r
-        .qualifier
-        .as_deref()
-        .map(|q| format!("<small>{}</small>", esc(q)))
-        .unwrap_or_default();
+    let mut quals: Vec<&str> = r.qualifier.as_deref().into_iter().collect();
+    if r.needed_help {
+        quals.push(NEEDED_HELP_LABEL);
+    }
+    let qual = if quals.is_empty() {
+        String::new()
+    } else {
+        format!("<small>{}</small>", esc(&quals.join(" · ")))
+    };
     let more = if me {
         let mut m = format!("<div><b>{}</b> {}</div>", r.cells, esc(&card.cell_label));
         for n in &card.empyrean_notes {
@@ -1457,17 +1701,22 @@ fn row_html(card: &LflCard, r: &LflRow, me: bool, solo_axis: Option<String>) -> 
             "empyrean on the same {} objects: {} · {}",
             r.objects, emp.median_text, emp.p90_text
         );
+        let help = if r.needed_help {
+            format!(" ({NEEDED_HELP_LABEL}: {})", crate::od_start::START_LABEL)
+        } else {
+            String::new()
+        };
         (
             title.clone(),
             format!(
-                "{}: median {}, p90 {}. {title}",
+                "{}{help}: median {}, p90 {}. {title}",
                 r.label, stat.median_text, stat.p90_text
             ),
         )
     };
     let w3 = r
-        .within_3
-        .map(|(n, m)| format!("<span class=\"vq-w3\">{n} of {m} within JPL 3\u{3c3}</span>"))
+        .within_bound
+        .map(|(n, m)| format!("<span class=\"vq-w3\">{n} of {m} within JPL 99.73%</span>"))
         .unwrap_or_default();
     let body = format!(
         "<span class=\"vq-g\"><span class=\"vq-l1\"><span class=\"vq-t\">{}{qual}<i class=\"pm\"></i></span><span class=\"vq-n\"><b>{}</b> · {}</span>{w3}</span><span class=\"vq-c\"><b>{}</b>/{}</span>{}{}</span>",
@@ -1482,18 +1731,47 @@ fn row_html(card: &LflCard, r: &LflRow, me: bool, solo_axis: Option<String>) -> 
             emp,
             true,
             &label,
-            &title
+            &title,
+            r.needed_help
         ),
         coverage_bar(r.objects, card.total, me),
     );
-    let cls = match (me, solo_axis.is_some()) {
-        (true, true) => "vq me solo",
-        (true, false) => "vq me",
+    let cls = match (me, solo_axis.is_some(), r.needed_help) {
+        (true, true, _) => "vq me solo",
+        (true, false, _) => "vq me",
+        (_, _, true) => "vq help",
         _ => "vq",
     };
     format!(
         "<details class=\"{cls}\"><summary>{body}{}</summary><div class=\"vq-more\">{more}</div></details>",
         solo_axis.unwrap_or_default()
+    )
+}
+
+/// Whether the tool with this slug needed help to start its orbit-determination fit: its contract
+/// declares a start that is not its own initial orbit determination (it cannot start from
+/// observations alone).
+pub(crate) fn tool_needed_help(slug: &str) -> bool {
+    crate::adapter::adapter(slug)
+        .and_then(|a| a.contract.od_setup)
+        .is_some_and(|s| s.needed_help_to_start())
+}
+
+/// Mark the rows of an orbit-determination card whose tool needed help to start.
+fn mark_needed_help(card: &mut LflCard) {
+    for r in card.tools.iter_mut() {
+        r.needed_help = tool_needed_help(&r.slug);
+    }
+}
+
+/// The text label beside a marked row: never the colour alone.
+pub(crate) const NEEDED_HELP_LABEL: &str = "needed help to start";
+
+/// The legend of the marked bars, once on every card that has one.
+pub(crate) fn help_legend_html() -> String {
+    format!(
+        "<p class=\"vq-help-legend\"><span class=\"sw\" aria-hidden=\"true\"></span><span>{}</span></p>",
+        esc(crate::od_start::LEGEND)
     )
 }
 
@@ -1521,6 +1799,9 @@ pub fn lfl_card_html(card: &LflCard) -> String {
         }
         None => h.push_str("<p class=\"vq-null\">no rows in this run</p>"),
     }
+    if card.tools.iter().any(|t| t.needed_help) {
+        h.push_str(&help_legend_html());
+    }
     for (label, why) in &card.not_compared {
         h.push_str(&format!(
             "<p class=\"vq-null\">{}: {}; not compared</p>",
@@ -1531,6 +1812,12 @@ pub fn lfl_card_html(card: &LflCard) -> String {
     for line in &card.no_reference {
         h.push_str(&format!(
             "<p class=\"vq-null\">{}; counted against no tool</p>",
+            esc(line)
+        ));
+    }
+    for line in &card.engine_refused {
+        h.push_str(&format!(
+            "<p class=\"vq-null\">{}; counted against empyrean's coverage, and no other tool's</p>",
             esc(line)
         ));
     }
@@ -1566,6 +1853,9 @@ pub fn od_card_html(c: &OdCard) -> String {
         }
         None => h.push_str("<p class=\"vq-null\">no fitted orbit scored in this run</p>"),
     }
+    if acc.tools.iter().any(|t| t.needed_help) {
+        h.push_str(&help_legend_html());
+    }
     // The arcs-fit counts and the post-fit RMS: fit quality, behind one click.
     h.push_str(&format!(
         "<details class=\"vq-fold\" style=\"--dec:{}\"><summary>arcs fit and post-fit RMS<i class=\"pm\"></i></summary><div class=\"in\"><div class=\"vq-sec first\">arcs fit, of {} ({} optical, {} with radar)</div><div class=\"vr-strip vq-fits\">",
@@ -1583,9 +1873,18 @@ pub fn od_card_html(c: &OdCard) -> String {
                 100.0 * n as f64 / t.total as f64
             }
         };
+        let hc = if t.needed_help { " help" } else { "" };
+        let label_html = if t.needed_help {
+            format!(
+                "{}<small class=\"vq-helptag\">{NEEDED_HELP_LABEL}</small>",
+                esc(&t.label)
+            )
+        } else {
+            esc(&t.label)
+        };
         h.push_str(&format!(
-            "<div class=\"vr-row\"><span class=\"vr-t{me}\">{}</span><span class=\"vr-bar{me}\" role=\"img\" aria-label=\"{} fit, {} did not converge, {} not attempted\"><i class=\"fit\" style=\"width:{:.2}%\"></i><i class=\"nc\" style=\"width:{:.2}%\"></i><i class=\"na\" style=\"width:{:.2}%\"></i></span><span class=\"vr-v\"><b>{}</b> · {} · {}</span></div>",
-            esc(&t.label),
+            "<div class=\"vr-row\"><span class=\"vr-t{me}\">{}</span><span class=\"vr-bar{me}{hc}\" role=\"img\" aria-label=\"{} fit, {} did not converge, {} not attempted\"><i class=\"fit\" style=\"width:{:.2}%\"></i><i class=\"nc\" style=\"width:{:.2}%\"></i><i class=\"na\" style=\"width:{:.2}%\"></i></span><span class=\"vr-v\"><b>{}</b> · {} · {}</span></div>",
+            label_html,
             t.fit,
             t.not_converged,
             t.not_attempted,
@@ -1597,7 +1896,11 @@ pub fn od_card_html(c: &OdCard) -> String {
             t.not_attempted
         ));
     }
-    h.push_str("<span class=\"vr-key vq-fitkey\"><span><i class=\"kb\"></i>fit</span><span><i class=\"knc\"></i>did not converge</span><span><i class=\"kh\"></i>not attempted</span></span></div>");
+    h.push_str("<span class=\"vr-key vq-fitkey\"><span><i class=\"kb\"></i>fit</span><span><i class=\"knc\"></i>did not converge</span><span><i class=\"kh\"></i>not attempted</span></span>");
+    if c.fits.iter().any(|t| t.needed_help) {
+        h.push_str(&help_legend_html());
+    }
+    h.push_str("</div>");
     if let Some(axis) = &c.rms.axis {
         h.push_str(&format!(
             "<div class=\"vq-sec\">post-fit RMS, {} tools: fit quality, not accuracy against JPL</div>",
@@ -1609,6 +1912,9 @@ pub fn od_card_html(c: &OdCard) -> String {
             h.push_str(&row_html(&c.rms, t, false, None));
         }
         h.push_str(&axis_html(axis));
+        if c.rms.tools.iter().any(|t| t.needed_help) {
+            h.push_str(&help_legend_html());
+        }
         h.push_str("<p class=\"vq-null\">tools that report a reduced chi-square only are not on this axis</p>");
     }
     h.push_str("</div></details>");
@@ -1661,6 +1967,12 @@ pub fn details_table_html(card: &LflCard) -> String {
     for line in &card.no_reference {
         h.push_str(&format!(
             "<div class=\"grid-summary\">{}; no tool was asked to run them and none counts them, so every tool's coverage is over the same rows</div>",
+            esc(line)
+        ));
+    }
+    for line in &card.engine_refused {
+        h.push_str(&format!(
+            "<div class=\"grid-summary\">{}; empyrean's own failure: no tool was asked to run these rows, and they count against empyrean's coverage only</div>",
             esc(line)
         ));
     }
@@ -2028,6 +2340,163 @@ mod tests {
         assert!(lfl_card_html(&card).contains("find_orb: propagates its own orbit fit"));
     }
 
+    /// Review E14: empyrean's cell was a mean over its rows and a tool's was the FIRST row, so two
+    /// rows of one cell read differently for the two. Both are the mean of the cell's rows now.
+    /// Mutation: take the first row again in `tool_cells_of` and the tool's cell reads 2.0, not 4.0.
+    #[test]
+    fn a_cell_with_several_rows_is_the_mean_for_empyrean_and_for_a_tool() {
+        let mk = |ch: &str, v: f64| {
+            let mut r = row(ch, "propagation", "A", "NEO", 0.0, Some(EMP_ACCURACY_ARM));
+            if ch == "rust" {
+                r.emp_vs_horizons_km = Some(v);
+            } else {
+                r.kete_vs_horizons_km = Some(v);
+            }
+            r
+        };
+        let rows = vec![
+            mk("rust", 2.0),
+            mk("rust", 6.0),
+            mk("core", 2.0),
+            mk("core", 6.0),
+        ];
+        let emp = emp_cells(&rows, "propagation", Some(EMP_ACCURACY_ARM), &|r| {
+            r.emp_vs_horizons_km
+        });
+        let tool = tool_cells(&rows, "propagation", Some(EMP_ACCURACY_ARM), &|r| {
+            r.kete_vs_horizons_km
+        });
+        let key = ("A".to_string(), 0, String::new());
+        assert_eq!(emp[&key], 4.0);
+        assert_eq!(
+            tool[&key], 4.0,
+            "a tool's cell is the mean of its rows, like empyrean's"
+        );
+    }
+
+    /// A row a tool is named unsupported on is no cell, whatever number a runner wrote on it; the
+    /// card names the object with the reason in the tool's coverage, and a tool every one of whose
+    /// rows is excluded is named in `not_compared` with the reasons, never dropped. Mutation: drop
+    /// the `excluded_for` check in `tool_cells_of` and the excluded number is scored.
+    #[test]
+    fn a_tool_excluded_on_a_row_has_no_cell_and_the_card_names_why() {
+        let mk =
+            |obj: &str, ch: &str| row(ch, "propagation", obj, "NEO", 0.0, Some(EMP_ACCURACY_ARM));
+        let mut rows = Vec::new();
+        for o in ["A", "B"] {
+            let mut e = mk(o, "rust");
+            e.emp_vs_horizons_km = Some(1.0);
+            rows.push(e);
+            let mut c = mk(o, "core");
+            c.assist_vs_horizons_km = Some(7.0);
+            c.kete_vs_horizons_km = Some(2.0);
+            c.grss_vs_horizons_km = Some(9.0);
+            if o == "B" {
+                // ASSIST ran B and its number is on the row, but B needs DT: excluded by name.
+                c.tool_unsupported = Some(
+                    [(
+                        "assist".to_string(),
+                        "force model not supported: DT".to_string(),
+                    )]
+                    .into_iter()
+                    .collect(),
+                );
+            } else {
+                c.tool_unsupported = Some(
+                    [(
+                        "grss".to_string(),
+                        "force model not supported: DT".to_string(),
+                    )]
+                    .into_iter()
+                    .collect(),
+                );
+            }
+            rows.push(c);
+        }
+        let card = propagation_card(&rows, &pops(&rows));
+        let assist = card.tools.iter().find(|t| t.slug == "assist").unwrap();
+        assert_eq!(assist.objects, 1, "ASSIST's number on B is not a cell");
+        assert_eq!(assist.cells, 1);
+        assert_eq!(assist.not_run_why.len(), 1);
+        assert_eq!(
+            assist.not_run_why[0].population,
+            "force model not supported: DT"
+        );
+        assert_eq!(assist.not_run_why[0].objects, vec!["B".to_string()]);
+        // GRSS ran A and B; A is excluded, so its 9 km on A is no cell either.
+        let grss = card.tools.iter().find(|t| t.slug == "grss").unwrap();
+        assert_eq!(grss.objects, 1);
+        // kete is named by no exclusion: both cells.
+        let kete = card.tools.iter().find(|t| t.slug == "kete").unwrap();
+        assert_eq!((kete.objects, kete.cells), (2, 2));
+        assert!(kete.not_run_why.is_empty());
+        // A tool all of whose rows are excluded is named with the reasons.
+        for r in rows.iter_mut().filter(|r| r.channel == "core") {
+            r.tool_unsupported = Some(
+                [(
+                    "grss".to_string(),
+                    "force model not supported: DT".to_string(),
+                )]
+                .into_iter()
+                .collect(),
+            );
+        }
+        let card = propagation_card(&rows, &pops(&rows));
+        assert!(card.tools.iter().all(|t| t.slug != "grss"));
+        assert!(
+            card.not_compared
+                .iter()
+                .any(|(l, w)| l.contains("GRSS") && w.contains("force model not supported: DT")),
+            "{:?}",
+            card.not_compared
+        );
+    }
+
+    /// An object whose JPL model has a term the engine cannot hold leaves the card for empyrean
+    /// too, and the coverage line names why. Mutation: drop the `unsupported_by("empyrean")`
+    /// check in `emp_cells` and empyrean scores the excluded object.
+    #[test]
+    fn empyrean_leaves_the_card_for_an_object_whose_jpl_model_it_cannot_hold() {
+        let mk =
+            |obj: &str, ch: &str| row(ch, "propagation", obj, "NEO", 0.0, Some(EMP_ACCURACY_ARM));
+        let mut rows = Vec::new();
+        for o in ["A", "Bennu"] {
+            let mut e = mk(o, "rust");
+            e.emp_vs_horizons_km = Some(1.0);
+            let mut c = mk(o, "core");
+            c.kete_vs_horizons_km = Some(2.0);
+            if o == "Bennu" {
+                let why = "force model not supported: AMRAT, RHO (JPL's model includes solar radiation pressure (AMRAT) and a thermophysical Yarkovsky model (RHO))";
+                for r in [&mut e, &mut c] {
+                    r.tool_unsupported = Some(
+                        [("empyrean".to_string(), why.to_string())]
+                            .into_iter()
+                            .collect(),
+                    );
+                }
+                c.tool_unsupported
+                    .as_mut()
+                    .unwrap()
+                    .insert("kete".into(), why.into());
+            }
+            rows.push(e);
+            rows.push(c);
+        }
+        let card = propagation_card(&rows, &pops(&rows));
+        assert_eq!(card.empyrean.objects, 1, "Bennu is no empyrean cell");
+        assert!(
+            card.empyrean
+                .not_run_why
+                .iter()
+                .any(|g| g.population.contains("AMRAT, RHO")
+                    && g.objects == vec!["Bennu".to_string()]),
+            "{:?}",
+            card.empyrean.not_run_why
+        );
+        let kete = card.tools.iter().find(|t| t.slug == "kete").unwrap();
+        assert_eq!(kete.objects, 1);
+    }
+
     /// C11: the coverage denominator is the run's objects, so an object empyrean has no cell for
     /// shows as its own miss (empyrean 2 of 3), not as a smaller denominator. Mutation: take the
     /// denominator from empyrean's objects only and `total` becomes 2.
@@ -2134,6 +2603,115 @@ mod tests {
                 .iter()
                 .any(|n| n.contains("no uncertainty method")),
             "the disclosure says which rows were read"
+        );
+    }
+
+    fn od_help_rows() -> Vec<ValidationResult> {
+        let mut rows = Vec::new();
+        for (obj, k) in [("A", 1.0), ("B", 2.0), ("C", 3.0)] {
+            let mut e = row("rust", "orbit_determination", obj, "NEO", 0.0, None);
+            e.emp_time_ms = Some(10.0 * k);
+            let mut c = row("core", "orbit_determination", obj, "NEO", 0.0, None);
+            c.findorb_time_ms = Some(40.0 * k);
+            c.grss_time_ms = Some(50.0 * k);
+            c.orbfit_time_ms = Some(60.0 * k);
+            rows.extend([e, c]);
+        }
+        rows
+    }
+
+    /// The bars of the two tools that cannot start from observations alone are marked on the
+    /// card: another tone and hatching (the `help` classes), the text label "needed help to
+    /// start", and the legend, once; a tool that starts from observations is not marked, and a
+    /// propagation card (no OD fit) carries neither. Mutations: make `tool_needed_help` false
+    /// (every assert on the marks fails); mark every tool (the findorb asserts fail); draw the
+    /// legend on every card (the propagation assert fails).
+    #[test]
+    fn the_od_cards_mark_the_bars_of_the_tools_that_needed_help_and_show_the_legend() {
+        let rows = od_help_rows();
+        let card = od_timing_card(&rows, &pops(&rows));
+        let flag = |slug: &str| {
+            card.tools
+                .iter()
+                .find(|t| t.slug == slug)
+                .unwrap()
+                .needed_help
+        };
+        assert!(flag("grss") && flag("orbfit"));
+        assert!(!flag("findorb"));
+        assert!(!card.empyrean.needed_help);
+        let html = lfl_card_html(&card);
+        assert_eq!(html.matches("class=\"vq-lane help\"").count(), 2, "{html}");
+        assert_eq!(html.matches("class=\"vq help\"").count(), 2);
+        assert_eq!(
+            html.matches("needed help to start</small>").count(),
+            2,
+            "a text label, not colour alone"
+        );
+        assert_eq!(html.matches("class=\"vq-help-legend\"").count(), 1);
+        assert!(html.contains(
+            "needed help to start: cannot start from observations without an initial orbit; started from an IOD-sized offset of JPL&#39;s orbit"
+        ) || html.contains(
+            "needed help to start: cannot start from observations without an initial orbit; started from an IOD-sized offset of JPL's orbit"
+        ));
+        // The findorb row is the plain grey mark.
+        let find = html
+            .split("<details")
+            .find(|d| d.contains("find_orb") || d.contains("findorb"))
+            .unwrap();
+        assert!(!find.contains("help"), "{find}");
+        // The disclosure says what the start was.
+        assert!(html.contains("cannot start from observations without an initial orbit"));
+        // A card with no fit to mark carries no mark and no legend.
+        let lfl = lfl_rows();
+        let prop = propagation_card(&lfl, &pops(&lfl));
+        let ph = lfl_card_html(&prop);
+        assert!(
+            !ph.contains("vq-lane help") && !ph.contains("vq-help-legend"),
+            "{ph}"
+        );
+    }
+
+    /// The orbit-determination card's arcs-fit bars and RMS rows carry the same marks and legend.
+    #[test]
+    fn the_od_card_marks_the_arcs_fit_bars_and_the_rms_rows_too() {
+        let rows = od_help_rows();
+        let accuracy = od_timing_card(&rows, &pops(&rows));
+        let rms = od_timing_card(&rows, &pops(&rows));
+        let fit = |slug: &str, label: &str| FitRow {
+            slug: slug.into(),
+            label: label.into(),
+            fit: 3,
+            not_converged: 0,
+            not_attempted: 0,
+            total: 3,
+            needed_help: tool_needed_help(slug),
+        };
+        let c = OdCard {
+            anchor: "s08b".into(),
+            subtitle: "x".into(),
+            total_objects: 3,
+            total_arcs: 3,
+            radar_arcs: 0,
+            accuracy,
+            fits: vec![
+                fit("empyrean", "empyrean"),
+                fit("grss", "GRSS"),
+                fit("orbfit", "OrbFit"),
+                fit("findorb", "find_orb"),
+            ],
+            rms,
+        };
+        let html = od_card_html(&c);
+        assert_eq!(html.matches("vr-bar help").count(), 2, "{html}");
+        assert_eq!(
+            html.matches("class=\"vq-helptag\">needed help to start")
+                .count(),
+            2
+        );
+        assert!(
+            html.matches("class=\"vq-help-legend\"").count() >= 3,
+            "accuracy, arcs fit, RMS"
         );
     }
 

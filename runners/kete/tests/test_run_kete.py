@@ -150,7 +150,10 @@ def test_kete_runs_sixteen_masses_and_names_iris_unsupported(runner, tmp_path):
     native = plain["kete_native"]
     assert all(abs(x) < 10 for x in native["pos"]), plain
     # labelled as kete holds it; no converted position and no comparison is written
-    assert native["frame"] in ("icrf", "ecliptic_j2000") and native["origin"] == "ssb"
+    # kete 3.3.0's `propagate_n_body` returns the ecliptic frame whatever frame the state went in
+    # in (measured: see test_kete_n_body_returns_the_ecliptic_frame_whatever_it_is_given), and the
+    # contract (`adapter.rs`, Kete) declares exactly that: one frame, never either.
+    assert native["frame"] == "ecliptic_j2000" and native["origin"] == "ssb"
     assert native["time_scale"] == "tdb" and native["distance_unit"] == "au"
     assert not any(k in plain for k in ("kete_pos_au", "kete_vs_horizons_km"))
     assert "kete_unsupported" not in plain
@@ -319,7 +322,7 @@ def test_kete_is_fitted_where_it_converges_and_never_asked_for_the_catalog_epoch
     monkeypatch.setattr(runner.ades_psv, "parse_psv", lambda t: [])
     monkeypatch.setattr(runner.ades_psv, "to_observations", lambda r, d: Ing())
     row = {"object": "Bennu", "t_mjd_tdb": 60000.0, "epoch_mjd_tdb": 55562.0,
-           "test_type": "orbit_determination"}
+           "test_type": "orbit_determination", "od_estimate_terms": []}
     out = runner._od_with_kete(row, tmp_path, object())
     assert "kete_od_error" not in out, out
     assert seen["fit_start"] is iod_state
@@ -343,3 +346,47 @@ def test_kete_writes_no_covariance_as_its_contract_declares(runner, tmp_path, mo
     out = runner._fitted_state(R())
     assert out["kete_od_fit_pos_au"] == [1.0, 0.0, 0.0]
     assert "kete_od_fit_cov" not in out
+
+
+def _kete_or_skip():
+    kete = pytest.importorskip("kete", reason="the kete venv")
+    return kete
+
+
+def test_kete_n_body_returns_the_ecliptic_frame_whatever_it_is_given(runner):
+    """Measured on kete 3.3.0 with one offline propagation per input frame and centre (no network,
+    no data folder): `propagate_n_body` returns the ECLIPTIC frame, about the centre it was given,
+    whether the state went in equatorial or ecliptic; `propagate_two_body` returns the input
+    frame. The runner builds an equatorial input about the barycentre and labels what the State
+    says, so the label is `ecliptic_j2000`/`ssb`, which is the contract's. The number is checked
+    to be the ecliptic rotation, not an equatorial vector with another label: it agrees with the
+    two-body result rotated to the ecliptic to far better than the offset a mislabel would give."""
+    kete = _kete_or_skip()
+    for frame in (kete.Frames.Equatorial, kete.Frames.Ecliptic):
+        st = kete.State(
+            desig="t", jd=2460000.5, pos=kete.Vector([1.0, 0.2, 0.1], frame),
+            vel=kete.Vector([-0.005, 0.015, 0.002], frame), frame=frame, center_id=0,
+        )
+        out = kete.propagate_n_body([st], 2460030.5)[0]
+        assert runner._frame_name(out.frame) == "ecliptic", frame
+        two = kete.propagate_two_body([st], 2460030.5)[0]
+        assert runner._frame_name(two.frame) == runner._frame_name(frame)
+        rotated = two.as_ecliptic
+        d = sum((out.pos[i] - rotated.pos[i]) ** 2 for i in range(3)) ** 0.5
+        assert d < 1e-4, (frame, d)  # perturbations: 2e-6 au measured; a mislabel would be ~0.4
+        native = runner._native_state(out)
+        assert (native["frame"], native["origin"]) == ("ecliptic_j2000", "ssb")
+
+
+def test_the_od_model_frees_the_named_a_terms_and_holds_the_rest_out(runner):
+    """kete is told the NAMES JPL estimated: those of A1-A3 are free (NaN), the others held at
+    zero, no JPL value anywhere; DT, AMRAT and RHO are not estimable and are not used."""
+    kete = _kete_or_skip()
+    runner.kete = kete
+    assert runner._od_nongrav_model([]) is None
+    assert runner._od_nongrav_model(["DT", "AMRAT", "RHO"]) is None
+    m = runner._od_nongrav_model(["A1", "A2", "DT"])
+    assert list(m.free_parameters) == ["a1", "a2"]
+    m3 = runner._od_nongrav_model(["A1", "A2", "A3"])
+    assert list(m3.free_parameters) == ["a1", "a2", "a3"]
+    assert isinstance(m, kete.propagation.NonGravModel)

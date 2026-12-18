@@ -9,6 +9,10 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# Read-only for every job: nothing here pushes, publishes or mints a token.
+permissions:
+  contents: read
+
 jobs:
   # ── Build & Lint ────────────────────────────────────────────────
   # The harness and the rust runner consume only published crates
@@ -49,10 +53,19 @@ jobs:
       # the condition is false forever, and the run reports success with the gate
       # never having executed. actionlint catches exactly that, plus undefined
       # matrix/output references. Cheap, and nothing else here can see it.
-      - name: Install actionlint
+      # Pinned by version AND sha256: the installer script on `main` and a moving release were the
+      # two things this job executed unverified (review E14).
+      - name: Install actionlint (pinned, checksummed)
+        env:
+          ACTIONLINT_VERSION: "1.7.7"
+          ACTIONLINT_SHA256: "023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757"
         run: |
-          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
-          echo "$PWD" >> "$GITHUB_PATH"
+          tarball="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$tarball" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${tarball}"
+          echo "${ACTIONLINT_SHA256}  $RUNNER_TEMP/$tarball" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/actionlint-bin"
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP/actionlint-bin" actionlint
+          echo "$RUNNER_TEMP/actionlint-bin" >> "$GITHUB_PATH"
       - name: Lint (workflows)
         run: make lint-workflows
 
@@ -96,6 +109,9 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           rustflags: ""
+          cache-workspaces: |
+            .
+            runners/rust
 
       # The harness tests read the OD fixture set (catalog.rs pins
       # RADAR_FIXTURE_OBJECTS against the files on disk), which is not in git:
@@ -134,4 +150,12 @@ jobs:
           key: inputs-${{ steps.inputs-id.outputs.id }}
 
       - name: Unit tests (no kernel set; the kernel-tests feature runs in validation prep)
+        run: cargo test --verbose
+
+      # The rust runner's own tests, which no job ran (review E6): every one that needs no kernel set
+      # (45 unit tests). The 31 unit tests and tests/radar_regression.rs that build an engine context
+      # sit behind the runner's `kernel-tests` feature and run in validation prep, which already holds
+      # the kernels.
+      - name: Unit tests (rust runner, no kernel set)
+        working-directory: runners/rust
         run: cargo test --verbose

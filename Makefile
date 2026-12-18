@@ -64,6 +64,28 @@ PREBUILT_VERIFY := python3 $(ROOT)/scripts/prebuilt.py verify --manifest $(PREBU
 
 OBJECTS ?=
 TIERS ?= standard
+HEAVY_MIN_S ?=
+# Make imports every environment variable and every command-line assignment as a RECURSIVE
+# variable: a `$(shell ...)` inside OBJECTS or HEAVY_MIN_S would run the first time any rule
+# expands it, as the user of whoever dispatched the run (prep and reduce hold a token), and a
+# `"` would close the quoting of `--only "$$OBJECTS"`. So each input is read once with
+# $(value ...), which does not expand it, and stored FLAT: from here on its text is data.
+# Recipes then pass it to the shell by NAME ("$$OBJECTS"), exported below, never by pasting
+# its text into the command line. scripts/tests/test_makefile_injection.py proves a
+# `$(shell touch ...)` value is not run and a `"` does not break out.
+override OBJECTS := $(value OBJECTS)
+override TIERS := $(value TIERS)
+override HEAVY_MIN_S := $(value HEAVY_MIN_S)
+override EXTERNAL_TOOLS := $(value EXTERNAL_TOOLS)
+override EXTERNAL_LEG_TARGET_MIN := $(value EXTERNAL_LEG_TARGET_MIN)
+override CHANNEL_LEG_BUDGET := $(value CHANNEL_LEG_BUDGET)
+override REFERENCE_LEG_BUDGET := $(value REFERENCE_LEG_BUDGET)
+# The date a superseding report is corrected (validate_dispatch.py wrote it, YYYY-MM-DD) and the
+# file holding its errata; empty for every ordinary render.
+CORRECTION_DATE ?=
+override CORRECTION_DATE := $(value CORRECTION_DATE)
+ERRATA_FILE = $(RESULTS_DIR)/errata.txt
+export CORRECTION_DATE OBJECTS TIERS HEAVY_MIN_S EXTERNAL_TOOLS EXTERNAL_LEG_TARGET_MIN CHANNEL_LEG_BUDGET REFERENCE_LEG_BUDGET
 # Matrix-CI plumbing. When PLAN_PREBUILT=1 the plan is assumed to have been
 # produced by an upstream `prep` job and dropped into $(RESULTS_DIR) as an
 # artifact, so the plan target only asserts its presence instead of rebuilding
@@ -146,7 +168,7 @@ OORB_DISABLED_REASON := $(if $(WITH_OORB),,skipped by WITH_OORB=)
 DYLD := DYLD_LIBRARY_PATH="$(EMPYREAN_ROOT)/target/release"
 
 # CLI args
-ONLY_FLAG := $(if $(OBJECTS),--only "$(OBJECTS)",)
+ONLY_FLAG := $(if $(OBJECTS),--only "$$OBJECTS",)
 
 # Output JSONs
 #
@@ -177,14 +199,12 @@ LEG_MATRIX := $(RESULTS_DIR)/leg-matrix.json
 COSTS := $(ROOT)/fixtures/costs.json
 # Total channel legs over python / c / cli / core: what is left of the
 # account's 60 concurrent jobs after the external legs and a reserve.
-CHANNEL_LEG_BUDGET ?= 50
 SCHEDULED_CHANNELS := python,c,cli,core
 # A row whose single timing run costs this many seconds or more fans its timing
 # repetitions out to distinct legs (the cost table marks the rows, today the
 # one 42-minute 2020 CD3 propagation; this lowers the bar so a cheap row fans
 # out in a rehearsal). Empty = the cost table's own marks only.
-HEAVY_MIN_S ?=
-HEAVY_FLAG := $(if $(HEAVY_MIN_S),--heavy-min-s $(HEAVY_MIN_S),)
+HEAVY_FLAG := $(if $(HEAVY_MIN_S),--heavy-min-s "$$HEAVY_MIN_S",)
 channel_plan = $(if $(LEG),$(RESULTS_DIR)/validation_plan.leg-$(1).json,$(PLAN))
 # The side file of a leg's per-row timing repetition overrides: a replica leg of
 # the heavy row runs it once. Never a plan key, which would flow into outputs.
@@ -195,13 +215,16 @@ RUST := $(RESULTS_DIR)/validation_rust.json
 # The rust reference's dropped-row files, from which the report names the rows with no JPL
 # reference (Horizons has no ephemeris at that horizon). Every one is REQUIRED: a reduce of a
 # prebuilt plan reads the two lists assemble-final ships (light and heavy legs); a local run reads
-# the runner's own `<output>.dropped.json`. A missing file fails the report by name, so a row can
-# never drop off the page unnamed. Reasons other than `no JPL reference: ` are the engine's own
+# the file the propagation and ephemeris runner (`validate run --output $(RUST_PROPEPH)`) writes
+# beside its output, `$(RUST_PROPEPH).dropped.json`: `validate od` writes no dropped-row file
+# (an orbit-determination row is never dropped for want of a reference), and `$(RUST)` is only the
+# merge of the two outputs, so `$(RUST).dropped.json` never exists. A missing file fails the report
+# by name, so a row can never drop off the page unnamed. Reasons other than `no JPL reference: ` are the engine's own
 # refusals and are not read.
 ifeq ($(PLAN_PREBUILT),1)
 NO_REFERENCE_DROPPED = $(RESULTS_DIR)/validation_rust_dropped.json,$(RESULTS_DIR)/validation_rust_heavy_dropped.json
 else
-NO_REFERENCE_DROPPED = $(RUST).dropped.json
+NO_REFERENCE_DROPPED = $(RUST_PROPEPH).dropped.json
 endif
 PYTHON := $(RESULTS_DIR)/validation_python.json
 C_OUT := $(RESULTS_DIR)/validation_c.json
@@ -591,7 +614,7 @@ run-rust: $(RUST)
 $(RUST_PROPEPH): $(RUST_BIN) | check-data-dir
 	@echo "──── Rust channel: prop + ephemeris ────────────────────"
 	@mkdir -p $(RESULTS_DIR)
-	@$(DYLD) $(RUST_BIN) run $(ONLY_FLAG) --tiers $(TIERS) \
+	@$(DYLD) $(RUST_BIN) run $(ONLY_FLAG) --tiers "$$TIERS" \
 	    --data-dir $(DATA_DIR) --cache-dir $(CACHE_DIR) \
 	    --output $(RUST_PROPEPH)
 
@@ -653,6 +676,7 @@ walk-report: $(EMP_VAL_BIN)
 	    --summary $(SUMMARY) \
 	    --od-compare $(CATALOG_OD_COMPARE) \
 	    --sbdb-dir $(CACHE_DIR)/sbdb \
+	    --dropped $(NO_REFERENCE_DROPPED) \
 	    --predict-agg $(WALK_AGG)
 
 # ── Synthetic (perfect-model) lane of the covariance-realism family ──────
@@ -723,7 +747,7 @@ synth-score:
 
 $(RUST_OD): $(RUST_BIN) | fixtures check-data-dir
 	@echo "──── Rust channel: orbit determination ─────────────────"
-	@$(DYLD) $(RUST_BIN) od $(ONLY_FLAG) --tier $(TIERS) \
+	@$(DYLD) $(RUST_BIN) od $(ONLY_FLAG) --tier "$$TIERS" \
 	    --data-dir $(DATA_DIR) --cache-dir $(CACHE_DIR) \
 	    --fixtures-dir $(FIXTURES_PSV) \
 	    --output $(RUST_OD)
@@ -770,7 +794,7 @@ endif
 SHARD_DIR := $(RESULTS_DIR)/shards
 
 # Same filters as ONLY_FLAG, for the catalog enumeration that drives the matrix.
-LIST_ONLY_FLAG := $(if $(OBJECTS),--only "$(OBJECTS)",)
+LIST_ONLY_FLAG := $(if $(OBJECTS),--only "$$OBJECTS",)
 
 # Emit the CI matrix: one entry per object, each with its catalog name and a
 # filesystem-safe slug. `list-objects` shares its filter resolution with
@@ -805,7 +829,6 @@ print(f'Wrote {len(d)} objects to $(OBJECTS_JSON)')"
 REFERENCE_CANDIDATES := $(RESULTS_DIR)/reference-candidates.json
 REFERENCE_SCHEDULE := $(RESULTS_DIR)/reference-schedule.json
 REFERENCE_LEG_MATRIX := $(RESULTS_DIR)/reference-leg-matrix.json
-REFERENCE_LEG_BUDGET ?= 16
 # The heavy propagation rows (the cost table marks them; HEAVY_MIN_S adds any
 # row whose single timing run costs that much in any channel) are DECOUPLED:
 # they run on legs of their own from prep, in parallel with the light reference
@@ -831,7 +854,7 @@ PLAN_FINAL := $(RESULTS_DIR)/validation_plan.final.json
 .PHONY: list-reference-rows schedule-reference
 list-reference-rows: $(RUST_BIN) check-data-dir
 	@mkdir -p $(RESULTS_DIR)
-	@$(DYLD) $(RUST_BIN) run --list-rows $(ONLY_FLAG) --tiers $(TIERS) \
+	@$(DYLD) $(RUST_BIN) run --list-rows $(ONLY_FLAG) --tiers "$$TIERS" \
 	    --data-dir $(DATA_DIR) --cache-dir $(CACHE_DIR) > $(REFERENCE_CANDIDATES)
 	@python3 -c "import json,sys; d=json.load(open('$(REFERENCE_CANDIDATES)')); \
 sys.exit('ERROR: $(REFERENCE_CANDIDATES) is empty: no candidate rows.') if not d else None; \
@@ -846,14 +869,14 @@ schedule-reference: $(OBJECTS_JSON) list-reference-rows
 	@python3 $(ROOT)/scripts/schedule.py heavy --candidates $(REFERENCE_CANDIDATES) --costs $(COSTS) \
 	    --channels $(SCHEDULED_CHANNELS) $(HEAVY_FLAG) --out $(HEAVY) --select-out $(HEAVY_SELECT)
 	@if [ "$$(python3 -c "import json;print(len(json.load(open('$(HEAVY_SELECT)'))))")" != "0" ]; then \
-	    $(DYLD) $(RUST_BIN) run --select $(HEAVY_SELECT) --emit-plan-rows $(ONLY_FLAG) --tiers $(TIERS) \
+	    $(DYLD) $(RUST_BIN) run --select $(HEAVY_SELECT) --emit-plan-rows $(ONLY_FLAG) --tiers "$$TIERS" \
 	        --data-dir $(DATA_DIR) --cache-dir $(CACHE_DIR) --output $(HEAVY_PLAN) || exit 1; \
 	else \
 	    echo "[]" > $(HEAVY_PLAN); echo "[]" > $(HEAVY_PLAN).dropped.json; \
 	fi
 	@echo "──── Schedule: pack the reference into cost-balanced legs ───"
 	@python3 $(ROOT)/scripts/schedule.py pack-reference --candidates $(REFERENCE_CANDIDATES) \
-	    --objects $(OBJECTS_JSON) --costs $(COSTS) --legs $(REFERENCE_LEG_BUDGET) $(HEAVY_FLAG) \
+	    --objects $(OBJECTS_JSON) --costs $(COSTS) --legs "$$REFERENCE_LEG_BUDGET" $(HEAVY_FLAG) \
 	    --heavy $(HEAVY) --heavy-out $(REFERENCE_HEAVY_SCHEDULE) --heavy-matrix $(REFERENCE_HEAVY_LEG_MATRIX) \
 	    --out $(REFERENCE_SCHEDULE) --matrix $(REFERENCE_LEG_MATRIX)
 	@echo "──── Schedule: the heavy rows' channel replicas ────────"
@@ -877,7 +900,7 @@ shard-reference: $(RUST_BIN) $(EMP_VAL_BIN) | fixtures check-data-dir
 	@if [ -s $(SHARD_DIR)/$(LEG)/leg.rows.json ]; then \
 	    echo "──── Reference leg $(LEG) [prop + ephemeris rows] ────────"; \
 	    $(DYLD) $(RUST_BIN) run --select $(SHARD_DIR)/$(LEG)/leg.rows.json \
-	        --reps-override $(SHARD_DIR)/$(LEG)/leg.reps.json $(ONLY_FLAG) --tiers $(TIERS) \
+	        --reps-override $(SHARD_DIR)/$(LEG)/leg.reps.json $(ONLY_FLAG) --tiers "$$TIERS" \
 	        --data-dir $(DATA_DIR) --cache-dir $(CACHE_DIR) \
 	        --output $(SHARD_DIR)/$(LEG)/validation_rust_propeph.json || exit 1; \
 	else \
@@ -887,7 +910,7 @@ shard-reference: $(RUST_BIN) $(EMP_VAL_BIN) | fixtures check-data-dir
 	fi
 	@if [ -s $(SHARD_DIR)/$(LEG)/leg.objects ]; then \
 	    echo "──── Reference leg $(LEG) [orbit determination: $$(cat $(SHARD_DIR)/$(LEG)/leg.objects)] ──"; \
-	    $(DYLD) $(RUST_BIN) od --only "$$(cat $(SHARD_DIR)/$(LEG)/leg.objects)" --tier $(TIERS) \
+	    $(DYLD) $(RUST_BIN) od --only "$$(cat $(SHARD_DIR)/$(LEG)/leg.objects)" --tier "$$TIERS" \
 	        --data-dir $(DATA_DIR) --cache-dir $(CACHE_DIR) \
 	        --fixtures-dir $(FIXTURES_PSV) \
 	        --output $(SHARD_DIR)/$(LEG)/validation_rust_od.json || exit 1; \
@@ -931,7 +954,7 @@ assemble-final:
 	@python3 $(ROOT)/scripts/assemble-reference.py $(ASSEMBLE_LEGS) \
 	    --heavy-schedule $(REFERENCE_HEAVY_SCHEDULE)
 	@$(EMP_VAL_BIN) strip-plan --input $(RUST) --output $(PLAN_FINAL) \
-	    --tool-inputs-output $(RESULTS_DIR)/validation_tool_inputs.final.json
+	    --tool-inputs-output $(RESULTS_DIR)/validation_tool_inputs.final.json --sbdb-dir $(CACHE_DIR)/sbdb
 	@cmp -s $(TOOL_INPUTS) $(RESULTS_DIR)/validation_tool_inputs.final.json || { \
 	    echo "ERROR: the tool inputs prepared from the final reference differ from the published sidecar ($(TOOL_INPUTS)):"; \
 	    echo "       the legs ran on inputs that do not match the reference they are compared with."; exit 1; }
@@ -957,7 +980,7 @@ mint-inputs: $(EMP_VAL_BIN) | fixtures
 	@echo "──── Mint (local, query-only): plan fetches JPL/MPC into $(MINT_DIR)/tree ──"
 	@rm -rf $(MINT_DIR)
 	@mkdir -p $(MINT_DIR)/tree
-	@$(DYLD) $(EMP_VAL_BIN) plan $(ONLY_FLAG) --tiers $(TIERS) \
+	@$(DYLD) $(EMP_VAL_BIN) plan $(ONLY_FLAG) --tiers "$$TIERS" \
 	    --cache-dir $(MINT_DIR)/tree --output $(MINT_DIR)/plan-from-scratch.json
 	@mkdir -p $(MINT_DIR)/tree/psv $(MINT_DIR)/tree/psv-radar
 	@cp $(FIXTURES_PSV)/*.psv $(MINT_DIR)/tree/psv/
@@ -1081,7 +1104,7 @@ $(PLAN):
 else
 $(PLAN): $(RUST) $(EMP_VAL_BIN)
 	@echo "──── Plan: strip rust unified down to the plan contract ────"
-	@$(EMP_VAL_BIN) strip-plan --input $(RUST) --output $(PLAN) --tool-inputs-output $(TOOL_INPUTS)
+	@$(EMP_VAL_BIN) strip-plan --input $(RUST) --output $(PLAN) --tool-inputs-output $(TOOL_INPUTS) --sbdb-dir $(CACHE_DIR)/sbdb
 endif
 ifeq ($(PLAN_PREBUILT),1)
 # A prebuilt plan artifact stages the sidecar beside the plan: its absence is an error.
@@ -1091,7 +1114,7 @@ else
 # Regenerated from the plan's reference with the plan, so a stale sidecar never outlives its plan.
 $(TOOL_INPUTS): $(RUST) $(EMP_VAL_BIN)
 	@echo "──── Tool inputs: prepare each tool's input from the catalog state ────"
-	@$(EMP_VAL_BIN) strip-plan --input $(RUST) --output $(PLAN) --tool-inputs-output $(TOOL_INPUTS)
+	@$(EMP_VAL_BIN) strip-plan --input $(RUST) --output $(PLAN) --tool-inputs-output $(TOOL_INPUTS) --sbdb-dir $(CACHE_DIR)/sbdb
 endif
 
 # Phony so the assertion runs on EVERY invocation, not just the one that
@@ -1135,7 +1158,7 @@ $(RESULTS_DIR)/validation_plan.leg-%.json: $(PLAN) check-plan
 schedule: $(PLAN) check-plan
 	@echo "──── Schedule: pack the plan into cost-balanced legs ────"
 	@python3 $(ROOT)/scripts/schedule.py pack --plan $(PLAN) --costs $(COSTS) \
-	    --channels $(SCHEDULED_CHANNELS) --budget $(CHANNEL_LEG_BUDGET) $(HEAVY_FLAG) \
+	    --channels $(SCHEDULED_CHANNELS) --budget "$$CHANNEL_LEG_BUDGET" $(HEAVY_FLAG) \
 	    $(if $(wildcard $(HEAVY)),--heavy $(HEAVY),) \
 	    --out $(SCHEDULE) --matrix $(LEG_MATRIX)
 
@@ -1148,8 +1171,6 @@ schedule: $(PLAN) check-plan
 EXTERNAL_COSTS := $(ROOT)/fixtures/external-costs.json
 EXTERNAL_SCHEDULE ?= $(RESULTS_DIR)/external-schedule.json
 EXTERNAL_LEG_MATRIX := $(RESULTS_DIR)/external-leg-matrix.json
-EXTERNAL_TOOLS ?= assist,findorb,kete,jorbit,layup,orbfit,grss,adam-core,adam-core-rust
-EXTERNAL_LEG_TARGET_MIN ?=
 # One external leg's id in $(EXTERNAL_SCHEDULE); empty runs the tool over the
 # whole plan, as before the chunking.
 EXT_LEG ?=
@@ -1157,7 +1178,7 @@ EXT_LEG ?=
 schedule-external: $(PLAN) check-plan
 	@echo "──── Schedule: the external legs ───────────────────────"
 	@python3 $(ROOT)/scripts/schedule.py pack-external --plan $(PLAN) --costs $(EXTERNAL_COSTS) \
-	    --tools $(EXTERNAL_TOOLS) $(if $(EXTERNAL_LEG_TARGET_MIN),--target-leg-min $(EXTERNAL_LEG_TARGET_MIN),) \
+	    --tools "$$EXTERNAL_TOOLS" $(if $(EXTERNAL_LEG_TARGET_MIN),--target-leg-min "$$EXTERNAL_LEG_TARGET_MIN",) \
 	    --out $(EXTERNAL_SCHEDULE) --matrix $(EXTERNAL_LEG_MATRIX)
 
 # Rebuild the committed cost table from a named run's results: FROM is a
@@ -1348,7 +1369,7 @@ run-kete: $(KETE_OUT)
 # EXT_LEG runs one object leg of the external schedule (`--only` its objects).
 # No kete row reads another object's rows, so the merged legs are the rows one
 # unchunked run writes.
-$(KETE_OUT): $(PLAN) $(KETE_PY) | check-plan fixtures check-data-dir
+$(KETE_OUT): $(PLAN) $(TOOL_INPUTS) $(KETE_PY) | check-plan fixtures check-data-dir
 	@echo "──── Kete: external all-test-types reference ──────────"
 	@set --; \
 	if [ -n "$(EXT_LEG)" ]; then \
@@ -1357,7 +1378,7 @@ $(KETE_OUT): $(PLAN) $(KETE_PY) | check-plan fixtures check-data-dir
 	    if [ -n "$$only" ]; then echo "  leg $(EXT_LEG): $$only"; set -- --only "$$only"; fi; \
 	fi; \
 	$(KETE_PY) $(EMP_VAL_RUNNERS)/kete/run_kete.py \
-	    --input $(PLAN) --output $(KETE_OUT) \
+	    --input $(PLAN) --tool-inputs $(TOOL_INPUTS) --output $(KETE_OUT) \
 	    --fixtures-dir $(FIXTURES_PSV) --data-dir $(KETE_DATA_DIR) "$$@"
 
 # ── GRSS external comparison — propagation + ephemeris + OD ──
@@ -1394,7 +1415,7 @@ OBS_TIMES := $(RESULTS_DIR)/validation_obs_times.json
 $(OBS_TIMES): $(EMP_VAL_BIN) | fixtures
 	@$(EMP_VAL_BIN) obs-times --fixtures-dir $(FIXTURES_PSV) --fixtures-dir $(FIXTURES_PSV_RADAR) --output $(OBS_TIMES)
 
-$(GRSS_OUT): $(PLAN) $(OBS_TIMES) | check-plan fixtures check-data-dir
+$(GRSS_OUT): $(PLAN) $(TOOL_INPUTS) $(OBS_TIMES) | check-plan fixtures check-data-dir
 	@test -x "$(GRSS_PY)" || { \
 	    echo "ERROR: grss venv not built: $(GRSS_PY)"; \
 	    echo "       Build it with: make setup-grss"; \
@@ -1402,14 +1423,14 @@ $(GRSS_OUT): $(PLAN) $(OBS_TIMES) | check-plan fixtures check-data-dir
 	    exit 1; }
 	@echo "──── GRSS: external prop + eph + OD reference ──────────"
 	@$(GRSS_PY) $(EMP_VAL_RUNNERS)/grss/run_grss.py \
-	    --input $(PLAN) --output $(GRSS_OUT) --obs-times $(OBS_TIMES) \
+	    --input $(PLAN) --tool-inputs $(TOOL_INPUTS) --output $(GRSS_OUT) --obs-times $(OBS_TIMES) \
 	    --fixtures-dir $(FIXTURES_PSV) \
-	    $(if $(OBJECTS),--objects "$(OBJECTS)",)
+	    $(if $(OBJECTS),--objects "$$OBJECTS",)
 	@echo "──── GRSS: radar-augmented OD reference (psv-radar) ────"
 	@$(GRSS_PY) $(EMP_VAL_RUNNERS)/grss/run_grss.py --radar \
-	    --input $(PLAN) --output $(GRSS_RADAR_OUT) --obs-times $(OBS_TIMES) \
+	    --input $(PLAN) --tool-inputs $(TOOL_INPUTS) --output $(GRSS_RADAR_OUT) --obs-times $(OBS_TIMES) \
 	    --fixtures-dir $(FIXTURES_PSV_RADAR) \
-	    $(if $(OBJECTS),--objects "$(OBJECTS)",)
+	    $(if $(OBJECTS),--objects "$$OBJECTS",)
 
 # ── jorbit (opt-in, parallel to kete) ────────────────────────
 # JAX-based propagator + OD (independent — affiliation pending
@@ -1484,7 +1505,7 @@ $(LAYUP_OUT): | fixtures check-data-dir
 	@mkdir -p $(RESULTS_DIR)
 	@$(LAYUP_PY) $(EMP_VAL_RUNNERS)/layup/run_layup.py $(FIXTURES_PSV) \
 	    --ar-data-path "$(LAYUP_DATA)" --output $(LAYUP_OUT) \
-	    $(if $(OBJECTS),--only "$(OBJECTS)",)
+	    $(if $(OBJECTS),--only "$$OBJECTS",)
 
 # ── adam-core (external propagation + ephemeris + OD reference) ─
 # The released adam-core 0.8.0 with adam-assist 0.7.0 (PyPI wheels, own venv).
@@ -1522,7 +1543,7 @@ $(ADAM_CORE_OUT): $(PLAN) $(TOOL_INPUTS) | check-plan fixtures check-data-dir
 	    only="$$(python3 $(ROOT)/scripts/channel-chunks.py external-objects --plan $(PLAN) \
 	        --schedule $(EXTERNAL_SCHEDULE) --tool adam-core --leg "$(EXT_LEG)")" || exit 1; \
 	    if [ -n "$$only" ]; then echo "  leg $(EXT_LEG): $$only"; set -- --objects "$$only"; fi; \
-	elif [ -n "$(OBJECTS)" ]; then set -- --objects "$(OBJECTS)"; fi; \
+	elif [ -n "$$OBJECTS" ]; then set -- --objects "$$OBJECTS"; fi; \
 	$(ADAM_CORE_PY) $(EMP_VAL_RUNNERS)/adam-core/run_adam_core.py \
 	    --input $(PLAN) --tool-inputs $(TOOL_INPUTS) --output $(ADAM_CORE_OUT) \
 	    --fixtures-dir $(FIXTURES_PSV) --data-dir "$(ADAM_CORE_DATA_DIR)" \
@@ -1565,7 +1586,7 @@ $(ADAM_CORE_RUST_OUT): $(PLAN) $(TOOL_INPUTS) | check-plan fixtures check-data-d
 	    only="$$(python3 $(ROOT)/scripts/channel-chunks.py external-objects --plan $(PLAN) \
 	        --schedule $(EXTERNAL_SCHEDULE) --tool adam-core-rust --leg "$(EXT_LEG)")" || exit 1; \
 	    if [ -n "$$only" ]; then echo "  leg $(EXT_LEG): $$only"; set -- --objects "$$only"; fi; \
-	elif [ -n "$(OBJECTS)" ]; then set -- --objects "$(OBJECTS)"; fi; \
+	elif [ -n "$$OBJECTS" ]; then set -- --objects "$$OBJECTS"; fi; \
 	ADAM_CORE_KERNEL_OFFLINE=1 ADAM_CORE_KERNEL_PYTHON= $(ADAM_CORE_RUST_BIN) \
 	    --plan $(PLAN) --tool-inputs $(TOOL_INPUTS) --output $(ADAM_CORE_RUST_OUT) \
 	    --data-dir "$(ADAM_CORE_RUST_DATA_DIR)" --fixtures-dir $(FIXTURES_PSV) \
@@ -1574,14 +1595,27 @@ $(ADAM_CORE_RUST_OUT): $(PLAN) $(TOOL_INPUTS) | check-plan fixtures check-data-d
 
 # A tool's runner unit tests, run with the tool installed (its venv interpreter) and the
 # registered data, where the tool-dependent tests run instead of skipping: a skipped or empty
-# suite is a failure by name. `make test-runner TOOL=<findorb|oorb|orbfit|kete|jorbit|grss|layup|assist>`.
+# suite is a failure by name. `make test-runner TOOL=<findorb|oorb|orbfit|kete|jorbit|grss|layup|assist|adam-core>`.
+# (adam-core was left out of its leg; its suite and grss's offline test need their data folders,
+# which are passed here.)
 test-runner: check-data-dir
 	@test -n "$(TOOL)" || { echo "ERROR: TOOL=<tool> names the runner suite"; exit 1; }
-	@py="$(if $(filter kete,$(TOOL)),$(KETE_PY),$(if $(filter jorbit,$(TOOL)),$(JORBIT_PY),$(if $(filter grss,$(TOOL)),$(GRSS_PY),$(if $(filter layup,$(TOOL)),$(LAYUP_PY),$(ASSIST_PY)))))"; \
+	@py="$(if $(filter kete,$(TOOL)),$(KETE_PY),$(if $(filter jorbit,$(TOOL)),$(JORBIT_PY),$(if $(filter grss,$(TOOL)),$(GRSS_PY),$(if $(filter layup,$(TOOL)),$(LAYUP_PY),$(if $(filter adam-core,$(TOOL)),$(ADAM_CORE_PY),$(ASSIST_PY))))))"; \
 	test -x "$$py" || { echo "ERROR: the $(TOOL) interpreter $$py is not built: make setup-$(TOOL)"; exit 1; }; \
-	out=$$(KETE_DATA_DIR=$(KETE_DATA_DIR) JORBIT_DATA_DIR=$(JORBIT_DATA_DIR) $$py -m pytest -q -rs $(EMP_VAL_RUNNERS)/$(TOOL)/tests 2>&1); rc=$$?; echo "$$out" | tail -15; \
+	out=$$(KETE_DATA_DIR=$(KETE_DATA_DIR) JORBIT_DATA_DIR=$(JORBIT_DATA_DIR) GRSS_DATA_DIR="$(GRSS_DATA_DIR)" ADAM_CORE_DATA_DIR="$(ADAM_CORE_DATA_DIR)" $$py -m pytest -q -rs $(EMP_VAL_RUNNERS)/$(TOOL)/tests 2>&1); rc=$$?; echo "$$out" | tail -15; \
 	test $$rc -eq 0 || exit $$rc; \
 	if echo "$$out" | grep -qE "[0-9]+ skipped"; then echo "ERROR: the $(TOOL) runner suite skipped tests with the tool installed (reasons above)"; exit 1; fi
+
+# A channel runner's own unit tests (python, c, cli), run in the channel's leg with the wheel
+# installed and the engine library staged: a skipped or empty suite is a failure by name. The
+# suites that need the engine used to run nowhere. `make test-channel-runner CHANNEL=<python|c|cli>`.
+test-channel-runner: check-data-dir
+	@test -n "$(CHANNEL)" || { echo "ERROR: CHANNEL=<python|c|cli> names the runner suite"; exit 1; }
+	@test -d "$(EMPYREAN_RUNNERS)/$(CHANNEL)/tests" || { echo "ERROR: runners/$(CHANNEL) has no tests directory"; exit 1; }
+	@test -x "$(WHEEL_PY)" || { echo "ERROR: the wheel interpreter $(WHEEL_PY) is not built: make build-wheel"; exit 1; }
+	@out=$$(EMPYREAN_LIB="$(ENGINE_LIB)" EMPYREAN_ROOT="$(EMPYREAN_ROOT)" $(DYLD) $(WHEEL_PY) -m pytest -q -rs $(EMPYREAN_RUNNERS)/$(CHANNEL)/tests 2>&1); rc=$$?; echo "$$out" | tail -15; \
+	test $$rc -eq 0 || exit $$rc; \
+	if echo "$$out" | grep -qE "[0-9]+ skipped"; then echo "ERROR: the $(CHANNEL) channel runner suite skipped tests with the engine installed (reasons above)"; exit 1; fi
 
 # ── Merge external + report ────────────────────────────────
 # Channel-agnostic meta operations live in this repo's CLI binary. It
@@ -1715,7 +1749,8 @@ reduce: build-empyrean-validation check-data-dir
 	    --od-compare $(CATALOG_OD_COMPARE) \
 	    --dropped $(NO_REFERENCE_DROPPED) \
 	    $(if $(wildcard $(WALK_AGG)),--predict-agg $(WALK_AGG),) \
-	    $(if $(ARCHIVE_TIMESTAMP),--archive-timestamp $(ARCHIVE_TIMESTAMP),)
+	    $(if $(ARCHIVE_TIMESTAMP),--archive-timestamp $(ARCHIVE_TIMESTAMP),) \
+	    $(if $(CORRECTION_DATE),--correction-date "$$CORRECTION_DATE" --errata-file "$(ERRATA_FILE)",)
 	@echo "Report: $(REPORT)"
 	@echo "Summary: $(SUMMARY)"
 

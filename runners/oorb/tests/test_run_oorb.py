@@ -226,3 +226,13 @@ def test_the_sky_epoch_is_the_one_oorb_printed_not_the_one_asked_for(runner, tmp
     parsed = runner._parse_eph_basic("#Designation Code MJD_UTC/UT1 Delta RA Dec\n" + row + "\n")
     assert parsed["mjd_utc"] == 50086.9992802775
     assert parsed["ra_deg"] == 311.3705902301 and parsed["rho_au"] == 1.9317308754
+
+
+def test_a_row_with_a_non_gravitational_term_is_named_unsupported_never_run(runner):
+    """OpenOrb models gravity only: an A term would run under another force model than JPL's,
+    so the row is named unsupported (never a model note on a number)."""
+    assert runner.has_nongrav({"ic_a2": -2.9e-14})
+    assert runner.has_nongrav({"ic_a1": 1e-9, "ic_a2": 0.0})
+    assert not runner.has_nongrav({"ic_a1": 0.0, "ic_a2": 0.0, "ic_a3": 0.0})
+    assert not runner.has_nongrav({"ic_a1": None})
+    assert runner.NONGRAV_UNSUPPORTED.startswith("force model not supported")

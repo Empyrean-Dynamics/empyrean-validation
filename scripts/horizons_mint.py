@@ -275,6 +275,33 @@ def header_of(result: str) -> str:
     return result.split("$$SOE", 1)[0]
 
 
+# The two interstellar comets Horizons prints under their comet names, not their designations. The
+# table is the same one `target_name_matches` in src/horizons_ref.rs holds, and nowhere else.
+TARGET_NAME_EXCEPTIONS = {"2I": "Borisov", "3I": "ATLAS"}
+
+
+def target_name_matches(command: str, name: str) -> bool:
+    """Whether Horizons' printed `Target body name` is the body the command asked for: a numbered
+    body prints its number first (`99942 Apophis (2004 MN4)`), the Sun `Sun (10)`, and a
+    `DES=<designation>;` command prints the designation inside the name. The mint refuses a response
+    for another body, as the reader (`src/horizons_ref.rs`) does, by the same rule."""
+    c = command.strip().strip("'")
+    if re.fullmatch(r"\d+", c):
+        # A major body or barycentre code prints as `<name> (<code>)`: `Sun (10)`, `Earth (399)`.
+        return name.endswith(f"({c})")
+    m = re.fullmatch(r"(\d+);", c)
+    if m:
+        return name.startswith(m.group(1) + " ")
+    if c.startswith("DES="):
+        des = c[4:].split(";", 1)[0]
+        if not des:
+            return False
+        if des in TARGET_NAME_EXCEPTIONS:
+            return name.startswith(TARGET_NAME_EXCEPTIONS[des])
+        return des in name
+    return False
+
+
 def check_header(kind: str, params: dict[str, str], result: str) -> None:
     """Refuse, by name, a response whose header does not show what the request asked for: the
     reference frame, the time-scale label, the units and formats."""
@@ -286,6 +313,13 @@ def check_header(kind: str, params: dict[str, str], result: str) -> None:
         if re.search(pattern, head) is None:
             raise MintError(f"the response header does not show {label} (expected /{pattern}/)")
 
+    named = re.search(r"^Target body name:[ \t]*(.*?)[ \t]*(?:\{.*)?$", head, flags=re.MULTILINE)
+    if named is None:
+        raise MintError("the response header names no target body")
+    if not target_name_matches(params["COMMAND"], named.group(1)):
+        raise MintError(
+            f"the response is for `{named.group(1)}`, not the body {params['COMMAND']} asked for"
+        )
     if kind == "vectors":
         need("the ICRF reference frame", r"Reference frame\s*:\s*ICRF\b")
         need("the JDTDB time-scale label", r"(?<![A-Za-z])JDTDB(?![A-Za-z])")

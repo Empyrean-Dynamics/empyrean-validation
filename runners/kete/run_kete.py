@@ -92,6 +92,9 @@ from pathlib import Path
 
 import ades_psv
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "toolinputs"))
+import tool_inputs  # noqa: E402
+
 # Bound by _load_kete(): importing kete runs its kernel loader, which downloads
 # whatever its cache lacks, so kete is imported only after the cache is staged.
 kete = None
@@ -471,6 +474,24 @@ def _od_failure(row: dict, msg: str, extra: dict | None = None) -> dict:
     return {**(extra or {}), "kete_od_error": msg}
 
 
+def _od_nongrav_model(terms):
+    """The NonGravModel an orbit-determination fit is told: the A terms among the NAMES JPL
+    estimated are FREE (NaN: kete fits them from zero), every other A term is held at 0.0, with
+    kete's own default g(r) law (`new_comet`'s defaults, the Marsden water-sublimation
+    constants). `None` (gravity-only) when none of A1-A3 is named. DT, AMRAT and RHO cannot be
+    estimated by kete (its NonGravModel frees only the A terms) and are not used. No JPL value
+    is in the model."""
+    free = {name: name in terms for name in ("A1", "A2", "A3")}
+    if not any(free.values()):
+        return None
+    nan = math.nan
+    return kete.propagation.NonGravModel.new_comet(
+        a1=nan if free["A1"] else 0.0,
+        a2=nan if free["A2"] else 0.0,
+        a3=nan if free["A3"] else 0.0,
+    )
+
+
 def _od_with_kete(row: dict, fixtures_dir: Path, debias) -> dict | None:
     if not _HAVE_KETE:
         return None
@@ -497,11 +518,25 @@ def _od_with_kete(row: dict, fixtures_dir: Path, debias) -> dict | None:
             f"PSV rows not ingested: {dict(ing.dropped)}",
             file=sys.stderr,
         )
-    # The fit uses the force model the propagation arm uses for this object.
-    prop_opts = _kete_prop_opts(row)
+    # The fit is told nothing of JPL's answer: no state, no non-gravitational value. It is told
+    # the NAMES of the terms JPL estimated for the object (the tool-inputs sidecar, attached as
+    # `od_estimate_terms`), and kete estimates those of A1, A2, A3 itself: a NaN in the
+    # NonGravModel frees the term, a 0.0 holds it out. kete cannot estimate DT, AMRAT or RHO (its
+    # NonGravModel frees only the A terms), so those names are not used. With no name of A1-A3
+    # the fit is gravity-only. The g(r) law is kete's own default (the Marsden water-sublimation
+    # constants, `new_comet`'s defaults); the sixteen asteroid masses are the force model. A row
+    # with no estimate record is refused by name, never run gravity-only by default.
+    terms = row.get("od_estimate_terms")
+    if terms is None:
+        return _od_failure(
+            row,
+            "the plan row carries no od_estimate_terms: run with --tool-inputs "
+            "(strip-plan writes the NAMES JPL estimated, beside the plan)",
+        )
     fit_opts: dict = {"include_asteroids": True}
-    if "non_gravs" in prop_opts:
-        fit_opts["non_grav"] = prop_opts["non_gravs"][0]
+    model = _od_nongrav_model(terms)
+    if model is not None:
+        fit_opts["non_grav"] = model
     target_jd = row["t_mjd_tdb"] + 2_400_000.5
     try:
         iod = kete.orbit_fitting.initial_orbit_determination(ing.observations)
@@ -511,7 +546,11 @@ def _od_with_kete(row: dict, fixtures_dir: Path, debias) -> dict | None:
         # epoch made Bennu stop converging, so its fit is carried to the catalog epoch by the
         # harness instead (the comparison's carried-fit treatment).
         result = kete.orbit_fitting.fit_orbit(iod[0][1], ing.observations, **fit_opts)
-        at_epoch = kete.propagate_n_body([result.state], target_jd, **prop_opts)[0]
+        carry: dict = {"include_asteroids": True, "suppress_errors": False}
+        fitted_model = getattr(result, "non_grav", None)
+        if fitted_model is not None:
+            carry["non_gravs"] = [fitted_model]
+        at_epoch = kete.propagate_n_body([result.state], target_jd, **carry)[0]
     except Exception as e:  # noqa: BLE001  (any cause becomes the row's kete_od_error)
         return _od_failure(row, f"{type(e).__name__}: {e}", counts)
     ms = (time.perf_counter() - t0) * 1000.0
@@ -628,6 +667,14 @@ def main() -> int:
         "and the EFCC18 bias.dat OD debiases with",
     )
     p.add_argument(
+        "--tool-inputs",
+        type=Path,
+        default=None,
+        help="the tool-inputs sidecar strip-plan writes beside the plan: the NAMES of the "
+        "non-gravitational terms JPL estimated per object (no JPL value), which the fit "
+        "is told to estimate",
+    )
+    p.add_argument(
         "--only",
         help="comma-separated objects: replay only their rows (one object leg of "
         "the external schedule). No kete result depends on another object's rows, "
@@ -639,6 +686,8 @@ def main() -> int:
     if not plan:
         print("input plan empty", file=sys.stderr)
         return 1
+    if args.tool_inputs is not None:
+        tool_inputs.attach_od_terms(plan, args.tool_inputs)
     if args.only is not None:
         # Refused before kete is imported: a leg given the wrong objects fails
         # in a second, not after its kernels load.

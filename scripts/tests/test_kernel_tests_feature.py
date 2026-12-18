@@ -12,11 +12,21 @@ import re
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 # Textual signs a test builds an engine context or reads the kernel set directly.
-KERNEL_TOKENS = ("from_data_dir", "offline_context()", "EMPYREAN_DATA_DIR", "offline_ctx()", "ContextEngine(&ctx)")
+KERNEL_TOKENS = (
+    "from_data_dir",
+    "offline_context()",
+    "EMPYREAN_DATA_DIR",
+    "offline_ctx()",
+    "ContextEngine(&ctx)",
+    # the rust runner's test helpers that build the context or load an object through it
+    "test_ctx()",
+    "snapshot_data(",
+)
 
 
 def rust_files():
-    return sorted(p for d in ("src", "tests") for p in (ROOT / d).rglob("*.rs"))
+    """The harness and the rust runner (whose 31 context-building tests no job ran, review E6)."""
+    return sorted(p for d in ("src", "tests", "runners/rust/src", "runners/rust/tests") for p in (ROOT / d).rglob("*.rs"))
 
 
 def blank_strings(text):
@@ -105,6 +115,8 @@ def attr_block(text, pos):
 def gated(text, pos):
     """Whether the item at `pos` carries cfg(feature = "kernel-tests") directly or through an
     enclosing `mod` that does."""
+    if '#![cfg(feature = "kernel-tests")]' in text:
+        return True  # the whole file (an integration test crate)
     if 'feature = "kernel-tests"' in attr_block(text, pos):
         return True
     for s, e in spans(text, r"\bmod\s+\w+\s*"):
@@ -151,3 +163,17 @@ def test_no_test_is_ignored_or_skipped():
 def test_the_feature_exists_and_needs_only_the_distribution_feature():
     cargo = (ROOT / "Cargo.toml").read_text()
     assert re.search(r'^kernel-tests\s*=\s*\["distribution"\]', cargo, re.M)
+
+
+def test_the_rust_runner_has_the_feature_and_its_tests_run_in_a_job():
+    cargo = (ROOT / "runners" / "rust" / "Cargo.toml").read_text()
+    assert re.search(r"^kernel-tests\s*=\s*\[\]", cargo, re.M)
+    rust_yml = (ROOT / ".github" / "workflows" / "rust.yml").read_text()
+    after = rust_yml.split("Unit tests (rust runner, no kernel set)", 1)[1].split("\n      - name:", 1)[0]
+    assert "working-directory: runners/rust" in after and "cargo test" in after and "kernel-tests" not in after
+    prep = (ROOT / ".github" / "workflows" / "validation.yml").read_text().split("\n  prep:\n", 1)[1].split("\n  reference:\n", 1)[0]
+    step = prep.split("Kernel tests (rust runner", 1)[1].split("\n      - name:", 1)[0]
+    assert "working-directory: empyrean-validation/runners/rust" in step
+    assert "cargo test --features kernel-tests" in step and 'EMPYREAN_OFFLINE: "1"' in step
+    # No new token: the step sits inside prep's existing grant and mints nothing.
+    assert "id-token" not in step and "google-github-actions/auth" not in step

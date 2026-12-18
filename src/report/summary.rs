@@ -51,6 +51,9 @@ pub struct SummaryData {
 pub struct RunInfo {
     /// The date this run's report was corrected after publication, if it was.
     pub correction_date: Option<String>,
+    /// The owner's errata text of a superseding page, shown with the correction line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub errata: Option<String>,
     pub product: String,
     pub empyrean_version: String,
     /// The archive timestamp the publish step minted, `None` for a render that is
@@ -167,7 +170,9 @@ pub struct UncertaintyCard {
     pub n_objects: usize,
     pub n_radar_excluded: usize,
     pub within_1: FractionStat,
-    pub within_3: FractionStat,
+    /// Fits within the chi-square 99.73% bound (σ_eq at most 1.83 for k = 6): what "within 3σ"
+    /// means for a 6-dimensional distance, never σ_eq at most 3.
+    pub within_bound: FractionStat,
     pub median: MedianStat,
 }
 
@@ -260,8 +265,13 @@ pub struct RunFacts<'a> {
     pub run_date: &'a str,
     /// The date of a correction to the published report, `None` for a first render.
     pub correction_date: Option<&'a str>,
+    /// The errata text a superseding page carries, `None` for any other render.
+    pub errata: Option<&'a str>,
     /// Rows no tool ran because JPL Horizons has no ephemeris there (named on the cards).
     pub no_reference: &'a [crate::schema::NoReferenceRow],
+    /// Rows the reference engine refused: empyrean's own failures, named on the cards and counted
+    /// against empyrean's coverage only.
+    pub engine_refused: &'a [crate::schema::RefusedRow],
 }
 
 /// The registry tools the run carries (JPL excluded): every tool with a row, or
@@ -386,12 +396,20 @@ fn uncertainty_card(
         subtitle: format!("σ_eq vs JPL at epoch, {} optical-only objects", c.n_finite),
         n_objects: c.n_finite,
         n_radar_excluded: c.n_radar_excl_objs,
-        within_1: frac(c.le1, COV_EXPECTED_LE1, 57.7),
-        within_3: frac(c.le3, COV_EXPECTED_LE3, 100.0),
+        within_1: frac(
+            c.le1,
+            &cov_expected_le1(),
+            100.0 * crate::chi2::expected_fraction_within(1.0, 6),
+        ),
+        within_bound: frac(
+            c.within_bound,
+            &cov_expected_within_bound(),
+            100.0 * crate::chi2::THREE_SIGMA_PROBABILITY,
+        ),
         median: MedianStat {
             observed,
             observed_text: format!("{:.2}", c.med),
-            expected_text: COV_EXPECTED_MEDIAN.to_string(),
+            expected_text: cov_expected_median(),
         },
     }
 }
@@ -788,7 +806,8 @@ pub fn build_summary(
     facts: &RunFacts<'_>,
 ) -> SummaryData {
     let od = od_panel_set(results, orbit_comparisons);
-    let tool_cards = super::cards::build_cards(results, &od, facts.no_reference);
+    let tool_cards =
+        super::cards::build_cards(results, &od, facts.no_reference, facts.engine_refused);
     let cards = Cards {
         propagation: tool_cards.propagation,
         ephemeris: tool_cards.ephemeris,
@@ -813,6 +832,7 @@ pub fn build_summary(
         schema: SUMMARY_SCHEMA,
         run: RunInfo {
             correction_date: facts.correction_date.map(str::to_string),
+            errata: facts.errata.map(str::to_string),
             product: "empyrean validation report".to_string(),
             empyrean_version: EMPYREAN_VERSION.to_string(),
             run_id: archive_timestamp.map(str::to_string),
@@ -1014,7 +1034,14 @@ fn uncertainty_card_html(card: &UncertaintyCard) -> String {
         h.push_str("\">Details</a></footer></article>");
         return h;
     }
-    for (label, f) in [("within 1σ", &card.within_1), ("within 3σ", &card.within_3)] {
+    let bound_label = format!(
+        "within 99.73% bound (σ_eq ≤ {:.2})",
+        crate::chi2::bound_sigma_eq(6)
+    );
+    for (label, f) in [
+        ("within 1σ", &card.within_1),
+        (bound_label.as_str(), &card.within_bound),
+    ] {
         let obs = f.percent.unwrap_or(0.0);
         h.push_str(&format!(
             "<div class=\"vr-row\"><span class=\"vr-t me\">{label}</span><span class=\"vr-barwrap\"><span class=\"vr-bar me\"><i class=\"fit\" style=\"width:{obs:.2}%\"></i></span><span class=\"vr-exp\" style=\"left:{:.2}%\"></span></span><span class=\"vr-v\"><b>{}</b> · {}</span></div>",
@@ -1029,7 +1056,8 @@ fn uncertainty_card_html(card: &UncertaintyCard) -> String {
         esc(&card.median.expected_text)
     ));
     h.push_str(&format!(
-        "</div><footer><span class=\"vr-key\"><span><i class=\"kb\"></i>observed</span><span><i class=\"ke\"></i>expected, χ(6)/√6</span></span><a href=\"#{}\">Details</a></footer></article>",
+        "<p class=\"vq-null\">{}</p></div><footer><span class=\"vr-key\"><span><i class=\"kb\"></i>observed</span><span><i class=\"ke\"></i>expected, χ(6)/√6</span></span><a href=\"#{}\">Details</a></footer></article>",
+        esc(COV_INDEPENDENCE_NOTE),
         esc(&card.anchor)
     ));
     h
@@ -1076,13 +1104,24 @@ const CORRECTION_CHANGES: [&str; 6] = [
 
 /// The correction line of a corrected report, in the report's voice, with what
 /// changed behind one disclosure.
-fn correction_html(date: &str) -> String {
+fn correction_html(date: &str, errata: Option<&str>) -> String {
     let items: String = CORRECTION_CHANGES
         .iter()
         .map(|c| format!("<li>{}</li>", esc(c)))
         .collect();
+    // The owner's errata, as typed: one paragraph per line, escaped.
+    let errata_html: String = errata
+        .map(|t| {
+            let paras: String = t
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| format!("<p>{}</p>", esc(l)))
+                .collect();
+            format!("<div class=\"vr-errata\"><b>Errata</b>{paras}</div>")
+        })
+        .unwrap_or_default();
     format!(
-        "<details class=\"vr-correction\"><summary>Corrected {}: comparisons now use the same objects and starting state for every tool, and every fitted orbit is measured against JPL's solution at its own covariance epoch.<i class=\"pm\"></i></summary><ul>{items}</ul></details>",
+        "{errata_html}<details class=\"vr-correction\"><summary>Corrected {}: comparisons now use the same objects and starting state for every tool, and every fitted orbit is measured against JPL's solution at its own covariance epoch.<i class=\"pm\"></i></summary><ul>{items}</ul></details>",
         esc(date)
     )
 }
@@ -1137,7 +1176,7 @@ pub fn layer_html(data: &SummaryData) -> String {
     let mut h = String::new();
     h.push_str("<section class=\"vr-layer\" id=\"vr-summary\"><div class=\"vr-wrap\">");
     if let Some(date) = &run.correction_date {
-        h.push_str(&correction_html(date));
+        h.push_str(&correction_html(date, run.errata.as_deref()));
     }
     h.push_str(&format!(
         "<div class=\"vr-lede\"><h2>How empyrean compares</h2><span class=\"vr-scope\"><b>{}</b> objects · <b>{}</b> populations · <b>{}</b> horizons, {} to {} · {}</span></div>",
@@ -1434,7 +1473,10 @@ mod tests {
                 note: None,
             };
             let mut scores = std::collections::BTreeMap::new();
-            scores.insert("empyrean".to_string(), fv(2.0 + oi as f64, Some(1.0), 6));
+            scores.insert(
+                "empyrean".to_string(),
+                fv(1.0 + 0.5 * oi as f64, Some(1.0), 6),
+            );
             if matches!(*obj, "Apophis" | "Eros" | "Bennu") {
                 scores.insert("findorb".to_string(), fv(5.0 + oi as f64, Some(2.0), 6));
             }
@@ -1530,7 +1572,9 @@ mod tests {
             epoch_mjd_tdb: 61200.0,
             run_date: "2026-11-21",
             correction_date: None,
+            errata: None,
             no_reference: &[],
+            engine_refused: &[],
         }
     }
 
@@ -1775,7 +1819,7 @@ mod tests {
         let u = &d.cards.uncertainty;
         let table = between(&html, "<table class=\"agrid covtab\">", "</table>");
         let cells = |label: &str| -> (String, String) {
-            let open = format!("<td class=\"gtool\">{label}</td><td class=\"r1c\">");
+            let open = format!(">{label}</td><td class=\"r1c\">");
             let i = table.find(&open).unwrap() + open.len();
             let exp = table[i..i + table[i..].find('<').unwrap()].to_string();
             let j = table[i..].find("<td class=\"r1c\">").unwrap() + i + "<td class=\"r1c\">".len();
@@ -1799,15 +1843,15 @@ mod tests {
             )
         );
         assert_eq!(exp, u.within_1.expected_text);
-        let (exp, obs) = cells("fraction ≤ 3σ");
+        let (exp, obs) = cells("fraction within the 99.73% bound (σ_eq ≤ 1.83)");
         assert_eq!(
             obs,
             format!(
                 "{} ({}/{})",
-                u.within_3.percent_text, u.within_3.count, u.within_3.of
+                u.within_bound.percent_text, u.within_bound.count, u.within_bound.of
             )
         );
-        assert_eq!(exp, u.within_3.expected_text);
+        assert_eq!(exp, u.within_bound.expected_text);
         // The fixture: Apophis is radar-informed and out; 0.5 is excluded with it.
         assert_eq!(u.n_radar_excluded, 1);
         assert_eq!(u.n_objects, 3);
@@ -2422,6 +2466,54 @@ mod tests {
         );
     }
 
+    /// The Uncertainty card and the covariance-realism table state the independence assumption
+    /// of sigma_eq and its direction, and the 3 sigma row is the chi-square bound with the model's
+    /// expected median beside it, not sigma_eq <= 3. Mutation: restore `<= 3.0` in
+    /// `cov_stats` and the fixture's 1.9 sigma_eq counts inside; drop the note and both fail.
+    #[test]
+    fn the_uncertainty_card_states_the_independence_assumption_and_the_chi_square_bound() {
+        let (rows, cmps) = fixture();
+        let html = render(&rows, &cmps, None);
+        assert!(
+            html.matches("correlated fits make σ_eq read low (the check is over-conservative)")
+                .count()
+                >= 2,
+            "the note is on the card and on the covariance table"
+        );
+        let d = summary_of_plain(&html);
+        let u = &d.cards.uncertainty;
+        assert_eq!(u.within_bound.expected_text, "99.73%");
+        assert_eq!(u.median.expected_text, "0.944");
+        assert_eq!(u.within_1.expected_text, "57.7%");
+        assert!(html.contains("within 99.73% bound (σ_eq ≤ 1.83)"));
+        assert!(!html.contains(">within 3σ<") && !html.contains("fraction ≤ 3σ"));
+    }
+
+    /// Each OD row says where its tool's fits start and how they model non-grav, from the tool's
+    /// contract. Mutation: drop the `start:` line in `od_card` and every assertion fails.
+    #[test]
+    fn each_od_row_shows_its_start_and_model_labels() {
+        let (rows, cmps) = fixture();
+        let d = summary_for(&rows, &cmps);
+        let acc = &d.cards.orbit_determination.accuracy;
+        let line = |r: &super::cards::LflRow| {
+            r.lines
+                .iter()
+                .find(|l| l.starts_with("start: "))
+                .cloned()
+                .unwrap_or_else(|| panic!("{}: {:?}", r.slug, r.lines))
+        };
+        assert_eq!(line(&acc.empyrean), "start: own IOD; model: automatic");
+        let by = |slug: &str| line(acc.tools.iter().find(|t| t.slug == slug).unwrap());
+        assert_eq!(
+            by("findorb"),
+            "start: own IOD; model: gravity-only (cannot estimate non-grav)"
+        );
+        assert!(by("kete").starts_with(
+            "start: own IOD; model: told to estimate the terms JPL estimated, of A1, A2, A3"
+        ));
+    }
+
     /// Each OD row says how many of its scored fits lie within JPL's 3 sigma, and every
     /// count in the disclosure either is over the headline's object set or names how
     /// many of its fits are shared with empyrean.
@@ -2447,13 +2539,13 @@ mod tests {
         };
         // empyrean: sigmas 2, 4, 5 on Apophis, Eros and the fourth (Bennu refused): 1 of 3.
         assert_eq!(
-            line(&acc.empyrean, "within JPL 3\u{3c3}"),
-            "within JPL 3\u{3c3}: 1 of 3 (3 fits)"
+            line(&acc.empyrean, "within JPL's 99.73% bound"),
+            "within JPL's 99.73% bound: 1 of 3 (3 fits); the bound is the chi-square 99.73% quantile (k = 6: sigma_eq at most 1.83 (d\u{b2} at most 20.06), median 0.94 expected)"
         );
         let fo = acc.tools.iter().find(|t| t.slug == "findorb").unwrap();
         assert_eq!(
-            line(fo, "within JPL 3\u{3c3}"),
-            "within JPL 3\u{3c3}: 0 of 3 (3 fits; 2 shared with empyrean)"
+            line(fo, "within JPL's 99.73% bound"),
+            "within JPL's 99.73% bound: 0 of 3 (3 fits; 2 shared with empyrean); the bound is the chi-square 99.73% quantile (k = 6: sigma_eq at most 1.83 (d\u{b2} at most 20.06), median 0.94 expected)"
         );
         assert!(
             line(fo, "in JPL's own sigma").ends_with("over 3 fits; 2 shared with empyrean"),
@@ -2461,16 +2553,16 @@ mod tests {
             fo.lines
         );
         // The count is on the card FACE beside each row's km numbers, not only behind
-        // the click. Mutation: drop `within_3` from the row markup and both go red.
-        assert_eq!(acc.empyrean.within_3, Some((1, 3)));
-        assert_eq!(fo.within_3, Some((0, 3)));
+        // the click. Mutation: drop `within_bound` from the row markup and both go red.
+        assert_eq!(acc.empyrean.within_bound, Some((1, 3)));
+        assert_eq!(fo.within_bound, Some((0, 3)));
         let face = super::super::cards::od_card_html(&d.cards.orbit_determination);
         assert!(
-            face.contains("<span class=\"vq-w3\">1 of 3 within JPL 3\u{3c3}</span>"),
+            face.contains("<span class=\"vq-w3\">1 of 3 within JPL 99.73%</span>"),
             "{face}"
         );
         assert!(
-            face.contains("<span class=\"vq-w3\">0 of 3 within JPL 3\u{3c3}</span>"),
+            face.contains("<span class=\"vq-w3\">0 of 3 within JPL 99.73%</span>"),
             "{face}"
         );
     }

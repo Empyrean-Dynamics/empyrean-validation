@@ -40,16 +40,6 @@ const AU_KM: f64 = 149_597_870.700;
 /// same everywhere; the specific method and caveats live in the collapsed body.
 const DISCLOSURE_SUMMARY: &str = "Method";
 
-/// The non-grav coefficient axes, stated ONCE on the s09b "Coeff" column header's
-/// hover (the per-row cells now read only A1/A2/A3). A1/A2/A3 are the Marsden
-/// radial/transverse/normal acceleration components.
-const NG_COEFF_DEFS: &str = "A1 radial · A2 transverse · A3 normal";
-
-/// The s09b verdict rule, on the "Result" column header's hover: the per-cell
-/// marks (· pass, ✕ fail, hatched n/a) reuse the OD grid's glyph vocabulary, and
-/// each cell's own hover restates its word and rule.
-const NG_VERDICT_RULE: &str = "· pass (|z| ≤ 3σ on every coefficient) · ✕ fail · hatched where there is no non-zero JPL reference to test";
-
 /// Hatched-state reason: a tool that produced no rows in this run.
 const HATCH_NOT_IN_RUN: &str = "not in this run";
 /// Hatched-state reason: a tool or axis with no wall clock in this run.
@@ -375,11 +365,7 @@ fn build_rail_html() -> String {
         h.push_str(&rail_section_abc(sec, num, title));
     }
     h.push_str(&format!("  <div class=\"rail-part\">{PART_NAME_3}</div>\n"));
-    for (sec, label) in [
-        ("s10", "3.1 Channel fidelity"),
-        ("s05", "3.2 Derivatives"),
-        ("s09b", "3.3 Non-grav recovery"),
-    ] {
+    for (sec, label) in [("s10", "3.1 Channel fidelity"), ("s05", "3.2 Derivatives")] {
         h.push_str(&rail_entry(sec, label));
     }
     h.push_str(&format!("  <div class=\"rail-part\">{PART_NAME_4}</div>\n"));
@@ -1579,7 +1565,7 @@ fn write_summary(
     rollups: &[ChannelRollup],
     results: &[ValidationResult],
     comparators: &[crate::comparators::ComparatorOutcome],
-    no_reference: &[crate::schema::NoReferenceRow],
+    dropped: &crate::schema::DroppedRows,
     path: &Path,
 ) -> Result<(), String> {
     let arr: Vec<serde_json::Value> = rollups
@@ -1709,8 +1695,17 @@ fn write_summary(
         "reference_declined_rows": declined,
         // Rows no tool ran because JPL Horizons has no ephemeris there: dropped from the plan by
         // name, counted against no tool. `ci-check` names them.
-        "n_no_reference": no_reference.len(),
-        "no_reference_rows": no_reference,
+        "n_no_reference": dropped.no_reference.len(),
+        "no_reference_rows": dropped.no_reference,
+        // Rows the reference engine itself refused (empyrean's own failures, counted against
+        // empyrean's coverage and no other tool's), rows the pinned snapshot has no reference
+        // for (a gap in the inputs, which `ci-check` fails by name), and the rows an object with no
+        // published covariance does not run (by design). `ci-check` names each.
+        "n_engine_refused": dropped.engine_refused.len(),
+        "engine_refused_rows": dropped.engine_refused,
+        "n_snapshot_gaps": dropped.snapshot_gaps.len(),
+        "snapshot_gap_rows": dropped.snapshot_gaps,
+        "n_not_run_no_covariance": dropped.not_run_no_covariance,
         "comparators": comparators,
     });
     if let Some(parent) = path.parent() {
@@ -2745,7 +2740,10 @@ fn render_agreement_grid(
                 .iter()
                 .any(|(_, m)| m.iter().any(|o| marks.model_gap.contains(o)))
         {
-            h.push_str("<div class=\"pair-caveat\">&dagger; model gap: ASSIST omits the Marsden ΔT term some objects need; those rows are marked and a second footer median excludes them.</div>");
+            h.push_str(&format!(
+                "<div class=\"pair-caveat\">&dagger; model gap: ASSIST has no {} term; an object whose JPL solution needs one has no ASSIST number, and the coverage line names it.</div>",
+                assist_lacks_words()
+            ));
         }
 
         h.push_str(&render_grid_table(
@@ -2835,7 +2833,7 @@ fn worst_cell(axis: GridAxis, worst: f64) -> String {
 fn obj_label(obj: &str, marks: &GridMarks, show_gap: bool) -> String {
     let mut s = attr_escape(obj);
     if show_gap && marks.model_gap.contains(obj) {
-        s.push_str(" <span class=\"tag-gap\" title=\"model gap: ASSIST omits the Marsden delta-T term this object needs; the excl. model-gap footer median drops these rows\">&dagger;</span>");
+        s.push_str(" <span class=\"tag-gap\" title=\"model gap: ASSIST cannot hold a term of this object's JPL force model; it has no ASSIST number\">&dagger;</span>");
     }
     s
 }
@@ -3620,8 +3618,17 @@ fn od_panel_table(
     h.push_str("<div class=\"grid-scroll\"><table class=\"agrid odgrid\"><thead><tr>");
     h.push_str("<th class=\"gobj\">object / arc</th>");
     h.push_str(&format!(
-        "<th class=\"oc-h\"><span class=\"pop-dot\" style=\"background:{}\"></span>{}</th>",
-        panel.tool_color, panel.tool_label
+        "<th class=\"oc-h\"><span class=\"pop-dot\" style=\"background:{}\"></span>{}{}</th>",
+        panel.tool_color,
+        panel.tool_label,
+        if cards::tool_needed_help(panel.tool_slug) {
+            format!(
+                " <small class=\"vq-helptag\">{}</small>",
+                cards::NEEDED_HELP_LABEL
+            )
+        } else {
+            String::new()
+        }
     ));
     h.push_str(&format!(
         "<th class=\"od-d\">{}</th><th class=\"od-d\">{}</th><th class=\"od-d\">{}</th>",
@@ -3800,6 +3807,10 @@ fn od_panel_table(
         }
     }
     h.push_str("</tbody></table></div>");
+    // A tool that cannot start from observations alone says how it was started, once.
+    if cards::tool_needed_help(panel.tool_slug) {
+        h.push_str(&cards::help_legend_html());
+    }
 }
 
 /// empyrean's OD arcs: one canonical row per object (optical) and per radar arc,
@@ -4044,11 +4055,14 @@ fn od_panel_set<'a>(
         } else {
             percentile(&mut finite_sorted, 0.5)
         };
-        let within3 = finite.iter().filter(|&&v| v <= 3.0).count();
+        let within3 = finite
+            .iter()
+            .filter(|&&v| v <= cov_bound_sigma_eq())
+            .count();
         // Numbers-only idiom in view (the agreement grids' form); the words that
         // name each number, and the radar-exclusion facts, ride the hover.
         let summary = format!(
-            "{} · σ_eq {:.2} · n {}/{} · ≤3σ {} · {n_radar_excl_objs} radar excluded",
+            "{} · σ_eq {:.2} · n {}/{} · 99.73% bound {} · {n_radar_excl_objs} radar excluded",
             od_counts_text(counts),
             med_sig,
             finite.len(),
@@ -6360,7 +6374,7 @@ fn build_part2_sections(
     );
 
     // ── Method folds (one per section; the former §2.1 disclosure, by axis) ──
-    let method_prop = "<div class=\"disclosures\"><details><summary>Method</summary><div class=\"disc-body\">Each tool states its own numbers against JPL on the one decade ladder. Propagation cells: median and p90 offset from Horizons (km). A tool omitting the Marsden &Delta;T term the daggered objects need shows a force-model gap there (with-gap and excl-gap medians both). Timing: p50 wall clock at its own boundary, integrate-only (ASSIST), whole-call (tool under test), per-fit (find_orb), read down a row; the table at the top is the card's, median and p90 on the cells both ran; the capped (loud-FAIL) rows count in the n column, never substituted. find_orb is fit-then-propagate; OrbFit and layup have no propagation rows and stay hatched. In the cost tables, compare arms only within a boundary and read each population column down.</div></details></div>";
+    let method_prop = "<div class=\"disclosures\"><details><summary>Method</summary><div class=\"disc-body\">Each tool states its own numbers against JPL on the one decade ladder. Propagation cells: median and p90 offset from Horizons (km). A tool that cannot hold a term of an object's JPL force model is excluded from that object's cells and named in its coverage line; a tool whose sky convention is not Horizons' astrometric one leaves the sky cards and says why. Timing: p50 wall clock at its own boundary, integrate-only (ASSIST), whole-call (tool under test), per-fit (find_orb), read down a row; the table at the top is the card's, median and p90 on the cells both ran; the capped (loud-FAIL) rows count in the n column, never substituted. find_orb is fit-then-propagate; OrbFit and layup have no propagation rows and stay hatched. In the cost tables, compare arms only within a boundary and read each population column down.</div></details></div>";
     let method_eph = "<div class=\"disclosures\"><details><summary>Method</summary><div class=\"disc-body\">Ephemeris cells: median and p90 sky separation from JPL Horizons (mas), averaged over the observing sites. Timing: p50 wall clock at the whole-call boundary; the empyrean column names its channel when the rust channel carries no wall clock for an arm in this run. In the cost table, read each population column down.</div></details></div>";
     let method_od = "<div class=\"disclosures\"><details><summary>Method</summary><div class=\"disc-body\">OD cell: fits converged of attempted and median &sigma;-equivalent distance to JPL; empyrean's per-object &sigma;_eq lives in &sect;1.3A. find_orb publishes no covariance, so it shows only whether it fit the arc. Objects whose JPL solution used radar are out of the &sigma;_eq statistic, counted, never dropped. The cost table is per-fit wall clock; read each population column down.</div></details></div>";
 
@@ -6716,16 +6730,36 @@ struct CovStats {
     med: f64,
     /// Finite records with σ_eq ≤ 1, ≤ 3 and > 10.
     le1: usize,
-    le3: usize,
+    within_bound: usize,
     gt10: usize,
 }
 
-/// Expected median σ_eq of a 6-DOF chi distribution, χ(6)/√6.
-const COV_EXPECTED_MEDIAN: &str = "0.944";
-/// Expected fraction of a 6-DOF chi distribution within 1σ_eq, as the table prints it.
-const COV_EXPECTED_LE1: &str = "57.7%";
-/// Expected fraction within 3σ_eq, as the table prints it.
-const COV_EXPECTED_LE3: &str = "~100%";
+/// Expected median σ_eq of a 6-DOF chi distribution, χ(6)/√6: the median of √(χ²₆/6), 0.944.
+fn cov_expected_median() -> String {
+    format!("{:.3}", crate::chi2::median_sigma_eq(6))
+}
+/// Expected fraction of a 6-DOF chi distribution within 1σ_eq, as the table prints it (57.7%).
+fn cov_expected_le1() -> String {
+    format!(
+        "{:.1}%",
+        100.0 * crate::chi2::expected_fraction_within(1.0, 6)
+    )
+}
+/// The σ_eq a 6-DOF distance within 3σ is at most: √(χ²₆ at 99.73% / 6), 1.83. A distance of
+/// \(k\) dimensions is within 3σ when \(d^2\) is at most the chi-square quantile at 99.73%,
+/// never when \(\sqrt{d^2/k} \le 3\) (which admits \(d^2 \le 54\), 6.2σ, for \(k = 6\)).
+fn cov_bound_sigma_eq() -> f64 {
+    crate::chi2::bound_sigma_eq(6)
+}
+/// What the model expects inside that bound, by definition of it: 99.73%.
+fn cov_expected_within_bound() -> String {
+    format!("{:.2}%", 100.0 * crate::chi2::THREE_SIGMA_PROBABILITY)
+}
+/// The independence assumption of σ_eq, and what breaking it does: the metric adds
+/// Σ_fit + Σ_JPL as if the two fits were independent, though both fit the same astrometry. Where
+/// they are positively correlated the difference has less variance than the sum, so d² and σ_eq
+/// read low: the statistic is over-conservative.
+const COV_INDEPENDENCE_NOTE: &str = "σ_eq uses Σ_fit + Σ_JPL, which assumes the two fits' errors are independent; both fit overlapping astrometry, so they are correlated, and correlated fits make σ_eq read low (the check is over-conservative).";
 
 /// The [`CovStats`] of the canonical sbdb-direction records.
 fn cov_stats(
@@ -6755,7 +6789,8 @@ fn cov_stats(
         percentile(&mut fs, 0.5)
     };
     let le1 = finite.iter().filter(|&&v| v <= 1.0).count();
-    let le3 = finite.iter().filter(|&&v| v <= 3.0).count();
+    let bound = cov_bound_sigma_eq();
+    let within_bound = finite.iter().filter(|&&v| v <= bound).count();
     let gt10 = finite.iter().filter(|&&v| v > 10.0).count();
     CovStats {
         n_radar_excl_recs,
@@ -6764,7 +6799,7 @@ fn cov_stats(
         n_total,
         med,
         le1,
-        le3,
+        within_bound,
         gt10,
     }
 }
@@ -6819,7 +6854,7 @@ fn build_covariance_realism_html(
         n_total,
         med,
         le1,
-        le3,
+        within_bound,
         gt10,
     } = cov_stats(&recs, &radar_counts);
     let pct = |n: usize, d: usize| {
@@ -6832,8 +6867,13 @@ fn build_covariance_realism_html(
 
     let mut h = String::new();
     h.push_str(&format!(
-        "<div class=\"grid-summary\">Median σ_eq {med:.2} vs 0.94 expected (6-DOF); ~{0:.0}% too tight.</div>",
-        (med / 0.944 - 1.0) * 100.0
+        "<div class=\"grid-summary\">Median σ_eq {med:.2} vs {exp:.2} expected (6-DOF); ~{0:.0}% too tight.</div>",
+        (med / crate::chi2::median_sigma_eq(6) - 1.0) * 100.0,
+        exp = crate::chi2::median_sigma_eq(6)
+    ));
+    // The independence assumption behind σ_eq, stated where the statistic is.
+    h.push_str(&format!(
+        "<div class=\"grid-summary\">{COV_INDEPENDENCE_NOTE}</div>"
     ));
 
     // Coverage table.
@@ -6841,9 +6881,14 @@ fn build_covariance_realism_html(
         "<div class=\"grid-scroll\"><table class=\"agrid covtab\"><thead><tr><th class=\"gobj\">statistic</th><th>{}</th><th title=\"{n_radar_excl_recs} SBDB records excluded across the radar objects\">observed · {n_finite} finite of {n_total} · {n_radar_excl_objs} radar objects excluded</th></tr></thead><tbody>",
         uhdr("expected · χ(6)/√6"),
     ));
-    h.push_str(&format!("<tr class=\"gsub\"><td class=\"gtool\">median σ_eq</td><td class=\"r1c\">{COV_EXPECTED_MEDIAN}</td><td class=\"r1c\">{med:.2}</td></tr>"));
-    h.push_str(&format!("<tr class=\"gsub\"><td class=\"gtool\">fraction ≤ 1σ</td><td class=\"r1c\">{COV_EXPECTED_LE1}</td><td class=\"r1c\">{:.0}% ({}/{})</td></tr>", pct(le1, n_finite), le1, n_finite));
-    h.push_str(&format!("<tr class=\"gsub\"><td class=\"gtool\">fraction ≤ 3σ</td><td class=\"r1c\">{COV_EXPECTED_LE3}</td><td class=\"r1c\">{:.0}% ({}/{})</td></tr>", pct(le3, n_finite), le3, n_finite));
+    let (exp_med, exp_le1, exp_bound) = (
+        cov_expected_median(),
+        cov_expected_le1(),
+        cov_expected_within_bound(),
+    );
+    h.push_str(&format!("<tr class=\"gsub\"><td class=\"gtool\">median σ_eq</td><td class=\"r1c\">{exp_med}</td><td class=\"r1c\">{med:.2}</td></tr>"));
+    h.push_str(&format!("<tr class=\"gsub\"><td class=\"gtool\">fraction ≤ 1σ</td><td class=\"r1c\">{exp_le1}</td><td class=\"r1c\">{:.0}% ({}/{})</td></tr>", pct(le1, n_finite), le1, n_finite));
+    h.push_str(&format!("<tr class=\"gsub\"><td class=\"gtool\" title=\"within 3σ of a 6-dimensional solution means d² at or below the chi-square 99.73% quantile ({:.2}), that is σ_eq at or below {:.2}; σ_eq ≤ 3 would admit d² up to 54, about 6.2σ\">fraction within the 99.73% bound (σ_eq ≤ {:.2})</td><td class=\"r1c\">{exp_bound}</td><td class=\"r1c\">{:.0}% ({}/{})</td></tr>", crate::chi2::bound_d2(6), cov_bound_sigma_eq(), cov_bound_sigma_eq(), pct(within_bound, n_finite), within_bound, n_finite));
     h.push_str(&format!("<tr class=\"gsub\"><td class=\"gtool\">entries beyond 10σ</td><td class=\"r1c\">~0</td><td class=\"r1c\">{gt10}</td></tr>"));
     h.push_str("</tbody></table></div>");
 
@@ -10318,6 +10363,85 @@ fn config_subsection_head(anchor: &str, display: &str, version: Option<&str>) ->
     )
 }
 
+/// Terms as words: `A1, A2, A3 and g(r)`.
+fn term_words(ts: &[crate::adapter::NgTerm]) -> String {
+    let l: Vec<&str> = ts.iter().map(|t| t.label()).collect();
+    match l.as_slice() {
+        [] => "no term".to_string(),
+        [one] => (*one).to_string(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
+}
+
+/// The JPL terms ASSIST's contract does not hold, as words.
+fn assist_lacks_words() -> String {
+    let holds = crate::adapter::adapter("assist")
+        .map(|a| a.contract.holds)
+        .unwrap_or(&[]);
+    let lacks: Vec<crate::adapter::NgTerm> = crate::adapter::ALL_NG_TERMS
+        .iter()
+        .copied()
+        .filter(|t| !holds.contains(t))
+        .collect();
+    term_words(&lacks)
+}
+
+/// What ASSIST can hold of JPL's force model and which objects the run excluded for it, derived
+/// from the contract's `holds` and the exclusion reasons on the rows, never written by hand: the
+/// terms ASSIST lacks, then each excluded object with its reason and, where DT is missing, the
+/// delay its record carries.
+fn assist_force_model_html(results: &[ValidationResult]) -> String {
+    use crate::adapter::FORCE_MODEL_NOT_SUPPORTED;
+    let held = term_words(
+        crate::adapter::adapter("assist")
+            .map(|a| a.contract.holds)
+            .unwrap_or(&[]),
+    );
+    let lacks = assist_lacks_words();
+    let mut excluded: BTreeMap<&str, &str> = BTreeMap::new();
+    for r in results {
+        if let Some(why) = r.unsupported_by("assist")
+            && why.starts_with(FORCE_MODEL_NOT_SUPPORTED)
+        {
+            excluded.entry(r.object.as_str()).or_insert(why);
+        }
+    }
+    let dt_of = |object: &str| {
+        results
+            .iter()
+            .find(|r| r.object == object && r.ic_non_grav_dt.is_some())
+            .and_then(|r| r.ic_non_grav_dt)
+    };
+    let head =
+        format!("ASSIST holds {held} of JPL's non-gravitational model and has no {lacks} term.");
+    if excluded.is_empty() {
+        return format!("{head} No object in this run needs a term it cannot hold.");
+    }
+    let list: Vec<String> = excluded
+        .iter()
+        .map(|(o, why)| match dt_of(o) {
+            Some(dt) if why.contains("DT") => format!(
+                "{} ({}; &Delta;T {dt:+.2} d)",
+                attr_escape(o),
+                attr_escape(why)
+            ),
+            _ => format!("{} ({})", attr_escape(o), attr_escape(why)),
+        })
+        .collect();
+    format!(
+        "{head} {} object{} in this run need{} a term it cannot hold, so {} excluded from its propagation cells and named, never run under another model: {}.",
+        excluded.len(),
+        if excluded.len() == 1 { "" } else { "s" },
+        if excluded.len() == 1 { "s" } else { "" },
+        if excluded.len() == 1 {
+            "its rows are"
+        } else {
+            "their rows are"
+        },
+        list.join(", ")
+    )
+}
+
 /// ASSIST subsection: the six arms (three configurations × variational off/on)
 /// as rows of one configuration table, read from each arm row's `config=` note.
 fn config_assist_subsection(results: &[ValidationResult]) -> String {
@@ -10380,9 +10504,10 @@ fn config_assist_subsection(results: &[ValidationResult]) -> String {
         return String::new();
     }
     let sum = DISCLOSURE_SUMMARY;
+    let assist_fm = assist_force_model_html(results);
     let head = config_subsection_head("assist", "ASSIST", version.as_deref());
     format!(
-        "<div class=\"cfg-sub\">\n{head}  <div class=\"heatmap-container\">\n  <table class=\"agrid list\" data-grid=\"list\" style=\"font-size:11px;\">\n    <thead><tr><th style=\"text-align:left\">arm</th><th>adaptive mode</th><th>epsilon</th><th>min_dt <span class=\"u\">(d)</span></th><th>initial dt <span class=\"u\">(d)</span></th><th style=\"text-align:left\">variational</th></tr></thead>\n    <tbody>{rows_html}</tbody>\n  </table>\n  </div>\n  <div class=\"disclosures\"><details><summary>{sum}</summary><div class=\"disc-body\">N-body reference propagation and first-order partials from six variational particles. ASSIST models no Marsden &Delta;T term, so the five &Delta;T-bearing objects diverge under every configuration and are excluded from the Part 2 position medians, marked, never dropped.</div></details></div>\n</div>\n"
+        "<div class=\"cfg-sub\">\n{head}  <div class=\"heatmap-container\">\n  <table class=\"agrid list\" data-grid=\"list\" style=\"font-size:11px;\">\n    <thead><tr><th style=\"text-align:left\">arm</th><th>adaptive mode</th><th>epsilon</th><th>min_dt <span class=\"u\">(d)</span></th><th>initial dt <span class=\"u\">(d)</span></th><th style=\"text-align:left\">variational</th></tr></thead>\n    <tbody>{rows_html}</tbody>\n  </table>\n  </div>\n  <div class=\"disclosures\"><details><summary>{sum}</summary><div class=\"disc-body\">N-body reference propagation and first-order partials from six variational particles. {assist_fm}</div></details></div>\n</div>\n"
     )
 }
 
@@ -10592,12 +10717,56 @@ fn render_failed_comparators(comparators: &[crate::comparators::ComparatorOutcom
             attr_escape(&c.failure_line().unwrap_or_else(|| "failed".to_string()))
         ));
     }
-    if lines.is_empty() {
-        return String::new();
+    let mut out = if lines.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "  <div class=\"cfg-failed-comparators\" style=\"margin-top:8px;font-size:12px;\">\n    <div class=\"cfg-failed-head\">Comparators that did not merge into this report</div>\n    <ul>\n{lines}    </ul>\n  </div>\n"
+        )
+    };
+    out.push_str(&render_named_records(comparators));
+    out
+}
+
+/// The records and rows the merge named, per tool: runner records that carried values and that no
+/// row took (`unmatched`, which `ci-check` fails the run on), and rows the harness refused
+/// (`refused`, the tool's other rows still merged). Each is a finding of the run, so the page lists
+/// them in full behind one disclosure per kind, never only in the job log. Empty when there are none.
+fn render_named_records(comparators: &[crate::comparators::ComparatorOutcome]) -> String {
+    let mut out = String::new();
+    for (title, note, pick) in [
+        (
+            "Runner records no row took",
+            "Each carried values the merge could not place on a plan row, so it was measured and left out of the comparison.",
+            (|c: &crate::comparators::ComparatorOutcome| c.unmatched.clone())
+                as fn(&crate::comparators::ComparatorOutcome) -> Vec<String>,
+        ),
+        (
+            "Rows the harness refused",
+            "Each was left out of its tool's merge; the tool's other rows merged.",
+            |c: &crate::comparators::ComparatorOutcome| c.refused.clone(),
+        ),
+    ] {
+        let mut items = String::new();
+        let mut n = 0usize;
+        for c in comparators {
+            for line in pick(c) {
+                n += 1;
+                items.push_str(&format!(
+                    "    <li><code>{}</code>: {}</li>\n",
+                    attr_escape(&c.tool),
+                    attr_escape(&line)
+                ));
+            }
+        }
+        if n == 0 {
+            continue;
+        }
+        out.push_str(&format!(
+            "  <details class=\"cfg-named-records\" style=\"margin-top:8px;font-size:12px;\">\n    <summary>{title} ({n})</summary>\n    <div>{note}</div>\n    <ul>\n{items}    </ul>\n  </details>\n"
+        ));
     }
-    format!(
-        "  <div class=\"cfg-failed-comparators\" style=\"margin-top:8px;font-size:12px;\">\n    <div class=\"cfg-failed-head\">Comparators that did not merge into this report</div>\n    <ul>\n{lines}    </ul>\n  </div>\n"
-    )
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10621,13 +10790,16 @@ pub fn generate_report(
         comparators,
         archive_timestamp,
         None,
-        &[],
+        None,
+        &crate::schema::DroppedRows::default(),
     )
 }
 
 /// [`generate_report`] for a report corrected after publication: the page carries
-/// the correction line dated `correction_date`, and everything else, the run id
-/// included, is as the run published it.
+/// the correction line dated `correction_date` and the owner's `errata`, and everything else, the
+/// run id included, is as the run published it. `dropped` is every row the reference engine's
+/// dropped-row files name, by kind: the rows with no JPL reference and the rows the engine
+/// refused are named on the cards.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_report_corrected(
     results: &[ValidationResult],
@@ -10639,8 +10811,10 @@ pub fn generate_report_corrected(
     comparators: &[crate::comparators::ComparatorOutcome],
     archive_timestamp: Option<&str>,
     correction_date: Option<&str>,
-    no_reference: &[crate::schema::NoReferenceRow],
+    errata: Option<&str>,
+    dropped: &crate::schema::DroppedRows,
 ) -> Result<(), String> {
+    let no_reference: &[crate::schema::NoReferenceRow] = &dropped.no_reference;
     let core_results: Vec<&ValidationResult> =
         results.iter().filter(|r| r.channel == "core").collect();
     let prop_results: Vec<&ValidationResult> = core_results
@@ -10879,7 +11053,7 @@ pub fn generate_report_corrected(
         })
         .count();
     if let Some(path) = summary {
-        write_summary(&rollups, results, comparators, no_reference, path)?;
+        write_summary(&rollups, results, comparators, dropped, path)?;
     }
     // Redesign (empyrean-k2rkx): server-side Part-1 agreement grids + H3.
     let h1_prop_grid_html = build_prop_agreement_grid(results);
@@ -10998,7 +11172,9 @@ pub fn generate_report_corrected(
             epoch_mjd_tdb: p1_facts.epoch_mjd,
             run_date: report_run_date,
             correction_date,
+            errata,
             no_reference,
+            engine_refused: &dropped.engine_refused,
         },
     );
     let masthead_html = summary::masthead_html(&summary_data, "validation.json");
@@ -11105,7 +11281,7 @@ pub fn generate_report_corrected(
       <tr><td>Integrator</td><td>GR15 (15-stage Gauss-Radau, adaptive step; derived solely from Everhart 1985)</td></tr>
       <tr><td>Autodiff</td><td>forward-mode partials, N = 6 (or 9 with non-grav)</td></tr>
       <tr><td>External OD references</td><td>JPL SBDB (reported normalized rms → reduced χ² + n_obs) &middot; layup (Holman, Smithsonian/CfA) &middot; find_orb (Project Pluto, B. Gray) &middot; GRSS (Makadia et al., the second radar-capable reference)</td></tr>
-      <tr><td>External propagation references</td><td>ASSIST 1.2.3 (Holman et al. 2023) on REBOUND 4.6.0 IAS15, run under three configurations (see the six-arm section, settings read back after <code>assist.Extras</code> attach): <b>default</b> (mode 1 &ldquo;global&rdquo;, &epsilon; 1e-9, min_dt 0, initial dt 0.001 d), <b>layup</b> (mode 2, else identical), <b>asteroid_institute</b> (mode 1, &epsilon; 1e-6, min_dt 1e-9 d, initial dt 1e-6 d). ASSIST models no Marsden <b>DT</b> (non-gravitational time delay) term, so the five objects whose plan IC carries one, 67P (&Delta;T +45.69 d), 103P/Hartley 2 (+12.23 d), 46P/Wirtanen (&minus;14.15 d), 2I/Borisov (&minus;65.13 d), 3I/ATLAS (+9.48 d), diverge from Horizons under every configuration; empyrean applies &Delta;T and matches Horizons to metres, so those rows are excluded from the ASSIST position medians and marked, never dropped. &middot; OpenOrb (Granvik et al.)</td></tr>
+      <tr><td>External propagation references</td><td>ASSIST 1.2.3 (Holman et al. 2023) on REBOUND 4.6.0 IAS15, run under three configurations (see the six-arm section, settings read back after <code>assist.Extras</code> attach): <b>default</b> (mode 1 &ldquo;global&rdquo;, &epsilon; 1e-9, min_dt 0, initial dt 0.001 d), <b>layup</b> (mode 2, else identical), <b>asteroid_institute</b> (mode 1, &epsilon; 1e-6, min_dt 1e-9 d, initial dt 1e-6 d). {assist_force_model} &middot; OpenOrb (Granvik et al.)</td></tr>
       <tr><td>Observation source</td><td>Minor Planet Center API; fetched at runtime</td></tr>
       <tr><td>Observation weights</td><td>Vereš–Farnocchia–Chesley 2017 (VFC17) per-station RMS floors + nightly deweighting; Eggl–Farnocchia–Chamberlin–Chesley 2020 (EFCC2020) star-catalog debiasing</td></tr>
       <tr><td>Outlier rejection</td><td>empyrean OD: adaptive information-aware χ² rejection (residual statistics per Carpino, Milani &amp; Chesley 2003)</td></tr>
@@ -11133,6 +11309,7 @@ pub fn generate_report_corrected(
         report_run_date = report_run_date,
         coverage_line = coverage_line,
         test_epoch_label = test_epoch_label,
+        assist_force_model = assist_force_model_html(results),
     );
 
     let html = format!(
@@ -11685,30 +11862,6 @@ pub fn generate_report_corrected(
     <div id="stm-agree-chart" style="height:{chart_h}px;"></div>
   </div>
   <div class="disclosures"><details><summary>{disc_summary}</summary><div class="disc-body">Relative Frobenius difference vs |dt| (log-y): empyrean's first-order partials against the corrected ASSIST variational partials over all first-order rows (median solid, 95th-percentile dashed), and against an ASSIST single-particle finite difference on a representative subset (measured step-size floor 1e-8, dotted). The two analytic methods agree to machine precision on the bulk; the tail is the deep encounters; the finite difference anchors both to truth at its own floor.</div></details></div>
-</div>
-
-<div class="section" id="s09b">
-  <div class="section-num">3.3</div>
-  <div class="section-title" title="Non-gravitational recovery, fitted A1/A2/A3 vs JPL">Non-gravitational recovery</div>
-  <div id="ng-empty" class="section-desc" style="display:none; color:#8b9198">No non-gravitational-recovery rows in this report. Run the OD subset against objects with a known SBDB non-grav signal to populate this section.</div>
-  <div id="ng-content">
-    <div class="panel-title" title="Fitted A1/A2/A3 vs JPL SBDB, empyrean's fit, with cross-channel agreement">Fitted A1/A2/A3 vs JPL SBDB</div>
-    <div class="heatmap-container">
-      <table class="agrid list" data-grid="list">
-        <thead><tr>
-          <th class="obj" style="text-align:left">Object</th>
-          <th title="{coeff_defs}">Coeff</th>
-          <th>Fitted <span class="u">± σ (AU/day²)</span></th>
-          <th>JPL SBDB <span class="u">(AU/day²)</span></th>
-          <th title="{verdict_rule}"><span class="u">z = (fit&minus;JPL)/σ</span></th>
-          <th title="rust, cli and python compared cell by cell on fit and verdict; a mark means they agree, otherwise the differing channels are named">channels</th>
-          <th title="the C ABI channel; absent this run, so the FFI non-grav block is unvalidated, hatched, counted, never dropped">c</th>
-        </tr></thead>
-        <tbody id="ng-overview"></tbody>
-      </table>
-    </div>
-  </div>
-  <div class="disclosures"><details><summary>{disc_summary}</summary><div class="disc-body">Objects with a non-zero JPL non-grav signal (Apophis, Bennu, the comets) are re-fit with <code>solve_for = StateAndNonGrav</code>; the fitted Marsden A1/A2/A3 and their 1σ (the (N=9) covariance diagonal) are compared to JPL. One row per (object, coefficient) states empyrean's fit; <b>PASS</b> when <code>|z| = |od_a − ic_a| / σ ≤ 3</code>. A <code>None</code> is a loud <b>FAIL</b>, not a blank, the (N=9) covariance was absent (silent fall-back to a state-only fit), the regression this section catches. The rust, cli and python channels collapse into one agreement column: a mark when they agree, otherwise the differing channel is named, so an FFI drop shows at once. The C ABI channel <code>c</code> is absent this run, so it is one hatched column, unvalidated, counted, never dropped.</div></details></div>
 </div>
 
 <div class="part-head" id="part4">{part4_head}</div>
@@ -12961,139 +13114,6 @@ if (ephResults.length > 0) {{
     onToolChange(() => buildEphScatter());
 }}
 
-// ─────────── Section 09b: Non-gravitational recovery ───────────
-// Rows tagged `non_grav_recovery` carry the fitted Marsden A1/A2/A3 and
-// their 1σ (√ of the 9×9 state+A1/A2/A3 covariance diagonal). The σ are
-// `None` (not 0, not NaN) when the StateAndNonGrav fit did not actually
-// recover non-grav, the loud-failure case this section exists to catch.
-// S3 item 3: one row per (object, coefficient) stating empyrean's (rust) fit;
-// the rust/cli/python channels collapse into one cell-by-cell agreement column
-// and the absent C ABI channel `c` is one hatched column (not a hatched row per
-// object × coefficient), so an FFI drop still shows at once.
-const ngResults = results.filter(r => r.test_type === 'non_grav_recovery');
-if (ngResults.length === 0) {{
-    document.getElementById('ng-empty').style.display = '';
-    document.getElementById('ng-content').style.display = 'none';
-}} else {{
-    document.getElementById('ng-empty').style.display = 'none';
-    // Group by object, then channel.
-    const byObjNg = {{}};
-    for (const r of ngResults) {{
-        if (!byObjNg[r.object]) byObjNg[r.object] = {{}};
-        byObjNg[r.object][r.channel] = r;
-    }}
-    const ngObjects = Object.keys(byObjNg).sort((a, b) => a.localeCompare(b));
-    const NG_CHANNELS = ['rust', 'c', 'cli', 'python'];
-    const overview = document.getElementById('ng-overview');
-    // Compact scientific formatter for AU/day² values, which run ~1e-14.
-    const fmtNg = (v) => (v == null || !isFinite(v)) ? null : v.toExponential(3);
-    // Each coefficient's row-field names are literal strings, so the dataset
-    // projection's test (which scans the page for the names it reads) sees them.
-    const NG_FIELDS = {{
-        a1: {{ fit: 'od_a1', sigma: 'od_a1_sigma', ic: 'ic_a1' }},
-        a2: {{ fit: 'od_a2', sigma: 'od_a2_sigma', ic: 'ic_a2' }},
-        a3: {{ fit: 'od_a3', sigma: 'od_a3_sigma', ic: 'ic_a3' }},
-    }};
-    const COEFFS = [
-        {{ key: 'a1', label: 'A1' }},
-        {{ key: 'a2', label: 'A2' }},
-        {{ key: 'a3', label: 'A3' }},
-    ];
-    // A channel row has a usable non-grav fit for this coefficient when both the
-    // fitted value and its σ are finite (a None/NaN σ is the loud fall-back).
-    const ngFitOk = (r, key) => r != null && r[NG_FIELDS[key].fit] != null && isFinite(r[NG_FIELDS[key].fit]) && r[NG_FIELDS[key].sigma] != null && isFinite(r[NG_FIELDS[key].sigma]);
-    const ngPass = (r, key, ic) => {{
-        if (!ngFitOk(r, key)) return 'fail';
-        if (ic == null || ic === 0) return 'na';
-        return Math.abs((r[NG_FIELDS[key].fit] - ic) / r[NG_FIELDS[key].sigma]) <= 3 ? 'pass' : 'fail';
-    }};
-    // A channel's comparable signature for a coefficient: the fitted value to
-    // displayed precision plus the verdict, or `absent`/`fail`, two channels
-    // agree iff their signatures match.
-    const ngSig = (r, key, ic) => {{
-        if (r == null) return 'absent';
-        if (!ngFitOk(r, key)) return 'fail';
-        return fmtNg(r[NG_FIELDS[key].fit]) + '|' + ngPass(r, key, ic);
-    }};
-    for (const obj of ngObjects) {{
-        const row = byObjNg[obj];
-        const refRow = NG_CHANNELS.map(ch => row[ch]).find(r => r) || {{}};
-        const activeCoeffs = COEFFS.filter(c => {{
-            const ic = refRow[NG_FIELDS[c.key].ic];
-            return ic != null && ic !== 0;
-        }});
-        const coeffs = activeCoeffs.length > 0 ? activeCoeffs : COEFFS;
-        let firstCellEmitted = false;
-        for (const c of coeffs) {{
-            const key = c.key;
-            const ic = refRow[NG_FIELDS[key].ic];
-            const rust = row['rust'];
-            const jplCell = (ic != null) ? fmtNg(ic) : '—';
-            const tr = document.createElement('tr');
-            let cells = '';
-            if (!firstCellEmitted) {{
-                cells += `<td class="obj" rowspan="${{coeffs.length}}" style="vertical-align:top">${{obj}}</td>`;
-                firstCellEmitted = true;
-            }}
-            cells += `<td style="text-align:left">${{c.label}}</td>`;
-            // Fitted ± σ and z from the rust reference (empyrean's own fit).
-            let fittedCell, zCell;
-            if (rust == null) {{
-                fittedCell = `<td class="hatch" title="rust (the engine) emitted no non-grav row for this object, a regression"></td>`;
-                zCell = `<td class="hatch" title="no rust fit to test"></td>`;
-            }} else if (!ngFitOk(rust, key)) {{
-                // Loud fall-back: a None σ means the fit did not recover non-grav.
-                fittedCell = `<td style="color:#e06252; font-weight:600" title="fail · no non-grav covariance (fell back to state-only)">✕</td>`;
-                zCell = `<td style="color:#e06252; font-weight:600" title="fail · no non-grav covariance (fell back to state-only)">✕</td>`;
-            }} else {{
-                const fit = rust[NG_FIELDS[key].fit], sig = rust[NG_FIELDS[key].sigma];
-                fittedCell = `<td style="text-align:left">${{fmtNg(fit)}} <span style="color:#8b9198">± ${{fmtNg(sig)}}</span></td>`;
-                if (ic == null || ic === 0) {{
-                    zCell = `<td class="hatch" title="n/a · no non-zero JPL reference for this coefficient to test against"></td>`;
-                }} else {{
-                    const z = (fit - ic) / sig, zAbs = Math.abs(z), pass = zAbs <= 3;
-                    const zColor = pass ? '#3d9a6d' : '#e06252';
-                    zCell = `<td style="color:${{zColor}}; font-weight:600" title="${{pass ? 'pass · |z| ≤ 3σ' : 'fail · |z| > 3σ'}}">${{z >= 0 ? '+' : '−'}}${{zAbs.toFixed(2)}}σ</td>`;
-                }}
-            }}
-            cells += fittedCell;
-            cells += `<td style="text-align:left">${{jplCell}}</td>`;
-            cells += zCell;
-            // channels: rust/cli/python collapse, a mark when they agree, else
-            // the differing channel named (absent counts as a difference).
-            let channelsCell;
-            if (rust == null) {{
-                channelsCell = `<td class="hatch" title="rust absent, no reference to agree against"></td>`;
-            }} else {{
-                const refSig = ngSig(rust, key, ic);
-                const diffs = [];
-                for (const ch of ['cli', 'python']) {{
-                    const r2 = row[ch];
-                    if (r2 == null) {{ diffs.push(ch + ' absent'); continue; }}
-                    if (ngSig(r2, key, ic) !== refSig) diffs.push(ch);
-                }}
-                channelsCell = diffs.length === 0
-                    ? `<td style="color:#3d9a6d" title="rust, cli, python agree on fit and verdict">·</td>`
-                    : `<td style="color:#e06252" title="differ from rust: ${{diffs.join(', ')}}">${{diffs.join(', ')}}</td>`;
-            }}
-            cells += channelsCell;
-            // c (C ABI): one hatched column when absent; otherwise its agreement.
-            const cRow = row['c'];
-            let cCell;
-            if (cRow == null) {{
-                cCell = `<td class="hatch" title="c (C ABI) emitted no non-grav row this run, the FFI block is unvalidated"></td>`;
-            }} else if (rust != null && ngSig(cRow, key, ic) === ngSig(rust, key, ic)) {{
-                cCell = `<td style="color:#3d9a6d" title="c agrees with rust">·</td>`;
-            }} else {{
-                cCell = `<td style="color:#e06252" title="c differs from rust">&ne;</td>`;
-            }}
-            cells += cCell;
-            tr.innerHTML = cells;
-            overview.appendChild(tr);
-        }}
-    }}
-}}
-
 // ─────────── Section 12: Fitted orbit + covariance vs references ───────────
 const orbitComparisons = ORBIT_COMPARISONS_JSON;
 
@@ -13583,8 +13603,6 @@ loadPredict();
         realism_css = realism_css(),
         tool_tokens_css = tool_color_tokens_css(),
         disc_summary = DISCLOSURE_SUMMARY,
-        coeff_defs = NG_COEFF_DEFS,
-        verdict_rule = NG_VERDICT_RULE,
         chart_h = FULL_CHART_HEIGHT_PX,
         rail_html = rail_html,
         part1_head = part1_head,
@@ -13922,9 +13940,6 @@ const DATASET_FIELDS_BEYOND_REGISTRY: &[&str] = &[
     "emp_stm",
     "fd_stm",
     "force_model",
-    "ic_a1",
-    "ic_a2",
-    "ic_a3",
     "ic_non_grav_dt",
     "layup_converged",
     "layup_flag",
@@ -13937,12 +13952,6 @@ const DATASET_FIELDS_BEYOND_REGISTRY: &[&str] = &[
     "notes",
     "object",
     "observer",
-    "od_a1",
-    "od_a1_sigma",
-    "od_a2",
-    "od_a2_sigma",
-    "od_a3",
-    "od_a3_sigma",
     "od_chi2",
     "od_converged",
     "orbit_delivered",
@@ -14273,6 +14282,89 @@ mod tests {
         assert!(html.contains("Plotly"), "missing chart library");
     }
 
+    /// Review E3, E7 and E1: the rows empyrean's engine refused are named on the page as empyrean's
+    /// own failures and carried into the summary; the records no row took and the rows the harness
+    /// refused are listed; a superseding page shows the owner's errata, escaped, without needing a
+    /// click.
+    #[test]
+    fn refused_rows_unmatched_records_and_errata_are_on_the_page() {
+        let rows = vec![
+            synthetic_rust_prop_row("Apophis", 0.0),
+            synthetic_rust_prop_row("Apophis", 30.0),
+        ];
+        let refused = vec![crate::schema::RefusedRow {
+            object: "Apophis".into(),
+            test_type: "propagation".into(),
+            propagation_uncertainty: "none".into(),
+            dt_days: 365.0,
+            observer: None,
+            force_model: "standard".into(),
+            reason: "empyrean FAIL (step size underflow)".into(),
+        }];
+        let mut kete = crate::comparators::ComparatorOutcome::merged("kete", 3);
+        kete.unmatched = vec!["propagation Eros dt=365 kete_time_ms".into()];
+        kete.refused = vec!["kete 2008 TC3 native epoch <off> the reference".into()];
+        let dir = tempfile::tempdir().unwrap();
+        let (html, sum) = (dir.path().join("a.html"), dir.path().join("a.json"));
+        generate_report_corrected(
+            &rows,
+            &[],
+            &html,
+            Some(&sum),
+            None,
+            &[],
+            &[kete],
+            None,
+            Some("2026-12-17"),
+            Some("Bennu's row was wrong.\n<script>x</script>"),
+            &crate::schema::DroppedRows {
+                engine_refused: refused,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let page = std::fs::read_to_string(&html).unwrap();
+        assert!(
+            page.contains("Apophis: 1 row refused by empyrean&#39;s engine")
+                || page.contains("Apophis: 1 row refused by empyrean's engine"),
+            "the page names the refused row"
+        );
+        assert!(page.contains("step size underflow"));
+        assert!(page.contains("coverage") && page.contains("no other tool"));
+        assert!(page.contains("Runner records no row took (1)"));
+        assert!(page.contains("propagation Eros dt=365 kete_time_ms"));
+        assert!(page.contains("Rows the harness refused (1)"));
+        assert!(page.contains("Corrected 2026-12-17"));
+        assert!(
+            page.contains("Bennu&#39;s row was wrong.") || page.contains("Bennu's row was wrong.")
+        );
+        assert!(
+            !page.contains("<script>x</script>"),
+            "the errata is escaped"
+        );
+        // Shown in the page's own markup (not only in the embedded data), outside any disclosure.
+        assert!(
+            page.contains("<div class=\"vr-errata\"><b>Errata</b><p>Bennu"),
+            "the errata is on the page itself"
+        );
+        let sj: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sum).unwrap()).unwrap();
+        assert_eq!(sj["n_engine_refused"], 1);
+        assert_eq!(
+            sj["engine_refused_rows"][0]["reason"],
+            "empyrean FAIL (step size underflow)"
+        );
+        assert_eq!(
+            sj["comparators"][0]["unmatched"][0],
+            "propagation Eros dt=365 kete_time_ms"
+        );
+        // Nothing given, nothing said.
+        let plain = dir.path().join("b.html");
+        generate_report(&rows, &[], &plain, None, None, &[], &[], None).unwrap();
+        let plain = std::fs::read_to_string(&plain).unwrap();
+        assert!(!plain.contains("refused by empyrean") && !plain.contains("Errata"));
+    }
+
     /// Rows with no JPL reference are named on the page and counted in the summary `ci-check`
     /// reads; with none given, neither carries a word of them.
     #[test]
@@ -14308,7 +14400,11 @@ mod tests {
             &[],
             None,
             None,
-            &named,
+            None,
+            &crate::schema::DroppedRows {
+                no_reference: named,
+                ..Default::default()
+            },
         )
         .unwrap();
         generate_report(&rows, &[], &html_b, Some(&sum_b), None, &[], &[], None).unwrap();
@@ -14768,7 +14864,7 @@ mod tests {
         // S5a: the ΔT caveat is now one clause of the ASSIST subsection's single
         // collapsed Method fold (the per-configuration agreement panels are
         // gone); it must sit inside a disclosure body, never free-standing.
-        let caveat = "ASSIST models no Marsden &Delta;T term";
+        let caveat = "of JPL's non-gravitational model and has no";
         let c = html
             .find(caveat)
             .expect("the ΔT caveat must be present in the ASSIST Method fold");
@@ -14781,6 +14877,54 @@ mod tests {
             !html.contains("<summary>ΔT exclusion</summary>"),
             "the pre-S5a ΔT-exclusion disclosure must be gone"
         );
+    }
+
+    /// The ASSIST sentence on the page is derived from the contract's `holds` and the exclusion
+    /// reasons on the rows, never written by hand: it names what ASSIST lacks, each excluded
+    /// object with its reason and delay, and says so when none is excluded.
+    #[test]
+    fn the_assist_force_model_text_is_derived_from_the_exclusion_list() {
+        let row = |obj: &str, dt: Option<f64>, why: Option<&str>| {
+            let mut r = ValidationResult::empty();
+            r.object = obj.to_string();
+            r.ic_non_grav_dt = dt;
+            if let Some(w) = why {
+                r.tool_unsupported = Some(
+                    [("assist".to_string(), w.to_string())]
+                        .into_iter()
+                        .collect(),
+                );
+            }
+            r
+        };
+        let none = assist_force_model_html(&[row("Eros", None, None)]);
+        assert!(none.contains("ASSIST holds A1, A2, A3 and g(r)"), "{none}");
+        assert!(none.contains("has no DT, AMRAT and RHO term"), "{none}");
+        assert!(
+            none.contains("No object in this run needs a term it cannot hold"),
+            "{none}"
+        );
+        let some = assist_force_model_html(&[
+            row("67P", Some(45.67), Some("force model not supported: DT")),
+            row("2I", Some(-65.13), Some("force model not supported: DT")),
+            row("Vesta", None, Some("self-perturber: x")),
+        ]);
+        assert!(
+            some.contains("2 objects in this run need a term it cannot hold"),
+            "{some}"
+        );
+        assert!(
+            some.contains("67P (force model not supported: DT; &Delta;T +45.67 d)"),
+            "{some}"
+        );
+        assert!(
+            some.contains("2I (force model not supported: DT; &Delta;T -65.13 d)"),
+            "{some}"
+        );
+        // A self-perturber is named unsupported for another reason: not in this list.
+        assert!(!some.contains("Vesta"), "{some}");
+        // Hand-written counts and names are gone from the page text.
+        assert!(!some.contains("five"), "{some}");
     }
 
     #[test]
@@ -15036,7 +15180,7 @@ mod tests {
         let rollups = rollup_channels(&results);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("summary.json");
-        write_summary(&rollups, &results, &[], &[], &path).unwrap();
+        write_summary(&rollups, &results, &[], &Default::default(), &path).unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["n_reference_declined"], 1);
@@ -15192,7 +15336,7 @@ mod tests {
         let tmp =
             std::env::temp_dir().join(format!("cov-source-summary-{}.json", std::process::id()));
         let rollups = rollup_channels(&[mk("core", "sbdb:220"), mk("python", "none")]);
-        write_summary(&rollups, &[], &[], &[], &tmp).unwrap();
+        write_summary(&rollups, &[], &[], &Default::default(), &tmp).unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&tmp).unwrap()).unwrap();
         let _ = std::fs::remove_file(&tmp);
@@ -15460,7 +15604,6 @@ mod tests {
             "id=\"s05\"",
             "id=\"s06\"",
             "id=\"s08b\"",
-            "id=\"s09b\"",
             "id=\"s10\"",
             "id=\"s12\"",
             "id=\"s13\"",
@@ -16061,7 +16204,7 @@ mod tests {
         // radar) feeds the statistics: σ_eq 1.50, n 1/1, ≤3σ 1. The VISIBLE count
         // is objects (radar_counts.len(), matching §4.1) in the numbers-only idiom.
         assert!(
-            summary.contains("σ_eq 1.50 · n 1/1 · ≤3σ 1 · 3 radar excluded"),
+            summary.contains("σ_eq 1.50 · n 1/1 · 99.73% bound 1 · 3 radar excluded"),
             "visible summary must state the excluded OBJECT count (3): {summary}"
         );
         // S4 text-to-marks: the summary line keeps numbers only; its words-naming-
@@ -17366,7 +17509,6 @@ mod tests {
         // Anchors preserved (a downstream test and deep-links depend on them).
         let s05 = at("id=\"s05\"");
         let s05c = at("id=\"s05c\"");
-        let s09b = at("id=\"s09b\"");
         let s10 = at("id=\"s10\"");
         // S5 item 1: the Part 1 head is the sticky Compare bar (#part1-bar);
         // there is no separate #part1 element any more.
@@ -17374,7 +17516,7 @@ mod tests {
         let part2 = at("id=\"part2\"");
         // The Part 1 block ends at the Part 2 head; all three relocated sections
         // now sit after it, none inside the Part 1 DOM block.
-        for (name, off) in [("s05", s05), ("s05c", s05c), ("s09b", s09b)] {
+        for (name, off) in [("s05", s05), ("s05c", s05c)] {
             assert!(
                 off > part2,
                 "{name} must be after the Part 1 block (part2 head)"
@@ -17384,13 +17526,9 @@ mod tests {
                 "{name} must not sit inside the Part 1 DOM block"
             );
         }
-        // Rail order in the DOM: 3.1 s10, 3.2 s05, 3.3 s09b, then appendix s05c.
+        // Rail order in the DOM: 3.1 s10, 3.2 s05, then appendix s05c.
         assert!(s10 < s05, "s10 (3.1) must precede s05 (3.2)");
-        assert!(s05 < s09b, "s05 (3.2) must precede s09b (3.3)");
-        assert!(
-            s09b < s05c,
-            "s09b must precede the appendix methodology s05c"
-        );
+        assert!(s05 < s05c, "s05 must precede the appendix methodology s05c");
         // The appendix sections must be flex SIBLINGS of the covariance section
         // s12, never DOM descendants of it. A stray unclosed <div> inside the
         // covariance block nests s05c/s13 under s12 so their CSS `order` is
@@ -18841,87 +18979,6 @@ mod tests {
             4,
             "the glyph table defines the four states once"
         );
-    }
-
-    #[test]
-    fn nongrav_verdict_and_coeff_cells_use_marks_not_words() {
-        let html = render_synthetic_html();
-        // Coeff definitions stated exactly once, on the column-header hover.
-        assert_eq!(
-            html.matches("A1 radial · A2 transverse · A3 normal")
-                .count(),
-            1,
-            "the A1/A2/A3 definitions must appear once, on the Coeff header hover"
-        );
-        assert!(
-            html.contains("<th title=\"A1 radial · A2 transverse · A3 normal\">Coeff</th>"),
-            "Coeff header must carry the definitions on its hover"
-        );
-        // Per-row coeff cells read only the label; the sub-labels are gone.
-        assert!(
-            html.contains("${c.label}</td>"),
-            "coeff cell renders only the label"
-        );
-        for sub in ["sub: 'radial'", "sub: 'transverse'", "sub: 'normal'"] {
-            assert!(
-                !html.contains(sub),
-                "the per-row coeff sub-label {sub} must be gone"
-            );
-        }
-        // S3 item 3: one row per (object, coefficient). The per-channel `Channel`
-        // column and the separate `Result` verdict column are gone from the §3.3
-        // table (scoped, since the §1.2A outliers fold has its own Channel column);
-        // the rust, cli and python channels collapse into one agreement column and
-        // the absent C ABI channel `c` is one hatched column.
-        let ng = {
-            let s = html.find("id=\"s09b\"").expect("3.3 non-grav section");
-            let e = html[s..]
-                .find("id=\"part4\"")
-                .map(|i| s + i)
-                .unwrap_or(html.len());
-            &html[s..e]
-        };
-        assert!(
-            !ng.contains(">Channel</th>"),
-            "the §3.3 per-channel Channel column must be gone"
-        );
-        assert!(
-            !ng.contains("Result</th>") && !html.contains("pass ? '·' : '✕'"),
-            "the separate Result glyph column must be gone (z carries the verdict)"
-        );
-        assert!(
-            html.contains(">channels</th>") && html.contains(">c</th>"),
-            "the new columns are the channels-agreement column and the c column"
-        );
-        // The rust/cli/python agreement collapses: a mark when they agree, else
-        // the differing channel named.
-        assert!(
-            html.contains("rust, cli, python agree on fit and verdict")
-                && html.contains("differ from rust:"),
-            "the agreement column must collapse rust/cli/python with a named-difference fallback"
-        );
-        // The absent c channel is one hatched column, not a hatched row.
-        assert!(
-            html.contains("c (C ABI) emitted no non-grav row this run"),
-            "the absent c channel must be one hatched column with its reason"
-        );
-        // One row per (object, coefficient): the object cell spans coeffs.length,
-        // never the old channels × coeffs count.
-        assert!(
-            html.contains("rowspan=\"${coeffs.length}\"") && !html.contains("const totalSubRows"),
-            "the object cell must span one row per coefficient, not per channel × coefficient"
-        );
-        // The z cell still carries the pass/fail verdict on its colour and hover.
-        assert!(
-            html.contains("pass · |z| ≤ 3σ") && html.contains("fail · |z| > 3σ"),
-            "the z cell must carry the |z| ≤ 3 verdict on its hover"
-        );
-        for word in ["'PASS'", "'FAIL'", ">FAIL</td>", ">PASS</td>"] {
-            assert!(
-                !html.contains(word),
-                "a verdict word {word} still renders as a cell"
-            );
-        }
     }
 
     #[test]
@@ -21036,7 +21093,7 @@ mod tests {
             "4.2 renders its on-page title"
         );
         // The P.n section numbers carry no lone slot letter any more.
-        for n in ["3.1", "3.2", "3.3", "4.1"] {
+        for n in ["3.1", "3.2", "4.1"] {
             assert!(
                 html.contains(&format!("<div class=\"section-num\">{n}</div>")),
                 "section number {n} present without a lone letter"
@@ -21080,9 +21137,7 @@ mod tests {
             }
         }
         // Parts 3–4 and the appendix are flat entries, in the tree order.
-        for sec in [
-            "s10", "s05", "s09b", "s12", "s15", "s01", "s01b", "s05c", "s13",
-        ] {
+        for sec in ["s10", "s05", "s12", "s15", "s01", "s01b", "s05c", "s13"] {
             assert!(
                 rail.contains(&format!("data-target=\"{sec}\"")),
                 "rail missing entry {sec}"
@@ -21112,7 +21167,6 @@ mod tests {
             "part3",
             "s10",
             "s05",
-            "s09b",
             "part4",
             "s12",
             "s15",
@@ -21166,33 +21220,6 @@ mod tests {
         assert!(
             html.contains(">log-score absent</div>"),
             "the log-score-absent mark stays"
-        );
-    }
-
-    #[test]
-    fn s3_item3_nongrav_one_row_per_coeff_with_agreement_and_c_hatched() {
-        let html = render_synthetic_html();
-        assert!(
-            html.contains("rowspan=\"${coeffs.length}\"") && !html.contains("const totalSubRows"),
-            "one row per (object, coefficient), not per channel × coefficient"
-        );
-        let ng = {
-            let s = html.find("id=\"s09b\"").expect("3.3 non-grav section");
-            let e = html[s..]
-                .find("id=\"part4\"")
-                .map(|i| s + i)
-                .unwrap_or(html.len());
-            &html[s..e]
-        };
-        assert!(
-            ng.contains(">channels</th>")
-                && ng.contains(">c</th>")
-                && !ng.contains(">Channel</th>"),
-            "rust/cli/python collapse to one agreement column; c is its own column"
-        );
-        assert!(
-            html.contains("c (C ABI) emitted no non-grav row this run"),
-            "the absent c channel is one hatched column with its reason"
         );
     }
 
@@ -23156,11 +23183,6 @@ console.log('ok');
             offenders.is_empty(),
             "computed row-field keys the dataset projection cannot see: {offenders:?}"
         );
-        // The non-grav coefficient fields are literal names in one table.
-        for f in ["od_a1", "od_a2_sigma", "ic_a3"] {
-            assert!(js_reads_field(&js, f), "NG_FIELDS lost {f}");
-            assert!(dataset_row_fields().contains(&f), "{f} is not projected");
-        }
     }
 
     #[test]

@@ -97,6 +97,40 @@ def test_a_response_in_the_wrong_frame_or_scale_or_units_is_refused_by_name():
         H.check_header("vectors", req, "nothing")
 
 
+def test_a_response_for_another_body_is_refused_by_name():
+    """Review E14: the mint checks Horizons' `Target body name` against the requested object, by the
+    reader's rule (src/horizons_ref.rs `target_name_matches`)."""
+    vec = recorded(VEC_FILE)["response"]["result"]
+    assert "Target body name: 101955 Bennu" in vec
+    req = H.vectors_request("101955;", Decimal("50087.0"))
+    other = vec.replace("101955 Bennu (1999 RQ36)", "99942 Apophis (2004 MN4)")
+    assert other != vec
+    with pytest.raises(H.MintError, match="99942 Apophis.*101955"):
+        H.check_header("vectors", req, other)
+    eph = recorded(EPH_FILE)["response"]["result"]
+    ereq = H.ephemeris_request("101955;", "500", Decimal("50087.0"))
+    with pytest.raises(H.MintError, match="not the body"):
+        H.check_header("ephemeris", ereq, eph.replace("101955 Bennu (1999 RQ36)", "433 Eros (A898 PA)"))
+    with pytest.raises(H.MintError, match="names no target body"):
+        H.check_header("vectors", req, re.sub(r"Target body name:[^\n]*\n", "", vec))
+
+
+def test_the_target_rule_covers_every_command_form_of_the_catalog():
+    ok = [
+        ("99942;", "99942 Apophis (2004 MN4)"),
+        ("'99942;'", "99942 Apophis (2004 MN4)"),
+        ("10", "Sun (10)"),
+        ("DES=2024 YR4;", "(2024 YR4)"),
+        ("DES=103P;CAP;NOFRAG", "103P/Hartley 2"),
+        ("DES=2I;", "Borisov (C/2019 Q4)"),
+        ("DES=3I;", "ATLAS (C/2025 N1)"),
+    ]
+    for cmd, name in ok:
+        assert H.target_name_matches(cmd, name), (cmd, name)
+    for cmd, name in [("99942;", "999420 Other"), ("99942;", "Apophis"), ("10", "Mercury (199)"), ("DES=2I;", "ATLAS (C/2025 N1)"), ("x", "x")]:
+        assert not H.target_name_matches(cmd, name), (cmd, name)
+
+
 def _page(jd):
     return f"header\n$$SOE\n{jd} = A.D. x TDB \n X = 1\n$$EOE\n"
 

@@ -48,8 +48,9 @@ pub struct Measurement {
     /// independently checkable, never passed (and never violated).
     #[serde(default)]
     pub unchecked: bool,
-    /// Not a measurement: the merge saw this tool run what the gate checks and expects at least
-    /// one checked measurement of it. A (gate, tool) expected and never measured is a failure.
+    /// Not a measurement: the merge saw this tool run what the gate checks on `object` and expects
+    /// a checked measurement of it. A (gate, tool, object) expected and never measured is a
+    /// failure, named by each of its three.
     #[serde(default)]
     pub expected: bool,
 }
@@ -84,12 +85,14 @@ thread_local! {
     static RECORDED: RefCell<Vec<Measurement>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Record that `tool` ran what `gate` checks, so the gate must measure it.
-pub fn expect(gate: &str, tool: &str) {
+/// Record that `tool` ran what `gate` checks on `object`, so the gate must measure that object for
+/// that tool. One measurement of one object used to satisfy the gate for every object of the tool
+/// (review E13): a tool that ran 50 objects and was measured on one passed.
+pub fn expect(gate: &str, tool: &str, object: &str) {
     record(Measurement {
         gate: gate.into(),
         tool: tool.into(),
-        object: String::new(),
+        object: object.into(),
         dt_days: 0.0,
         value: 0.0,
         limit: 0.0,
@@ -135,21 +138,22 @@ pub fn failures(ms: &[Measurement]) -> Vec<String> {
         .filter(|m| m.violated())
         .map(Measurement::line)
         .collect();
-    // Per (gate, tool): a tool that ran what a gate checks must have a checked measurement of it.
-    let mut want: Vec<(&str, &str)> = ms
+    // Per (gate, tool, object): a tool that ran what a gate checks on an object must have a checked
+    // measurement of THAT object. Each one missing is named.
+    let mut want: Vec<(&str, &str, &str)> = ms
         .iter()
         .filter(|m| m.expected)
-        .map(|m| (m.gate.as_str(), m.tool.as_str()))
+        .map(|m| (m.gate.as_str(), m.tool.as_str(), m.object.as_str()))
         .collect();
     want.sort_unstable();
     want.dedup();
-    for (g, t) in want {
+    for (g, t, o) in want {
         if !ms
             .iter()
-            .any(|m| !m.expected && !m.unchecked && m.gate == g && m.tool == t)
+            .any(|m| !m.expected && !m.unchecked && m.gate == g && m.tool == t && m.object == o)
         {
             out.push(format!(
-                "invariant {g}: {t} ran but no measurement of it was recorded; a gate that measured nothing proves nothing"
+                "invariant {g}: {t} ran {o} but no measurement of it was recorded; a gate that measured nothing proves nothing"
             ));
         }
     }
@@ -225,6 +229,12 @@ pub fn measure_rows(rows: &[crate::schema::ValidationResult]) {
                 expected: false,
             });
         }
+        // The channel ran this object at dt = 0 from the catalog state, so it must be measured.
+        expect(
+            ZERO_PROPAGATION,
+            &format!("channel:{}", r.channel),
+            &r.object,
+        );
         if let Some(p) = r.emp_pos_au {
             record(Measurement {
                 gate: ZERO_PROPAGATION.into(),
@@ -316,35 +326,83 @@ mod tests {
         assert!(!ms[2].violated());
     }
 
-    /// A tool that ran propagation and has no measurement fails even while other tools keep the
-    /// gate alive: the gate is checked per (gate, tool), not per gate. Mutation: drop the
-    /// per-tool loop in `failures` and this fails.
+    /// A tool that ran an object and has no measurement of THAT object fails even while the tool is
+    /// measured on other objects and other tools keep the gate alive: the gate is checked per
+    /// (gate, tool, object), not per gate or per tool (review E13). Mutation: key the check on
+    /// (gate, tool) again and the Eros failure vanishes.
     #[test]
-    fn a_tool_that_ran_but_was_never_measured_fails_its_gate_though_others_were() {
-        let mut ms = all_gates_measured(0.0); // grss measured on every gate
-        expect(ZERO_PROPAGATION, "oorb");
-        let _ = take_recorded(); // (expect() writes to the thread's recorder; build it by hand)
-        ms.push(Measurement {
-            gate: ZERO_PROPAGATION.into(),
-            tool: "oorb".into(),
-            object: String::new(),
+    fn a_tool_that_ran_an_object_but_was_never_measured_on_it_fails_naming_it() {
+        let mut ms = all_gates_measured(0.0); // grss measured on Bennu on every gate
+        let expected = |gate: &str, tool: &str, object: &str| Measurement {
+            gate: gate.into(),
+            tool: tool.into(),
+            object: object.into(),
             dt_days: 0.0,
             value: 0.0,
             limit: 0.0,
             unchecked: false,
             expected: true,
-        });
+        };
+        // grss ran Bennu and Eros; only Bennu was measured.
+        ms.push(expected(ZERO_PROPAGATION, "grss", "Bennu"));
+        ms.push(expected(ZERO_PROPAGATION, "grss", "Eros"));
         let f = failures(&ms);
         assert_eq!(f.len(), 1, "{f:?}");
         assert!(
-            f[0].contains("zero_propagation") && f[0].contains("oorb") && f[0].contains("ran but"),
+            f[0].contains("zero_propagation")
+                && f[0].contains("grss")
+                && f[0].contains("Eros")
+                && f[0].contains("ran Eros but"),
             "{f:?}"
         );
-        // Once oorb is measured the gate passes.
-        let mut ok = m(ZERO_PROPAGATION, 0.0, ZERO_PROPAGATION_LIMIT_KM);
-        ok.tool = "oorb".into();
-        ms.push(ok);
-        assert!(failures(&ms).is_empty());
+        // A tool never measured at all is named too, once per object.
+        ms.push(expected(ZERO_PROPAGATION, "oorb", "Bennu"));
+        ms.push(expected(ZERO_PROPAGATION, "oorb", "Apophis"));
+        assert_eq!(failures(&ms).len(), 3);
+        // Measuring each missing (tool, object) clears exactly its own line.
+        let mut eros = m(ZERO_PROPAGATION, 0.0, ZERO_PROPAGATION_LIMIT_KM);
+        eros.object = "Eros".into();
+        ms.push(eros);
+        assert_eq!(failures(&ms).len(), 2);
+        // An unchecked value does not satisfy an expectation.
+        let mut unchecked = m(ZERO_PROPAGATION, 0.0, ZERO_PROPAGATION_LIMIT_KM);
+        unchecked.tool = "oorb".into();
+        unchecked.object = "Bennu".into();
+        unchecked.unchecked = true;
+        ms.push(unchecked);
+        assert_eq!(failures(&ms).len(), 2);
+        for object in ["Bennu", "Apophis"] {
+            let mut ok = m(ZERO_PROPAGATION, 0.0, ZERO_PROPAGATION_LIMIT_KM);
+            ok.tool = "oorb".into();
+            ok.object = object.into();
+            ms.push(ok);
+        }
+        assert!(failures(&ms).is_empty(), "{:?}", failures(&ms));
+    }
+
+    /// The channel gate: a channel whose dt = 0 propagation row has the catalog state but no
+    /// position of its own (the engine failed it) is an expected measurement that is missing.
+    #[test]
+    fn a_channel_row_with_no_position_is_an_expected_measurement_that_fails() {
+        let _ = take_recorded();
+        let mut r = row("python", [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        r.emp_pos_au = None;
+        measure_rows(&[r]);
+        let mut got = take_recorded();
+        assert!(
+            got.iter().any(|x| x.expected
+                && x.gate == ZERO_PROPAGATION
+                && x.tool == "channel:python"
+                && x.object == "Bennu"),
+            "{got:?}"
+        );
+        got.extend(all_gates_measured(0.0));
+        let f = failures(&got);
+        assert!(
+            f.iter()
+                .any(|l| l.contains("channel:python") && l.contains("Bennu")),
+            "{f:?}"
+        );
     }
 
     #[test]
@@ -383,7 +441,10 @@ mod tests {
         )];
         measure_rows(&rows);
         let got = take_recorded();
-        assert_eq!(got.len(), 2, "{got:?}");
+        // Two measurements, and the expectation that the channel is measured on this object.
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert_eq!(got.iter().filter(|x| x.expected).count(), 1);
+        let got: Vec<Measurement> = got.into_iter().filter(|x| !x.expected).collect();
         let zp = got.iter().find(|x| x.gate == ZERO_PROPAGATION).unwrap();
         assert_eq!(zp.tool, "channel:python");
         assert!((zp.value - 5.0e-3).abs() < 1e-6, "{}", zp.value);

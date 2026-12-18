@@ -14,12 +14,17 @@ How it works
 OrbFit's production workflow (the one the MPC uses to maintain its NEO
 catalog) never does blind IOD on a long arc: it always refines a *prior*
 orbit against the astrometry. `neofit2.x` is that refit step. We drive it
-exactly as the MPC does, but seed the prior orbit from empyrean's initial
-conditions instead of from a previous MPC solution:
+exactly as the MPC does, but seed the prior orbit from an IOD-sized random
+offset of JPL's orbit instead of from a previous MPC solution: OrbFit cannot
+start from observations alone, and the engine returns no initial orbit to give
+it. The start is the harness's `od_start` (the same one GRSS is given; its size
+kete's measured IOD distance from JPL, its direction a seeded draw on JPL's
+covariance; `src/od_start.rs`), never JPL's orbit and never a default:
 
-  1. **Seed** — each OD object's initial condition (Cartesian state at
-     `epoch_mjd_tdb`) is taken from the plan (the object's propagation /
-     ephemeris rows carry `ic_pos_au` / `ic_vel_au_d`, ICRF, SSB-centered).
+  1. **Seed** — each OD object's start (Cartesian state at `epoch_mjd_tdb`)
+     is the sidecar's `od_start`, an IOD-sized offset of the object's catalog
+     state (ICRF, SSB-centered; the object's propagation / ephemeris rows
+     carry the JPL catalog state it is an offset of).
      OrbFit's osculating elements are *heliocentric*: the plan's sidecar
      (`--tool-inputs`, written by `strip-plan`) carries the state already
      made heliocentric by empyrean at the IC epoch, with the epoch in TT. The
@@ -37,16 +42,17 @@ conditions instead of from a previous MPC solution:
      fallback: a row with no prepared heliocentric input is refused by name,
      and every row records the seed's origin.
 
-     This is a *refit from empyrean's IC*, not an independent
+     This is a *refit from an IOD-sized start*, not an independent
      initial-orbit determination: the seed lands the differential
-     correction in the right basin; the observations pin the orbit.
+     correction in the basin; the observations pin the orbit.
 
   2. **Fit** — `neofit2.x < input` (the `input` file holds the
      designation) with the MPC's production option file:
        - `neofit.nop.std` for gravity-only objects,
-       - `neofit.nop.ngr` (identical but `.ngr_opt=.T.`) when the plan
-         row carries a non-gravitational signal (`ic_a1`/`ic_a2`/`ic_a3`
-         populated and non-zero) — e.g. Apophis, Phaethon, 2024 YR4.
+       - `neofit.nop.ngr` (identical but `.ngr_opt=.T.`, which fits A2) when
+         the object's OD row names any of A1, A2, A3 among the terms JPL
+         estimated (`od_estimate_terms`, from the tool-inputs sidecar: names
+         only, never JPL's values) — e.g. Apophis, Phaethon, 2024 YR4.
      Observations come from `mpcobs/<desig>.psv` (the ADES PSV fixtures);
      `neofit2.x` ingests `.psv` directly and applies the `gaiaDR2_mix`
      error model + CMC2003 outlier rejection.
@@ -569,22 +575,26 @@ def _lookup_ic(
                 "ic_pos_au": row["ic_pos_au"],
                 "ic_vel_au_d": row["ic_vel_au_d"],
                 "epoch_mjd_tdb": row["epoch_mjd_tdb"],
-                "ic_a1": row.get("ic_a1"),
-                "ic_a2": row.get("ic_a2"),
-                "ic_a3": row.get("ic_a3"),
                 "tool_inputs": row.get("tool_inputs"),
             }
             break
     return ic
 
 
-def _is_nongrav(ic: Dict[str, Any]) -> bool:
-    """True if the IC carries a non-gravitational signal (A1/A2/A3)."""
-    for key in ("ic_a1", "ic_a2", "ic_a3"):
-        v = ic.get(key)
-        if v is not None and v != 0.0:
-            return True
-    return False
+def _estimate_terms(object_name: str, rows_by_object: Dict[str, List[Dict[str, Any]]]) -> Optional[List[str]]:
+    """The NAMES of the non-gravitational terms JPL estimated for the object (`A1`, `A2`, `A3`,
+    `DT`, `AMRAT`, `RHO`), attached from the tool-inputs sidecar to the object's OD rows; `None`
+    when the sidecar has no record for it. Names only: no JPL value reaches OrbFit."""
+    for row in rows_by_object.get(object_name, []):
+        if row.get("od_estimate_terms") is not None:
+            return list(row["od_estimate_terms"])
+    return None
+
+
+def _is_ngr(terms: List[str]) -> bool:
+    """Whether OrbFit's non-gravitational option file (`neofit.nop.ngr`, which fits A2) is used:
+    the fit is told to estimate when JPL estimated any of A1, A2, A3. OrbFit estimates A2 only."""
+    return any(t in terms for t in ("A1", "A2", "A3"))
 
 
 # ───────────────────────────────────────────────────────────────────
@@ -654,7 +664,8 @@ def process_od_row(
     specific, loud message) with the fit fields left unpopulated — never a
     silent skip or defaulted value.
     """
-    out = dict(row)
+    # Sidecar inputs attached to the row are inputs, not results: they do not travel on.
+    out = {k: v for k, v in row.items() if k not in tool_inputs.SIDECAR_ROW_KEYS}
     out["channel"] = "orbfit"
     out["source_version"] = source_version
     out["orbfit_version"] = source_version
@@ -692,7 +703,6 @@ def process_od_row(
 
     # Run under the excluded body's own name, so neofit2.x leaves it out.
     desig = leave_out if leave_out is not None else _orbfit_designation(object_name)
-    is_ngr = _is_nongrav(ic)
 
     # OrbFit's osculating elements are heliocentric ecliptic: empyrean prepared the seed (the
     # sidecar's `orbfit` input: heliocentric ECLM J2000, au, au/day, epoch as an MJD in TT).
@@ -701,8 +711,26 @@ def process_od_row(
     if inp is None or {k: inp.get(k) for k in want} != want:
         return fail("the plan row carries no heliocentric seed prepared for OrbFit "
                     f"(tool_inputs['orbfit']: {inp})")
-    out["orbfit_seed_origin"] = "heliocentric (prepared by empyrean)"
-    seed_eq0 = write_eq0_seed(desig, inp["pos"], inp["vel"], inp["epoch_mjd"])
+    # OrbFit cannot start from observations alone (`neofit2.x` refits a prior): its start is the
+    # IOD-sized random offset of JPL's orbit the harness drew, the same one GRSS is given, in this
+    # basis; never JPL's orbit and never a default. An object with no start is refused by name.
+    try:
+        start_in, start_used = tool_inputs.od_start_input(
+            object_name, tool_inputs.od_start_entry(row), "orbfit", want, ic["epoch_mjd_tdb"], None, None,
+        )
+    except tool_inputs.OdStartError as e:
+        return fail(str(e))
+    out["orbfit_seed_origin"] = "heliocentric; IOD-sized offset of JPL's orbit (prepared by empyrean)"
+    out["orbfit_od_start"] = start_used
+    seed_eq0 = write_eq0_seed(desig, start_in["pos"], start_in["vel"], start_in["epoch_mjd"])
+
+    terms = _estimate_terms(object_name, rows_by_object)
+    if terms is None:
+        return fail(
+            f"{object_name}: no od_estimate_terms: run with --tool-inputs (strip-plan writes the "
+            "NAMES JPL estimated beside the plan)"
+        )
+    is_ngr = _is_ngr(terms)
 
     t0 = time.monotonic()
     res, err = run_neofit_container(
@@ -840,6 +868,8 @@ def main() -> int:
         plan = json.load(f)
     rows = plan if isinstance(plan, list) else plan.get("rows", [])
     tool_inputs.attach(rows, args.tool_inputs)
+    tool_inputs.attach_od_terms(rows, args.tool_inputs)
+    tool_inputs.attach_od_start(rows, args.tool_inputs)
 
     rows_by_object: Dict[str, List[Dict[str, Any]]] = {}
     for r in rows:

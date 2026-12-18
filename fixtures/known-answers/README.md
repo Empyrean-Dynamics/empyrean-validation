@@ -1,9 +1,10 @@
 # Known answers
 
-- `horizons/`: Horizons references minted by the rehearsal-1 mint, which sent every epoch as a
-  JULIAN-DATE input (`TLIST_TYPE=JD`). They are kept for the reader's parse tests and are labelled
-  JD-input in the tests that read them. They are replaced by MJD-input mints (`TLIST_TYPE=MJD`) after
-  the next rehearsal.
+- `horizons/`: Horizons references copied from the pinned snapshot `2026-12-17-c3f7d9c4ccea` (full
+  mint, run 49969898821), which sent every epoch as a MODIFIED-JULIAN-DATE input (`TLIST_TYPE=MJD`)
+  with the suite's own client. Each file has the same key as in the snapshot. The 2P/Encke entries
+  are at MJD 60742.0, the SBDB epoch of the snapshot (the rehearsal-1 files were at 60735.0, the
+  epoch of the SBDB solution then). The reader's tests read them and assert the printed values.
 - `horizons-old-engine/`: tables minted by the engine's own client (a TDB value labelled TT); the
   reader must refuse them as an epoch scale mismatch.
 - `horizons-probe/`: recorded responses of the live probe that measured Horizons' input

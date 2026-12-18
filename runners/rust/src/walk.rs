@@ -2325,6 +2325,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "kernel-tests")]
     /// The suite's `2008 TC3` optical fixture (883 rows, ≥ 25 stations),
     /// loaded + fit through the same wrapper → C-ABI → core path as the suite.
     /// Fails by name if the ephemeris data tier is unavailable.
@@ -2361,6 +2362,7 @@ mod tests {
         Some(r)
     }
 
+    #[cfg(feature = "kernel-tests")]
     /// The delivered (law, σ-source, n) for one station's SELECTED rows,
     /// requiring the station to resolve uniformly (what the per-station
     /// provenance rollup records).
@@ -2393,6 +2395,7 @@ mod tests {
     /// This is the test the layer-build mutations trip (drop the build → the
     /// listed stations fall to the global law; swap the two laws → the per-
     /// station laws disagree).
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn mixed_law_per_station_resolution_lands_without_a_preset() {
         let arm = mixed_law_arm(vec![
@@ -2449,6 +2452,7 @@ mod tests {
     /// so a regression BACK to preset-first is exactly what flips this test.
     /// The per-station LAW lands regardless of preset (the law resolves on a
     /// pass separate from σ).
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn with_a_preset_a_user_rule_wins_its_station_layer_first() {
         let arm = mixed_law_arm(vec![
@@ -2502,6 +2506,7 @@ mod tests {
     /// taking the first. The bound is the median of the station's own
     /// selected-row epochs (measured from a prior unbounded fit), so the split
     /// is guaranteed to land on both sides.
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn a_time_split_station_resolution_fails_loudly() {
         // Unbounded fit first: learn 084's selected-row epoch span.

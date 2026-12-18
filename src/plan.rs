@@ -199,28 +199,18 @@ pub fn build_plan(
     eprintln!("Fetching initial conditions and reference values...");
 
     for obj in objects {
-        // 1. SBDB → IC epoch + non-grav parameters.
-        let sbdb = match empyrean::query_sbdb(&[obj.sbdb_query], Some(sbdb_cache_dir)) {
-            Ok(b) if !b.orbits.is_empty() => b,
-            Ok(_) => {
-                return Err(missing_input(
-                    obj.name,
-                    InputProduct::Sbdb,
-                    obj.sbdb_query,
-                    sbdb_cache_dir,
-                    "SBDB query returned no orbits",
-                ));
-            }
-            Err(e) => {
-                return Err(missing_input(
-                    obj.name,
-                    InputProduct::Sbdb,
-                    obj.sbdb_query,
-                    sbdb_cache_dir,
-                    &e.to_string(),
-                ));
-            }
-        };
+        // 1. JPL's non-gravitational model, read raw from the pinned SBDB record. The engine's
+        //    SBDB reader is never consulted for a reference (its Marsden alpha is 0.1113, not
+        //    JPL's 0.1112620426: bead empyrean-xm3k8).
+        let jpl_ng = crate::seed::load_nongrav(obj.sbdb_query, sbdb_cache_dir).map_err(|e| {
+            missing_input(
+                obj.name,
+                InputProduct::Sbdb,
+                obj.sbdb_query,
+                sbdb_cache_dir,
+                &e,
+            )
+        })?;
         // The catalog epoch is the epoch SBDB publishes its state and covariance together (the
         // covariance block's), never the orbit-element epoch: every Horizons reference below is
         // built at it plus each dt. An object whose record publishes no covariance has no catalog
@@ -238,38 +228,30 @@ pub fn build_plan(
             }
         };
 
-        // 2. Horizons IC at SBDB epoch, read by the suite's own reader.
-        let (ic_pos, ic_vel) = match read_vectors(horizons_cache_dir, obj.horizons_command, epoch) {
-            Ok(h) => (h.pos_au, h.vel_au_d),
-            Err(e) => return Err(e.for_object(obj.name, InputProduct::HorizonsVectors)),
-        };
+        // 2. No initial state here. A row starts from the CATALOG state (JPL's SBDB state at the
+        //    catalog epoch, converted by the engine), which `jpl_fit::apply_catalog_state` sets and
+        //    refuses by name when it cannot; the plan never carries Horizons' vector as a row's start
+        //    (it used to, until the caller overwrote it: a plan built and used without that step
+        //    started every row from the reference it is compared with, review E14). Horizons is the
+        //    reference at each horizon below, the dt = 0 one included.
 
-        // Marsden non-grav from SBDB. SBDB defaults to inverse_square for
-        // asteroids and water-ice for comets. `dt` is the SBDB time-delay
-        // (days) applied to g(r) — non-zero for Jupiter-family comets and
-        // some interstellar objects (67P=+45.7d, 2I/Borisov=−65.1d).
-        let (a1, a2, a3, g_alpha, g_r0, g_m, g_n, g_k, ng_dt) = {
-            let o = &sbdb.orbits[0];
-            // The wrapper carries the Marsden g(r) parameters as flat
-            // fields with an all-zero sentinel for the inverse-square
-            // default; the plan rows record the canonical inverse-square
-            // constants (α=1, r0=1, m=2, n=0, k=0) in that case, exactly
-            // as the engine-typed client did.
-            let has_g = o.ng_alpha != 0.0
-                || o.ng_r0 != 0.0
-                || o.ng_m != 0.0
-                || o.ng_n != 0.0
-                || o.ng_k != 0.0;
-            let (ga, gr0, gm, gn, gk) = if has_g {
-                (o.ng_alpha, o.ng_r0, o.ng_m, o.ng_n, o.ng_k)
-            } else {
-                (1.0, 1.0, 2.0, 0.0, 0.0)
-            };
-            (o.a1, o.a2, o.a3, ga, gr0, gm, gn, gk, o.non_grav_dt)
-        };
+        // JPL's Marsden terms, exactly as SBDB lists them (A1..A3, DT, ALN, R0, NM, NN, NK); a
+        // g(r) parameter the record omits takes the Marsden water-sublimation constant
+        // (`seed::JPL_DEFAULT_*`; JPL documents no default, the choice is measured).
+        let (a1, a2, a3, g_alpha, g_r0, g_m, g_n, g_k, ng_dt) = (
+            jpl_ng.a1,
+            jpl_ng.a2,
+            jpl_ng.a3,
+            jpl_ng.g[0],
+            jpl_ng.g[1],
+            jpl_ng.g[2],
+            jpl_ng.g[3],
+            jpl_ng.g[4],
+            jpl_ng.dt,
+        );
 
         eprintln!(
-            "  {}: epoch={:.1} MJD TDB (Horizons IC, a1={:.2e}, dt={:?})",
+            "  {}: catalog epoch={:.1} MJD TDB (a1={:.2e}, dt={:?})",
             obj.name, epoch, a1, ng_dt
         );
 
@@ -362,8 +344,6 @@ pub fn build_plan(
                         epoch,
                         dt,
                         tier,
-                        ic_pos,
-                        ic_vel,
                         (a1, a2, a3, g_alpha, g_r0, g_m, g_n, g_k, ng_dt),
                         ref_pos,
                         ref_vel,
@@ -392,8 +372,6 @@ pub fn build_plan(
                         epoch,
                         dt,
                         obs,
-                        ic_pos,
-                        ic_vel,
                         (a1, a2, a3, g_alpha, g_r0, g_m, g_n, g_k, ng_dt),
                         hor,
                         Some(&tag),
@@ -550,8 +528,6 @@ fn propagation_plan_row(
     epoch: f64,
     dt: f64,
     tier: &str,
-    ic_pos: [f64; 3],
-    ic_vel: [f64; 3],
     nongrav: (f64, f64, f64, f64, f64, f64, f64, f64, Option<f64>),
     ref_pos: [f64; 3],
     ref_vel: [f64; 3],
@@ -569,8 +545,9 @@ fn propagation_plan_row(
     r.force_model = tier.to_string();
     r.test_type = test_types::PROPAGATION.to_string();
     r.channel = channels::PLAN.to_string();
-    r.ic_pos_au = Some(ic_pos);
-    r.ic_vel_au_d = Some(ic_vel);
+    // The start state is set by `jpl_fit::apply_catalog_state`, never here.
+    r.ic_pos_au = None;
+    r.ic_vel_au_d = None;
     r.ic_a1 = Some(a1);
     r.ic_a2 = Some(a2);
     r.ic_a3 = Some(a3);
@@ -599,8 +576,6 @@ fn ephemeris_plan_row(
     epoch: f64,
     dt: f64,
     obs_code: &str,
-    ic_pos: [f64; 3],
-    ic_vel: [f64; 3],
     nongrav: (f64, f64, f64, f64, f64, f64, f64, f64, Option<f64>),
     hor: &ObserverRef,
     uncertainty: Option<&str>,
@@ -617,8 +592,9 @@ fn ephemeris_plan_row(
     r.test_type = test_types::EPHEMERIS.to_string();
     r.channel = channels::PLAN.to_string();
     r.observer = Some(obs_code.to_string());
-    r.ic_pos_au = Some(ic_pos);
-    r.ic_vel_au_d = Some(ic_vel);
+    // The start state is set by `jpl_fit::apply_catalog_state`, never here.
+    r.ic_pos_au = None;
+    r.ic_vel_au_d = None;
     r.ic_a1 = Some(a1);
     r.ic_a2 = Some(a2);
     r.ic_a3 = Some(a3);
@@ -1151,6 +1127,23 @@ mod tests {
         .unwrap();
     }
 
+    /// A recorded table with its `Target body name` line naming `body`: the synthesized tables of
+    /// these tests stand in for another object's, and the reader checks the printed body against the
+    /// command asked for.
+    fn with_target(table: &str, body: &str) -> String {
+        table
+            .lines()
+            .map(|l| {
+                if l.trim_start().starts_with("Target body name:") {
+                    format!("Target body name: {body}")
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// 2020 CD3 with Horizons declining its two earliest horizons (the real refusals, sealed in the
     /// snapshot): for EVERY tool, no row at those horizons is planned, each is named with Horizons'
     /// boundary, and every other horizon and the object's orbit-determination rows are planned as
@@ -1191,12 +1184,16 @@ mod tests {
                 &if refused {
                     vec_refusal.clone()
                 } else {
-                    with_printed_jd(&vec_table, &jd)
+                    with_target(&with_printed_jd(&vec_table, &jd), "(2020 CD3)")
                 },
             );
             if !refused {
                 let skey = crate::inputs::vectors_key("10", target);
-                write_entry_file(tmp.path(), &skey, &with_printed_jd(&vec_table, &jd));
+                write_entry_file(
+                    tmp.path(),
+                    &skey,
+                    &with_target(&with_printed_jd(&vec_table, &jd), "Sun (10)"),
+                );
             }
             let tt = crate::adapter::Engine::mjd_tt_of_tdb(&engine, target).unwrap();
             for obs in OBSERVER_CODES {
@@ -1208,13 +1205,24 @@ mod tests {
                 let body = if refused {
                     obs_refusal.clone()
                 } else {
-                    with_printed_jd(&obs_table, &format!("{:.10}", tt + 2_400_000.5))
+                    with_target(
+                        &with_printed_jd(&obs_table, &format!("{:.10}", tt + 2_400_000.5)),
+                        "(2020 CD3)",
+                    )
                 };
                 write_entry_file(tmp.path(), &okey, &body);
             }
         }
         let (plan, no_ref) =
             build_plan(&[obj], &PlanConfig::default(), &sbdb, tmp.path(), &engine).unwrap();
+        // No row starts from Horizons' vector (review E14): the start state is the catalog's,
+        // set afterwards by `apply_catalog_state`, which refuses by name what it cannot set.
+        assert!(
+            plan.iter()
+                .filter(|r| r.test_type == "propagation" || r.test_type == "ephemeris")
+                .all(|r| r.ic_pos_au.is_none() && r.ic_vel_au_d.is_none()),
+            "a plan row was started from Horizons' vector"
+        );
 
         // Named: one entry per (test type, horizon, observer): 2 vectors + 2 x 5 observer tables.
         assert_eq!(no_ref.len(), 2 + 2 * OBSERVER_CODES.len(), "{no_ref:?}");
@@ -1288,12 +1296,12 @@ mod tests {
             write_entry_file(
                 tmp.path(),
                 &crate::inputs::vectors_key(obj.horizons_command, target),
-                &with_printed_jd(&vec_table, &jd),
+                &with_target(&with_printed_jd(&vec_table, &jd), "(2020 CD3)"),
             );
             write_entry_file(
                 tmp.path(),
                 &crate::inputs::vectors_key("10", target),
-                &with_printed_jd(&vec_table, &jd),
+                &with_target(&with_printed_jd(&vec_table, &jd), "Sun (10)"),
             );
             let tt = crate::adapter::Engine::mjd_tt_of_tdb(&engine, target).unwrap();
             for obs in OBSERVER_CODES {
@@ -1305,7 +1313,10 @@ mod tests {
                 write_entry_file(
                     tmp.path(),
                     &okey,
-                    &with_printed_jd(&obs_table, &format!("{:.10}", tt + 2_400_000.5)),
+                    &with_target(
+                        &with_printed_jd(&obs_table, &format!("{:.10}", tt + 2_400_000.5)),
+                        "(2020 CD3)",
+                    ),
                 );
             }
         }
@@ -1327,8 +1338,6 @@ mod tests {
             61000.0,
             30.0,
             "standard",
-            [1.0, 0.0, 0.0],
-            [0.0, 0.017, 0.0],
             (5e-13, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None),
             [1.0, 0.0, 0.0],
             [0.0, 0.017, 0.0],
@@ -1345,6 +1354,9 @@ mod tests {
         assert_eq!(r.t_mjd_tdb, 61030.0);
         assert!(r.emp_pos_au.is_none());
         assert_eq!(r.propagation_uncertainty.as_deref(), Some("none"),);
+        // Review E14: a plan row never carries Horizons' vector as its start; the catalog state is
+        // set by `jpl_fit::apply_catalog_state` or the plan is refused.
+        assert!(r.ic_pos_au.is_none() && r.ic_vel_au_d.is_none());
     }
 
     #[cfg(feature = "distribution")]
@@ -1400,8 +1412,6 @@ mod tests {
             61000.0,
             30.0,
             "standard",
-            [1.0, 0.0, 0.0],
-            [0.0, 0.017, 0.0],
             (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None),
             [1.0, 0.0, 0.0],
             [0.0, 0.017, 0.0],
@@ -1428,8 +1438,6 @@ mod tests {
             61000.0,
             30.0,
             "W84",
-            [1.0, 0.0, 0.0],
-            [0.0, 0.017, 0.0],
             (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None),
             &hor,
             Some(uncertainty_modes::NONE),
@@ -1590,8 +1598,6 @@ mod tests {
                 61000.0,
                 30.0,
                 "standard",
-                [1.0, 0.0, 0.0],
-                [0.0, 0.017, 0.0],
                 (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None),
                 [1.0, 0.0, 0.0],
                 [0.0, 0.017, 0.0],

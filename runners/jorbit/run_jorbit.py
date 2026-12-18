@@ -105,7 +105,7 @@ JORBIT_SETTINGS = {
     "gravity": "'default solar system': DE440 + SB441-N16 (the jorbit folder)",
     "self_perturbers": "an object that is one of the SB441-N16 perturbers (Iris, Vesta, "
     "Pallas, Hygiea) is a named unsupported row: jorbit has no per-body exclusion",
-    "non_grav": "none: jorbit models gravity only",
+    "non_grav": "none: jorbit models gravity only; an object with a non-gravitational term is a named unsupported row",
     "observers": "geocentre (500) only, from jorbit's DE440 Earth; ground sites are "
     "not attempted (one explicit row per object)",
     "processes": "one worker process per object",
@@ -210,10 +210,21 @@ SELF_PERTURBER_UNSUPPORTED = (
 )
 
 
+# jorbit models gravity only. A row whose plan IC carries any A term would run under another
+# force model than JPL's, so it is named unsupported and never run: no term is dropped
+# silently. The words lead with the harness's own ("force model not supported").
+NONGRAV_UNSUPPORTED = (
+    "force model not supported: A1/A2/A3: jorbit models gravity only and the object's JPL "
+    "solution carries a non-gravitational acceleration"
+)
+
+
 def jorbit_unsupported_reason(row: dict) -> str | None:
     """Why jorbit does not run this row, or None."""
     if SELF_PERTURBER_NAIF & set(row.get("excluded_perturbers_naif") or ()):
         return SELF_PERTURBER_UNSUPPORTED
+    if any(row.get(k) for k in ("ic_a1", "ic_a2", "ic_a3")):
+        return NONGRAV_UNSUPPORTED
     return None
 
 
@@ -221,12 +232,6 @@ def _row_gravity(row: dict) -> str:
     """jorbit's gravity preset: the one force model, "default solar system"
     (DE440 + SB441-N16), on every row it runs. A self-perturber never reaches
     here (see jorbit_unsupported_reason)."""
-    if (row.get("ic_a1") or row.get("ic_a2") or row.get("ic_a3")) and row.get("dt_days") == 0.0:
-        print(
-            f"  {row.get('object')}: NOTE — jorbit models gravity only; the "
-            "non-grav (A1/A2/A3) signal remains in its residual",
-            file=sys.stderr,
-        )
     return "default solar system"
 
 

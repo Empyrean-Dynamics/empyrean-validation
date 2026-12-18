@@ -110,9 +110,27 @@
   .vr-correction > summary::-webkit-details-marker { display: none; }
   .vr-correction > summary:focus-visible { outline: 2px solid var(--ed-focus-ring); outline-offset: 2px; }
   .vr-correction ul { margin: 8px 0 0; padding-left: 18px; line-height: 1.5; }
+  .vr-errata { margin: 0 0 8px; padding: 8px 12px; border: 1px solid var(--ed-border); border-radius: 8px; background: var(--ed-surface); font-family: var(--ed-font-body); font-size: 13px; color: var(--ed-text-secondary); }
+  .vr-errata p { margin: 4px 0 0; line-height: 1.5; }
   .vr-catalog { margin: 0 0 14px; padding: 8px 12px; border: 1px solid var(--ed-border); border-radius: 8px; background: var(--ed-surface); font-family: var(--ed-font-body); font-size: 13px; color: var(--ed-text-secondary); }
   .vr-catalog > summary { cursor: pointer; list-style: none; }
   .vr-catalog > summary::-webkit-details-marker { display: none; }
   .vr-catalog > summary:focus-visible { outline: 2px solid var(--ed-focus-ring); outline-offset: 2px; }
   .vr-catalog table { margin-top: 8px; border-collapse: collapse; width: 100%; font-family: var(--ed-font-mono); font-size: 12px; }
   .vr-catalog th, .vr-catalog td { text-align: left; padding: 3px 10px 3px 0; border-bottom: 1px solid var(--ed-border); }
+  /* Needed help to start: a tool that cannot start a fit from observations alone (GRSS, OrbFit) was
+     started from an IOD-sized offset of JPL's orbit. Its marks use another tone AND hatching, with
+     a text label and a legend, never the colour alone. */
+  :root { --vq-help: #eba03f; --vq-help-fill: rgba(235, 160, 63, 0.22); }
+  :root.theme-light { --vq-help: #8a4f00; --vq-help-fill: rgba(138, 79, 0, 0.16); }
+  .vq-lane.help .rng { top: 4px; height: 6px; box-sizing: border-box; border: 1px solid var(--vq-help); background-color: var(--vq-help-fill);
+    background-image: repeating-linear-gradient(135deg, var(--vq-help) 0 2px, transparent 2px 5px); }
+  .vq-lane.help .dot { border-color: var(--vq-help); border-style: dashed; }
+  .vq-lane.help .tick { background: var(--vq-help); }
+  .vq.help .vq-t small, .vq-helptag { color: var(--vq-help); font-weight: 500; }
+  .vq-helptag { margin-left: 6px; font-size: 11px; }
+  .vr-bar.help .fit { background-color: var(--vq-help-fill); outline: 1px solid var(--vq-help); outline-offset: -1px;
+    background-image: repeating-linear-gradient(135deg, var(--vq-help) 0 2px, transparent 2px 5px); }
+  .vq-help-legend { display: flex; align-items: flex-start; gap: 8px; margin: 6px 0 0; font-size: 12px; line-height: 1.4; color: var(--ed-text-secondary); font-weight: 400; }
+  .vq-help-legend .sw { flex: none; width: 22px; height: 10px; margin-top: 3px; box-sizing: border-box; border: 1px solid var(--vq-help); border-radius: 2px; background-color: var(--vq-help-fill);
+    background-image: repeating-linear-gradient(135deg, var(--vq-help) 0 2px, transparent 2px 5px); }

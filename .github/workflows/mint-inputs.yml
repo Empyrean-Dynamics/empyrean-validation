@@ -15,6 +15,11 @@ name: Mint validation inputs
 # workflow can and does fetch them live. The mint legs are unsealed; the assemble job seals the job
 # (scripts/seal-upstream.sh) before its all-cache-hits re-plan, which then cannot fetch.
 #
+# This workflow holds `id-token: write` and reaches JPL and the MPC, so a dispatch input is code with
+# a token: `objects` is validated by exact membership in the catalog's names as the first step of
+# every job (scripts/validate_dispatch.py, before any make or shell sees it), reaches the jobs
+# through `env:` only, and the Makefile reads it as data (never expanded as make syntax).
+#
 # Design: lang/design/validation-inputs-snapshot.md (sections "Minting" and
 # "Writer identity"). Shapes mirror validation.yml's prep/reference/assemble.
 
@@ -77,6 +82,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: empyrean-validation
+      - name: Validate the dispatch inputs (before any input reaches a shell)
+        run: python3 empyrean-validation/scripts/validate_dispatch.py inputs
       - name: Engine setup (writer — populates the shared caches)
         uses: ./empyrean-validation/.github/actions/engine-setup
         with:
@@ -141,6 +148,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: empyrean-validation
+      - name: Validate the dispatch inputs (before any input reaches a shell)
+        run: python3 empyrean-validation/scripts/validate_dispatch.py inputs
       - name: Engine setup (reader — restores prep's caches)
         uses: ./empyrean-validation/.github/actions/engine-setup
         with:
@@ -260,6 +269,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: empyrean-validation
+      - name: Validate the dispatch inputs (before any input reaches a shell)
+        run: python3 empyrean-validation/scripts/validate_dispatch.py inputs
       - name: Engine setup (reader — restores prep's caches)
         uses: ./empyrean-validation/.github/actions/engine-setup
         with:
@@ -421,6 +432,8 @@ jobs:
           path: mint/report/
           if-no-files-found: error
       - name: Job summary
+        env:
+          UPLOADED: ${{ inputs.upload }}
         run: |
           pub="https://storage.googleapis.com/${BUCKET#gs://}"
           {
@@ -428,7 +441,7 @@ jobs:
             echo ""
             echo "- Bucket (gs): \`${BUCKET}/${SNAPSHOT_ID}/\`"
             echo "- Public URL: ${pub}/${SNAPSHOT_ID}/"
-            echo "- Uploaded: ${{ inputs.upload }}"
+            echo "- Uploaded: ${UPLOADED}"
             echo "- Shared keys resolved (data-identical): ${MERGE_RESOLVED:-0}"
             echo ""
             echo '```'

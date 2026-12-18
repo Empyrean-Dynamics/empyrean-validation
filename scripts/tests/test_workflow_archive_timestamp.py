@@ -150,6 +150,8 @@ def test_one_value_feeds_the_render_and_both_archive_copies(tmp_path):
         "validation_report.html",
         "validation_report.data.json",
         "validation_summary.json",
+        "validation_rust_dropped.json",
+        "validation_rust_heavy_dropped.json",
     ):
         (results / f).write_text("{}")
     for ch in EMPYREAN_CHANNELS:
@@ -172,6 +174,13 @@ def test_one_value_feeds_the_render_and_both_archive_copies(tmp_path):
     assert all(d.startswith(f"{BUCKET}/archive/{value}/") for d in archive), archive
     assert f"{BUCKET}/archive/{value}/validation_report.html" in archive, "the report page is not filed under the minted value"
     assert any(d.startswith(f"{BUCKET}/archive/{value}/channels/") for d in archive), "the channel copies are not"
+    # The engine's dropped-row files are published in the archive (review E3).
+    for f in ("validation_rust_dropped.json", "validation_rust_heavy_dropped.json"):
+        assert f"{BUCKET}/archive/{value}/dropped/{f}" in archive, f"{f} is not filed under archive/<ts>/dropped/"
+    # ... and one that is missing stops the publish, by name, before anything is claimed archived.
+    (results / "validation_rust_heavy_dropped.json").unlink()
+    r = subprocess.run(["bash", "-e", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert r.returncode == 1 and "Dropped-row file missing" in r.stdout, r.stdout + r.stderr
 
 
 def test_the_upload_refuses_to_mint_its_own_timestamp(tmp_path):

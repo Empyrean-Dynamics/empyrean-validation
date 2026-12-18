@@ -424,6 +424,8 @@ def test_make_run_kete_replays_only_its_legs_objects(sc, world, leg):
     results = world["dir"] / "results"
     results.mkdir()
     (results / "validation_plan.json").write_text(world["pp"].read_text())
+    # kete is told the NAMES JPL estimated: the prebuilt plan carries the sidecar beside it.
+    (results / "validation_tool_inputs.json").write_text("[]")
     s["plan_sha256"] = sc.file_sha256(results / "validation_plan.json")
     sp.write_text(json.dumps(s))
     stub = world["dir"] / "kete-python"

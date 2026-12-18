@@ -31,6 +31,7 @@
 
 pub mod adapter;
 pub mod catalog;
+pub mod chi2;
 pub mod comparators;
 pub mod compare;
 pub mod convert;
@@ -40,6 +41,7 @@ pub mod inputs;
 pub mod invariants;
 pub mod jpl_fit;
 pub mod obs_times;
+pub mod od_start;
 pub mod orbit_compare;
 pub mod plan;
 pub mod predict_compare;

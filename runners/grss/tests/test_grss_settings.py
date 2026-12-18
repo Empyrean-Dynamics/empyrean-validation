@@ -98,3 +98,14 @@ def test_the_plans_two_od_rows_per_object_are_fitted_once_on_the_plain_row(runne
     rows = runner.run_plan_pass(ctx, plan, d)
     od = [r for r in rows if r["test_type"] == "orbit_determination"]
     assert fits == ["X"] and len(od) == 1 and od[0].get("propagation_uncertainty") is None
+
+
+def test_the_od_fit_is_told_term_names_and_holds_no_jpl_value(runner):
+    assert runner._od_terms_to_estimate(["A1", "A2", "DT"]) == ["a1", "a2"]
+    assert runner._od_terms_to_estimate(["AMRAT", "RHO"]) == []
+    assert runner._od_terms_to_estimate([]) == []
+    d = runner._od_nongrav_dict()
+    # No JPL value: every A term starts at zero (the told terms are free parameters of the fit)
+    # and the law is the Marsden water-sublimation form.
+    assert (d["a1"], d["a2"], d["a3"]) == (0.0, 0.0, 0.0)
+    assert (d["alpha"], d["r0_au"], d["m"], d["n"], d["k"]) == (0.1112620426, 2.808, 2.15, 5.093, 4.6142)

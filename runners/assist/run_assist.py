@@ -125,11 +125,26 @@ SELF_PERTURBER_UNSUPPORTED = (
 )
 
 
+# JPL's Marsden time delay DT: ASSIST's non-gravitational force (src/forces.c) takes A1, A2, A3
+# and the g(r) parameters (alpha, nk, nm, nn, r0, set below) and has no delay term. A row whose
+# plan IC carries a DT with any A term non-zero would run under another force model, so it is
+# named unsupported here and never run: no term is dropped silently. The words lead with the
+# harness's own ("force model not supported: DT"), which the merge writes for the same rows.
+DT_UNSUPPORTED = (
+    "force model not supported: DT: ASSIST's non-gravitational force takes A1, A2, A3 and the "
+    "g(r) parameters and has no time-delay term"
+)
+
+
 def assist_unsupported_reason(row: dict) -> str | None:
     """Why ASSIST does not run this plan row, or None. Decided from the row's
-    `excluded_perturbers_naif`, never from the object's name or population."""
+    `excluded_perturbers_naif` and its Marsden terms, never from the object's name or
+    population."""
     if SELF_PERTURBER_NAIF & set(row.get("excluded_perturbers_naif") or ()):
         return SELF_PERTURBER_UNSUPPORTED
+    has_a = any(row.get(k) for k in ("ic_a1", "ic_a2", "ic_a3"))
+    if has_a and row.get("ic_non_grav_dt"):
+        return DT_UNSUPPORTED
     return None
 
 
