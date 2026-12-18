@@ -881,12 +881,14 @@ jobs:
       # make walks $(RUST) -> $(RUST_PROPEPH)/$(RUST_OD) -> $(RUST_BIN), a file
       # target only the phony `build-rust` produces, and aborts with "No rule to
       # make target .../validate". `plan` runs strip-plan, which prepares each tool's input
-      # with the engine, so this job restores the kernel set below.
+      # with the engine, so this job restores the kernel set below. `obs-times` converts every
+      # observation time to UTC and TDB through the engine for GRSS, which converts no time;
+      # it rides the plan artifact, since the external legs load no engine.
       - name: Assemble reference + strip plan
         working-directory: empyrean-validation
         run: |
           make assemble-reference PREBUILT_BIN=1 OBJECTS="${OBJECTS}"
-          make plan PREBUILT_BIN=1 REFERENCE_ASSEMBLED=1 OBJECTS="${OBJECTS}" TIERS="${TIER}"
+          make plan obs-times PREBUILT_BIN=1 REFERENCE_ASSEMBLED=1 OBJECTS="${OBJECTS}" TIERS="${TIER}"
 
       # Pack the plan's rows into cost-balanced channel legs: a pure function
       # of the plan, the committed cost table (fixtures/costs.json, refreshed
@@ -932,6 +934,7 @@ jobs:
           python3 empyrean-validation/scripts/require_paths.py \
             empyrean-validation/results/validation_plan.json \
             empyrean-validation/results/validation_tool_inputs.json \
+            empyrean-validation/results/validation_obs_times.json \
             empyrean-validation/results/schedule.json \
             empyrean-validation/results/leg-matrix.json \
             empyrean-validation/results/external-schedule.json \
@@ -943,6 +946,7 @@ jobs:
           path: |
             empyrean-validation/results/validation_plan.json
             empyrean-validation/results/validation_tool_inputs.json
+            empyrean-validation/results/validation_obs_times.json
             empyrean-validation/results/schedule.json
             empyrean-validation/results/leg-matrix.json
             empyrean-validation/results/external-schedule.json
@@ -1003,6 +1007,23 @@ jobs:
       - name: Unpack the prebuilt harness
         working-directory: empyrean-validation
         run: python3 scripts/prebuilt.py unpack --from prebuilt --only harness
+      # strip-plan prepares the tool inputs from the SBDB records (the OD starts and the
+      # non-grav terms JPL estimated), so this job restores the inputs cache prep wrote and
+      # re-verifies it offline, as assemble does.
+      - name: Restore inputs snapshot
+        id: cache-inputs
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            empyrean-validation/fixtures/psv
+            empyrean-validation/fixtures/psv-radar
+            empyrean-validation/fixtures/horizons
+            empyrean-validation/fixtures/sbdb
+            empyrean-validation/fixtures/snapshot-manifest.json
+          key: inputs-${{ needs.prep.outputs.inputs_id }}
+      - name: Verify the pinned inputs snapshot offline
+        working-directory: empyrean-validation
+        run: make fixtures INPUTS_OFFLINE=1
       - name: Download the reference schedule
         uses: actions/download-artifact@v4
         with:

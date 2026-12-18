@@ -46,41 +46,21 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// The caller-owned time-scale provider adam-core 0.8 asks for in place of the retired
-/// `ErfaTimeProvider`. The conversion is the empyrean engine's (UTC and TDB); this only passes
-/// each epoch through it and rebuilds adam-core's array. Any other pair is refused by name.
-struct RescaleTime;
+/// `ErfaTimeProvider`. adam-core converts UTC, TAI, TT and TDB itself, with ERFA: only a pair
+/// with UT1 or GPS on either side reaches a provider (`adam_core_rs_coords` 0.8.0
+/// `src/types/time.rs`, `rescale_with_provider` and `requires_time_scale_provider`). Nothing this
+/// runner asks of adam-core needs either scale, and the third-party legs load no engine, so this
+/// provider supplies neither and refuses the pair by name. Like every other tool, adam-core
+/// reads its observations' own UTC times; the harness converts what comes back.
+struct NoUt1OrGps;
 
-impl TimeScaleProvider for RescaleTime {
+impl TimeScaleProvider for NoUt1OrGps {
     fn rescale(&self, times: &TimeArray, new_scale: TimeScale) -> Result<TimeArray, SchemaError> {
-        if times.scale == new_scale {
-            return Ok(times.clone());
-        }
-        let pair = (times.scale, new_scale);
-        let to_epoch = |scale: empyrean::TimeScale, mjd: f64| empyrean::Epoch::new(mjd, scale);
-        let convert = |mjd: f64| -> Result<f64, SchemaError> {
-            let e = match pair {
-                (TimeScale::Utc, TimeScale::Tdb) => {
-                    to_epoch(empyrean::TimeScale::UTC, mjd).mjd_tdb()
-                }
-                (TimeScale::Tdb, TimeScale::Utc) => {
-                    to_epoch(empyrean::TimeScale::TDB, mjd).mjd_utc()
-                }
-                _ => {
-                    return Err(SchemaError::InvalidTimeScale(format!(
-                        "the engine converts UTC and TDB; {} to {} is not supported",
-                        times.scale.as_str(),
-                        new_scale.as_str()
-                    )));
-                }
-            };
-            e.map_err(|e| SchemaError::InvalidTimeScale(format!("engine time conversion: {e}")))
-        };
-        let converted = times
-            .mjd_values()
-            .into_iter()
-            .map(convert)
-            .collect::<Result<Vec<f64>, SchemaError>>()?;
-        TimeArray::from_mjd(new_scale, &converted)
+        Err(SchemaError::InvalidTimeScale(format!(
+            "adam-core-rust supplies no UT1 or GPS time scale; {} to {} is not supported",
+            times.scale.as_str(),
+            new_scale.as_str()
+        )))
     }
 }
 
@@ -274,7 +254,7 @@ fn propagation(row: &Value, assist: &AssistPropagator) -> Map<String, Value> {
             PropagationRequest::new(&orbits, &times, options).map_err(|e| e.to_string())?;
         let t0 = Instant::now();
         let res = assist
-            .propagate(&request, &RescaleTime)
+            .propagate(&request, &NoUt1OrGps)
             .map_err(|e| e.to_string())?;
         out.insert("time_ms".into(), ms(t0));
         let c = &res.orbits.coordinates;
@@ -368,7 +348,7 @@ fn ephemeris(
                 &orbits,
                 &observers,
                 &EphemerisOptions::default(),
-                &RescaleTime,
+                &NoUt1OrGps,
                 backend,
             )
             .map_err(|e| e.to_string())?;
@@ -994,10 +974,12 @@ mod tests {
     }
 
     #[test]
-    fn the_time_provider_is_the_engines_and_refuses_the_pairs_it_cannot_convert_by_name() {
+    fn adam_core_converts_utc_and_tdb_itself_and_the_provider_refuses_ut1_by_name() {
+        // The provider refuses every pair it is handed, so each success below is adam-core's
+        // own conversion: UTC and TDB never reach a provider.
         let utc = TimeArray::from_mjd(TimeScale::Utc, &[60000.0]).unwrap();
         let tdb = utc
-            .rescale_with_provider(TimeScale::Tdb, &RescaleTime)
+            .rescale_with_provider(TimeScale::Tdb, &NoUt1OrGps)
             .unwrap();
         assert_eq!(tdb.scale, TimeScale::Tdb);
         // TDB - UTC in 2023 is 69.184 s (37 leap seconds + 32.184 s, TDB-TT < 2 ms), written
@@ -1006,15 +988,14 @@ mod tests {
         assert!((dt_days - 8.0074074e-4).abs() < 3e-8, "{dt_days}");
         // And back.
         let back = tdb
-            .rescale_with_provider(TimeScale::Utc, &RescaleTime)
+            .rescale_with_provider(TimeScale::Utc, &NoUt1OrGps)
             .unwrap();
         assert!((back.mjd_values()[0] - 60000.0).abs() < 1e-11);
-        // adam-core routes only the scales it cannot convert itself (UT1, GPS) to this provider;
-        // the engine converts UTC and TDB only, so those are an error naming the pair.
+        // UT1 is a pair adam-core routes to the provider, which refuses it by name.
         let e = utc
-            .rescale_with_provider(TimeScale::Ut1, &RescaleTime)
+            .rescale_with_provider(TimeScale::Ut1, &NoUt1OrGps)
             .unwrap_err();
-        assert!(format!("{e:?}").contains("not supported"), "{e:?}");
+        assert!(format!("{e:?}").contains("supplies no UT1 or GPS"), "{e:?}");
     }
 
     #[test]

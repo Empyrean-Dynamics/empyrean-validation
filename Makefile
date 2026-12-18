@@ -1411,9 +1411,18 @@ run-grss: $(GRSS_OUT)
 # missing interpreter at RUN time is a failure, not a skip. An empty result file would
 # report a comparator that never executed as a successful empty comparison.
 # Every observation time, in UTC and TDB, converted by the engine: GRSS converts no time.
+# The harness prepares it with the plan (`make plan obs-times` in the assemble job), and the
+# plan artifact carries it to the external legs, which load no engine.
 OBS_TIMES := $(RESULTS_DIR)/validation_obs_times.json
+.PHONY: obs-times
+obs-times: $(OBS_TIMES)
+ifeq ($(PLAN_PREBUILT),1)
+$(OBS_TIMES): $(PLAN)
+	@test -f $@ || { echo "ERROR: $@ is missing: assemble prepares it beside the plan (a prebuilt plan artifact must stage it too)."; exit 1; }
+else
 $(OBS_TIMES): $(EMP_VAL_BIN) | fixtures
 	@$(EMP_VAL_BIN) obs-times --fixtures-dir $(FIXTURES_PSV) --fixtures-dir $(FIXTURES_PSV_RADAR) --output $(OBS_TIMES)
+endif
 
 $(GRSS_OUT): $(PLAN) $(TOOL_INPUTS) $(OBS_TIMES) | check-plan fixtures check-data-dir
 	@test -x "$(GRSS_PY)" || { \
@@ -1610,6 +1619,8 @@ ORBFIT_PY ?= python3
 # A tool's runner unit tests, run with the tool installed (its venv interpreter) and the
 # registered data, where the tool-dependent tests run instead of skipping: a skipped or empty
 # suite is a failure by name. `make test-runner TOOL=<findorb|oorb|orbfit|kete|jorbit|grss|layup|assist|adam-core>`.
+# A passing suite prints its last lines; a failing one prints everything, with every failed and
+# errored test named (-rfEs), since a truncated log hid kete's five failures in hosted run 3.
 # (adam-core was left out of its leg; its suite and grss's offline test need their data folders,
 # which are passed here.)
 test-runner: check-data-dir
@@ -1617,7 +1628,7 @@ test-runner: check-data-dir
 	@py="$(if $(filter kete,$(TOOL)),$(KETE_PY),$(if $(filter jorbit,$(TOOL)),$(JORBIT_PY),$(if $(filter grss,$(TOOL)),$(GRSS_PY),$(if $(filter layup,$(TOOL)),$(LAYUP_PY),$(if $(filter adam-core,$(TOOL)),$(ADAM_CORE_PY),$(if $(filter orbfit,$(TOOL)),$(ORBFIT_PY),$(ASSIST_PY)))))))"; \
 	command -v "$$py" >/dev/null 2>&1 || { echo "ERROR: the $(TOOL) interpreter $$py is not built: make setup-$(TOOL)"; exit 1; }; \
 	$(ENSURE_TEST_DEPS) "$$py" || exit 1; \
-	out=$$(KETE_DATA_DIR=$(KETE_DATA_DIR) JORBIT_DATA_DIR=$(JORBIT_DATA_DIR) GRSS_DATA_DIR="$(GRSS_DATA_DIR)" ADAM_CORE_DATA_DIR="$(ADAM_CORE_DATA_DIR)" OORB_DATA_DIR="$(OORB_DATA_DIR)" FIXTURES_PSV="$(FIXTURES_PSV)" $$py -m pytest -q -rs $(EMP_VAL_RUNNERS)/$(TOOL)/tests 2>&1); rc=$$?; echo "$$out" | tail -15; \
+	out=$$(KETE_DATA_DIR=$(KETE_DATA_DIR) JORBIT_DATA_DIR=$(JORBIT_DATA_DIR) GRSS_DATA_DIR="$(GRSS_DATA_DIR)" ADAM_CORE_DATA_DIR="$(ADAM_CORE_DATA_DIR)" OORB_DATA_DIR="$(OORB_DATA_DIR)" FIXTURES_PSV="$(FIXTURES_PSV)" $$py -m pytest -q -rfEs $(EMP_VAL_RUNNERS)/$(TOOL)/tests 2>&1); rc=$$?; if [ $$rc -eq 0 ]; then echo "$$out" | tail -15; else echo "$$out"; fi; \
 	test $$rc -eq 0 || exit $$rc; \
 	if echo "$$out" | grep -qE "[0-9]+ skipped"; then echo "ERROR: the $(TOOL) runner suite skipped tests with the tool installed (reasons above)"; exit 1; fi
 
@@ -1629,7 +1640,7 @@ test-channel-runner: check-data-dir
 	@test -d "$(EMPYREAN_RUNNERS)/$(CHANNEL)/tests" || { echo "ERROR: runners/$(CHANNEL) has no tests directory"; exit 1; }
 	@test -x "$(WHEEL_PY)" || { echo "ERROR: the wheel interpreter $(WHEEL_PY) is not built: make build-wheel"; exit 1; }
 	@$(ENSURE_TEST_DEPS) "$(WHEEL_PY)"
-	@out=$$(EMPYREAN_LIB="$(ENGINE_LIB)" EMPYREAN_ROOT="$(EMPYREAN_ROOT)" $(DYLD) $(WHEEL_PY) -m pytest -q -rs $(EMPYREAN_RUNNERS)/$(CHANNEL)/tests 2>&1); rc=$$?; echo "$$out" | tail -15; \
+	@out=$$(EMPYREAN_LIB="$(ENGINE_LIB)" EMPYREAN_ROOT="$(EMPYREAN_ROOT)" $(DYLD) $(WHEEL_PY) -m pytest -q -rfEs $(EMPYREAN_RUNNERS)/$(CHANNEL)/tests 2>&1); rc=$$?; if [ $$rc -eq 0 ]; then echo "$$out" | tail -15; else echo "$$out"; fi; \
 	test $$rc -eq 0 || exit $$rc; \
 	if echo "$$out" | grep -qE "[0-9]+ skipped"; then echo "ERROR: the $(CHANNEL) channel runner suite skipped tests with the engine installed (reasons above)"; exit 1; fi
 

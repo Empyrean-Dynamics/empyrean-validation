@@ -348,20 +348,14 @@ def test_kete_writes_no_covariance_as_its_contract_declares(runner, tmp_path, mo
     assert "kete_od_fit_cov" not in out
 
 
-def _kete_or_skip():
-    kete = pytest.importorskip("kete", reason="the kete venv")
-    return kete
-
-
-def test_kete_n_body_returns_the_ecliptic_frame_whatever_it_is_given(runner):
+def test_kete_n_body_returns_the_ecliptic_frame_whatever_it_is_given(runner, kete):
     """Measured on kete 3.3.0 with one offline propagation per input frame and centre (no network,
-    no data folder): `propagate_n_body` returns the ECLIPTIC frame, about the centre it was given,
+    kete loaded from the registered kete folder): `propagate_n_body` returns the ECLIPTIC frame, about the centre it was given,
     whether the state went in equatorial or ecliptic; `propagate_two_body` returns the input
     frame. The runner builds an equatorial input about the barycentre and labels what the State
     says, so the label is `ecliptic_j2000`/`ssb`, which is the contract's. The number is checked
     to be the ecliptic rotation, not an equatorial vector with another label: it agrees with the
     two-body result rotated to the ecliptic to far better than the offset a mislabel would give."""
-    kete = _kete_or_skip()
     for frame in (kete.Frames.Equatorial, kete.Frames.Ecliptic):
         st = kete.State(
             desig="t", jd=2460000.5, pos=kete.Vector([1.0, 0.2, 0.1], frame),
@@ -378,11 +372,10 @@ def test_kete_n_body_returns_the_ecliptic_frame_whatever_it_is_given(runner):
         assert (native["frame"], native["origin"]) == ("ecliptic_j2000", "ssb")
 
 
-def test_the_od_model_frees_the_named_a_terms_and_holds_the_rest_out(runner):
+def test_the_od_model_frees_the_named_a_terms_and_holds_the_rest_out(runner, kete, monkeypatch):
     """kete is told the NAMES JPL estimated: those of A1-A3 are free (NaN), the others held at
     zero, no JPL value anywhere; DT, AMRAT and RHO are not estimable and are not used."""
-    kete = _kete_or_skip()
-    runner.kete = kete
+    monkeypatch.setattr(runner, "kete", kete)
     assert runner._od_nongrav_model([]) is None
     assert runner._od_nongrav_model(["DT", "AMRAT", "RHO"]) is None
     m = runner._od_nongrav_model(["A1", "A2", "DT"])

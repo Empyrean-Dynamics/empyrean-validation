@@ -6,6 +6,7 @@
 import importlib.util
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import time
@@ -61,6 +62,23 @@ def test_the_sb441_n16_kernel_is_staged_and_its_absence_named(runner, tmp_path):
     d = _folder(tmp_path, runner, skip=("sb441-n16.bsp",))
     with pytest.raises(runner.KeteDataError, match="sb441-n16.bsp"):
         runner.stage_kete_cache(d, tmp_path / "cache")
+
+
+# A line that imports kete, or asks pytest to: kete reads ~/.kete when imported that way.
+_KETE_IMPORT = re.compile(r"^\s*(import kete\b|from kete\b)|importorskip\(\s*[\'\"]kete[\'\"]", re.MULTILINE)
+
+
+def test_no_test_imports_kete_except_through_the_staged_fixture():
+    """kete imported by a test reads its default cache (~/.kete): it passes on a machine whose
+    home holds kete's kernels and fails in the sealed hosted leg (run 3, 2026-12-18). Every
+    in-process use goes through conftest's `kete` fixture, which stages the registered folder."""
+    files = sorted((HERE / "tests").glob("*.py"))
+    assert any(f.name == "test_ades_psv.py" for f in files)
+    offenders = [f.name for f in files if f.name != "conftest.py" and _KETE_IMPORT.search(f.read_text())]
+    assert offenders == [], f"import kete through the `kete` fixture (conftest.py), not directly: {offenders}"
+    # The pattern catches both ways in (built from parts, so this file holds neither line).
+    assert _KETE_IMPORT.search("    kete = pytest.importorskip(" + '"kete")' + "\n")
+    assert _KETE_IMPORT.search("    import kete\n") and not _KETE_IMPORT.search("    # import kete in a comment\n")
 
 
 def test_kete_is_not_imported_at_module_load(runner):

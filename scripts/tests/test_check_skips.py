@@ -44,16 +44,22 @@ def test_output_without_skips_passes_and_non_skip_lines_are_ignored():
 
 
 def test_every_skip_the_tool_free_suites_print_today_is_named(tmp_path):
-    """The real skips of the suites python-tests.yml runs (collected 2026-12-17) are all named."""
+    """The real skips of the suites python-tests.yml runs (collected 2026-12-17; kete's re-collected
+    2026-12-18, once its tests took kete from the staged fixture) are all named."""
     today = """
 SKIPPED [1] runners/oorb/tests/test_run_oorb.py:168: set OORB_DATA_DIR and FIXTURES_PSV; build oorb (make setup-oorb)
 SKIPPED [1] runners/findorb/tests/test_findorb_common.py:181: find_orb source not built (runners/findorb/setup.sh)
 SKIPPED [1] runners/findorb/tests/test_findorb_common.py:351: find_orb source not built (runners/findorb/setup.sh)
 SKIPPED [1] runners/layup/tests/test_run_layup.py:14: could not import 'pandas': No module named 'pandas'
-SKIPPED [1] runners/kete/tests/test_ades_psv.py:75: could not import 'kete': No module named 'kete'
-SKIPPED [1] runners/kete/tests/test_kete_cache.py:70: set KETE_DATA_DIR to the kete folder (kete venv)
+SKIPPED [1] runners/kete/tests/test_ades_psv.py:74: set KETE_DATA_DIR to the kete folder (kete venv)
+SKIPPED [1] runners/kete/tests/test_ades_psv.py:119: set KETE_DATA_DIR to the kete folder (kete venv)
+SKIPPED [1] runners/kete/tests/test_ades_psv.py:126: set KETE_DATA_DIR to the kete folder (kete venv)
+SKIPPED [1] runners/kete/tests/test_kete_cache.py:88: set KETE_DATA_DIR to the kete folder (kete venv)
 SKIPPED [1] runners/kete/tests/test_run_kete.py:45: set KETE_DATA_DIR to the kete folder (kete venv)
-SKIPPED [2] runners/kete/tests/test_run_kete.py:352: the kete venv
+SKIPPED [1] runners/kete/tests/test_run_kete.py:141: set KETE_DATA_DIR to the kete folder (kete venv)
+SKIPPED [1] runners/kete/tests/test_run_kete.py:169: set KETE_DATA_DIR to the kete folder (kete venv)
+SKIPPED [1] runners/kete/tests/test_run_kete.py:351: set KETE_DATA_DIR to the kete folder (kete venv)
+SKIPPED [1] runners/kete/tests/test_run_kete.py:375: set KETE_DATA_DIR to the kete folder (kete venv)
 SKIPPED [1] runners/jorbit/tests/test_jorbit_offline.py:100: jorbit not installed in this interpreter
 SKIPPED [1] runners/jorbit/tests/test_run_jorbit.py:210: set JORBIT_DATA_DIR to the jorbit folder (jorbit venv)
 SKIPPED [1] runners/cli/tests/test_drive_products.py:298: cli binary or data dir unavailable (offline unit tests still run)
