@@ -155,8 +155,11 @@ import argparse
 import json
 import math
 import os
+import signal
 import statistics
+import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1187,6 +1190,91 @@ def _note_once(ctx, obj: str, note: str) -> None:
     print(f"  NOTE {obj}: {note}", file=sys.stderr)
 
 
+# ── one fit per worker process ──────────────────────────────
+
+
+def _fit_in_worker(ctx, obj: str, psv_path: Path, ic_row: dict, t_fit: float) -> dict:
+    """Run `fit_object` for one object in a fresh worker process and return its update.
+
+    GRSS's least-squares fit is C++ under Python, and a fit can kill the interpreter: hosted
+    run 4 (2026-12-18) lost the whole GRSS leg, every finished fit with it, when the Apophis
+    optical+radar fit, diverging from its IOD-sized start, died on SIGSEGV on Linux (the same
+    fit raises `LinAlgError: SVD did not converge` on macOS). In a worker, a fit that kills its
+    process is that object's named failure, and the other fits carry on.
+
+    The worker is this script run again (`--fit-worker`) with the parent's arguments, so it
+    builds the same context from the same files; it is a fresh process, never a fork, because
+    GRSS links OpenMP (libgomp), which a forked child cannot use safely. `fit_object` times the
+    fit itself, so the worker's start-up is not in the fit's wall clock.
+    """
+    with tempfile.TemporaryDirectory(prefix="grss-fit-") as d:
+        out = Path(d) / "fit.json"
+        cmd = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            *ctx["argv"],
+            "--fit-worker",
+            obj,
+            "--fit-worker-fixture",
+            str(psv_path),
+            "--fit-worker-epoch",
+            repr(t_fit),
+            "--fit-worker-out",
+            str(out),
+        ]
+        return _run_fit_worker(ctx, cmd, out)
+
+
+def _run_fit_worker(ctx, cmd: list[str], out: Path) -> dict:
+    """Run one worker and read what it left: its update, its exception, or its death.
+
+    An exception the fit raised is raised here again under its own type name, so the caller
+    records it exactly as it would have in-process (`LinAlgError: SVD did not converge`). The
+    self-perturbers the fit removed from GRSS's force model join the parent's list for the
+    summary. A worker that died on a signal, or exited without a result, is a `grss_error`.
+    """
+    proc = subprocess.run(cmd, check=False)
+    if proc.returncode < 0:
+        try:
+            how = signal.Signals(-proc.returncode).name
+        except ValueError:
+            how = f"signal {-proc.returncode}"
+        msg = f"GRSS crashed: the fit process died on {how}, so no fit was produced"
+        print(f"  FAIL: {msg}", file=sys.stderr)
+        return {"grss_error": msg}
+    if proc.returncode != 0 or not out.is_file():
+        msg = f"the GRSS fit process exited with status {proc.returncode} and wrote no result"
+        print(f"  FAIL: {msg}", file=sys.stderr)
+        return {"grss_error": msg}
+    result = json.loads(out.read_text())
+    ctx["removed"].update(result["removed"])
+    if "raised" in result:
+        name, message = result["raised"]
+        raise type(name, (Exception,), {})(message)
+    return result["update"]
+
+
+def _fit_worker_main(ctx, plan: list[dict], args) -> int:
+    """The worker's side of `_fit_in_worker`: one fit, its outcome written as JSON.
+
+    The result is written with `default=str`, as the runner writes its output, so a value
+    reaches the output file exactly as it would have without the worker.
+    """
+    obj = args.fit_worker
+    ic = _ic_rows_by_object(plan).get(obj)
+    try:
+        if ic is None:
+            raise LookupError(f"the plan carries no initial condition for {obj}")
+        result: dict = {
+            "update": fit_object(ctx, obj, args.fit_worker_fixture, ic, args.fit_worker_epoch)
+        }
+    except Exception as e:  # noqa: BLE001 - carried to the parent, which raises it again
+        result = {"raised": [type(e).__name__, str(e)]}
+    result["removed"] = sorted(ctx["removed"])
+    args.fit_worker_out.write_text(json.dumps(result, default=str))
+    return 0
+
+
 def run_plan_pass(ctx, plan: list[dict], fixtures_dir: Path) -> list[dict]:
     """Replay the plan's propagation / ephemeris / optical-OD rows."""
     ic_rows = _ic_rows_by_object(plan)
@@ -1254,7 +1342,7 @@ def run_plan_pass(ctx, plan: list[dict], fixtures_dir: Path) -> list[dict]:
                         f"{obj} — optical OD at MJD {t_fit:.5f} TDB ({source})",
                         file=sys.stderr,
                     )
-                    update = fit_object(ctx, obj, psv, ic_rows[obj], t_fit)
+                    update = _fit_in_worker(ctx, obj, psv, ic_rows[obj], t_fit)
         except Exception as e:  # noqa: BLE001
             # A row that blew up is a row with a reason, never an omission: an
             # omitted row is indistinguishable from a passing one downstream.
@@ -1377,7 +1465,7 @@ def run_radar_pass(
         base["epoch_mjd_tdb"] = t_fit
         base["t_mjd_tdb"] = t_fit
         try:
-            update = fit_object(ctx, obj, psv, ic, t_fit)
+            update = _fit_in_worker(ctx, obj, psv, ic, t_fit)
         except Exception as e:  # noqa: BLE001
             update = {"grss_error": f"{type(e).__name__}: {e}"}
             print(f"  FAIL: {type(e).__name__}: {e}", file=sys.stderr)
@@ -1593,7 +1681,14 @@ def main() -> int:
     p.add_argument(
         "--verbose", action="store_true", help="Print GRSS's own per-fit logs."
     )
-    args = p.parse_args()
+    # One fit in a worker process (`_fit_in_worker` passes these; never typed by hand).
+    p.add_argument("--fit-worker", default=None, help=argparse.SUPPRESS)
+    p.add_argument("--fit-worker-fixture", type=Path, default=None, help=argparse.SUPPRESS)
+    p.add_argument("--fit-worker-epoch", type=float, default=None, help=argparse.SUPPRESS)
+    p.add_argument("--fit-worker-out", type=Path, default=None, help=argparse.SUPPRESS)
+    argv = sys.argv[1:]
+    args = p.parse_args(argv)
+    worker = args.fit_worker is not None
 
     if args.obs_times is None:
         p.error("--obs-times is required: the harness prepares every observation time")
@@ -1619,7 +1714,10 @@ def main() -> int:
         return 1
 
     objects = None
-    if args.objects.strip():
+    if worker:
+        # The worker's object, matched exactly (a name may hold a comma).
+        plan = [r for r in plan if r.get("object") == args.fit_worker]
+    elif args.objects.strip():
         objects = {o.strip().lower() for o in args.objects.split(",") if o.strip()}
         present = {str(r.get("object", "")).lower() for r in plan}
         if not (objects & present):
@@ -1663,7 +1761,11 @@ def main() -> int:
         },
         # The start each object's fit is given (or why it has none): see `fit_object`.
         "od_starts": tool_inputs.od_starts_by_object(plan),
+        # The arguments each fit's worker process is started with: this run's own.
+        "argv": argv,
     }
+    if worker:
+        return _fit_worker_main(ctx, plan, args)
     print(f"{ctx['source_version']}", file=sys.stderr)
     print(f"Plan: {len(plan)} rows from {args.input}", file=sys.stderr)
     print(f"Fixtures: {fixtures_dir}", file=sys.stderr)

@@ -1490,7 +1490,13 @@ LAYUP_PY := $(LAYUP_VENV)/bin/python
 LAYUP_DATA_DIR ?= $(DATA_DIR)/third-party/layup
 LAYUP_DATA := $(EMP_VAL_RUNNERS)/layup/data
 
+# The data directory is staged on EVERY setup, not only when the venv is built: the tool
+# cache restores the venv and not runners/layup/data, so a cache hit skipped setup.sh and
+# left the runner tests nothing to read (hosted run 4). Staging is links and a meta-kernel,
+# and does nothing when they are already right.
 setup-layup: $(LAYUP_PY)
+	@$(LAYUP_PY) $(EMP_VAL_RUNNERS)/layup/stage_data.py \
+	    --data-dir "$(LAYUP_DATA_DIR)" --dest "$(LAYUP_DATA)"
 $(LAYUP_PY):
 	@echo "──── Setting up layup venv (pinned release + staged data) ─"
 	@cd $(EMP_VAL_RUNNERS)/layup && DATA_DIR="$(LAYUP_DATA_DIR)" ./setup.sh

@@ -849,7 +849,14 @@ const ECL: FitFrame = FitFrame::Ecliptic;
 /// OpenOrb prints its output epoch (an MJD in TT) with 8 decimals: measured on a fresh call and
 /// the run5 inputs (`fixtures/known-answers/oorb_printed_output.txt`), 1e-8 d = 864 us.
 pub const OORB_EPOCH_DECIMALS: i32 = 8;
-const OORB_EPOCH_RESOLUTION_US: f64 = 864.0;
+/// The runner hands OpenOrb the epochs it asks for (MJD TT: the IC in the orbit file, the target
+/// on the command line) with 10 decimals (`runners/oorb/run_oorb.py`), 1e-10 d = 8.64 us, so the
+/// epoch OpenOrb propagates to is already up to half of that from the plan's before its print
+/// rounds it. Hosted run 4 (2026-12-18): Achilles at 434.39 us, over the print's half step alone.
+pub const OORB_INPUT_EPOCH_DECIMALS: i32 = 10;
+/// The propagated epoch's resolution as the gate reads it: the print's step and the input's
+/// together (1e-8 d + 1e-10 d), so the tolerance, half of it, is 432 + 4.32 = 436.32 us.
+const OORB_EPOCH_RESOLUTION_US: f64 = 864.0 + 8.64;
 /// Its ephemeris epoch (MJD UTC) is printed with 10 decimals: 1e-10 d = 8.64 us.
 pub const OORB_SKY_EPOCH_DECIMALS: i32 = 10;
 const OORB_SKY_EPOCH_RESOLUTION_US: f64 = 8.64;
@@ -1628,9 +1635,9 @@ mod tests {
         assert!(fit_state_label(&Assist::CONTRACT).is_err());
     }
 
-    /// The declared OpenOrb epoch resolution is the printed digits, measured: every epoch in the
-    /// captured output has exactly `OORB_EPOCH_DECIMALS` decimals and the declared resolution is
-    /// one unit of the last.
+    /// The declared OpenOrb epoch resolution is the printed digits, measured, plus the digits the
+    /// runner hands it: every epoch in the captured output has exactly `OORB_EPOCH_DECIMALS`
+    /// decimals, and the declared resolution is one unit of the last of each.
     #[test]
     fn openorbs_declared_epoch_resolution_matches_the_digits_it_prints() {
         let text = include_str!("../fixtures/known-answers/oorb_printed_output.txt");
@@ -1642,18 +1649,47 @@ mod tests {
             n += 1;
         }
         assert!(n >= 6, "{n}");
-        let step_us = 10f64.powi(-OORB_EPOCH_DECIMALS) * 86_400.0e6;
+        let step_us = |decimals: i32| 10f64.powi(-decimals) * 86_400.0e6;
+        let both = step_us(OORB_EPOCH_DECIMALS) + step_us(OORB_INPUT_EPOCH_DECIMALS);
         assert!(
-            (OpenOrb::CONTRACT.epoch.resolution_us - step_us).abs() < 1.0,
-            "{step_us}"
+            (OpenOrb::CONTRACT.epoch.resolution_us - both).abs() < 1e-9,
+            "{both}"
         );
+    }
+
+    /// The input step the resolution counts is the one the runner writes: both epochs it hands
+    /// OpenOrb are formatted with `OORB_INPUT_EPOCH_DECIMALS` decimals.
+    #[test]
+    fn the_openorb_runner_writes_its_epochs_with_the_declared_input_decimals() {
+        let src = include_str!("../runners/oorb/run_oorb.py");
+        let n = OORB_INPUT_EPOCH_DECIMALS;
+        for format in [
+            format!("{{epoch_mjd_tdb:.{n}f}}"),
+            format!("--epoch-mjd-tt={{inp['target_mjd']:.{n}f}}"),
+        ] {
+            assert!(
+                src.contains(&format),
+                "run_oorb.py no longer writes {format}"
+            );
+        }
+    }
+
+    /// Hosted run 4's Achilles epoch (434.392 us, both horizons) is inside the derived bound;
+    /// a step past the two roundings is not.
+    #[test]
+    fn openorbs_epoch_tolerance_is_both_roundings() {
+        let t = epoch_tolerance_us(&OpenOrb::CONTRACT);
+        assert!((t - 436.32).abs() < 1e-9, "{t}");
+        assert!(434.392 <= t, "Achilles, hosted run 4, is inside: {t}");
+        assert!(t < 436.33, "a step past both roundings is outside: {t}");
     }
 
     #[test]
     fn every_tool_tolerance_is_max_50_us_and_half_the_printed_step() {
-        // OpenOrb prints its propagated epoch to 1e-8 d (864 us): half a step is 432 us; its sky
-        // epoch to 1e-10 d (8.64 us): half is 4.3 us, under the 50 us floor.
-        assert_eq!(epoch_tolerance_us(&OpenOrb::CONTRACT), 432.0);
+        // OpenOrb prints its propagated epoch to 1e-8 d (864 us) of an epoch it was handed to
+        // 1e-10 d (8.64 us): half of both is 436.32 us; its sky epoch to 1e-10 d (8.64 us): half
+        // is 4.3 us, under the 50 us floor.
+        assert!((epoch_tolerance_us(&OpenOrb::CONTRACT) - 436.32).abs() < 1e-9);
         assert_eq!(sky_epoch_tolerance_us(&OpenOrb::CONTRACT), 50.0);
         for a in ADAPTERS {
             let c = a.contract;

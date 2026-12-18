@@ -82,7 +82,8 @@ def test_the_native_epoch_is_the_simulations_own_clock_not_the_requested_target(
 def test_the_plans_two_od_rows_per_object_are_fitted_once_on_the_plain_row(runner, monkeypatch):
     """GRSS fits an object once: the method-tagged copy of the plan's OD row gets no second fit."""
     fits = []
-    monkeypatch.setattr(runner, "fit_object", lambda ctx, obj, psv, ic, t: fits.append(obj) or {})
+    # The pass starts each fit through its worker (test_grss_fit_worker.py); counted there.
+    monkeypatch.setattr(runner, "_fit_in_worker", lambda ctx, obj, psv, ic, t: fits.append(obj) or {})
     monkeypatch.setattr(runner, "_fit_epoch", lambda row, ic: (60000.0, "src"))
     monkeypatch.setattr(runner, "_model_note", lambda row: None)
     import pathlib, tempfile

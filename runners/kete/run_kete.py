@@ -728,7 +728,10 @@ def main() -> int:
         if kete_skips_row(r):
             n_skipped += 1
             continue
-        new = dict(r)
+        # Sidecar inputs attached to the row are inputs, not results: they do not travel on
+        # (as in run_grss.py and run_orbfit.py; hosted run 4's merge refused the echoed
+        # `od_estimate_terms` as a field it does not carry).
+        new = {k: v for k, v in r.items() if k not in tool_inputs.SIDECAR_ROW_KEYS}
         new["channel"] = "kete"
         new["timestamp"] = timestamp
         new["source_version"] = source_version

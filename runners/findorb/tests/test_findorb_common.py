@@ -461,3 +461,26 @@ def test_an_unreadable_config_directory_is_skipped_not_raised(monkeypatch, tmp_p
     assert fc._readable_file(denied / ".find_orb" / "cospar.txt") is False
     found = fc.home_config_dir()  # must not raise
     assert found is None or not str(found).startswith(str(denied))
+
+
+def test_a_value_is_written_only_for_a_row_the_plan_carries():
+    """find_orb is asked for every epoch at every observer at once. Hosted run 4: it wrote 60
+    ephemeris values for rows the plan dropped (empyrean's engine refused 1I, 2I and 3I at -15
+    and -10 years), which matched no row and failed ci-check as UNMATCHED."""
+    planned = {
+        ("propagation", "1I/'Oumuamua", -5475.0, None),
+        ("ephemeris", "1I/'Oumuamua", -1825.0, "500"),
+    }
+    assert OD.planned_record(planned, "propagation", "1I/'Oumuamua", -5475.0)
+    assert OD.planned_record(planned, "ephemeris", "1I/'Oumuamua", -1825.0, "500")
+    # The refused ephemeris row, and an observer the plan does not carry at a planned epoch.
+    assert not OD.planned_record(planned, "ephemeris", "1I/'Oumuamua", -5475.0, "500")
+    assert not OD.planned_record(planned, "ephemeris", "1I/'Oumuamua", -1825.0, "F51")
+    # With no plan, every value is written.
+    assert OD.planned_record(None, "ephemeris", "1I/'Oumuamua", -5475.0, "500")
+
+
+def test_both_ephemeris_stage_writers_ask_the_plan():
+    src = (RUNNER / "run_findorb.py").read_text()
+    assert 'planned_record(planned, "propagation", obj_name, dt)' in src
+    assert 'planned_record(planned, "ephemeris", obj_name, dt, code)' in src

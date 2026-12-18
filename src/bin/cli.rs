@@ -2574,10 +2574,13 @@ type CoreF64Snapshot = ([f64; 3], Option<f64>, String);
 ///    per-arm STM agreement. `emp_vs_assist_km` and `speed_ratio` are computed
 ///    here. The resolved integrator settings ride in `notes`.
 ///
-/// A record ASSIST named unsupported (`assist_unsupported`, a self-perturber)
-/// carries no number: step 1 folds its reason into `tool_unsupported` on the
-/// reference rows through [`record_tool_config`], and step 2 appends no arm row
-/// for it, since an arm row without a time reads as a capped FAIL.
+/// A record ASSIST did not run (`assist_unsupported`: its own reason, a self-perturber or a
+/// DT term, or the harness's force-model exclusion, Bennu's AMRAT and RHO) is a named non-run
+/// whatever arm it names: step 1b folds its reason, release and run stamps into
+/// `tool_unsupported` and `tool_run` on EVERY reference row of its object and horizon, through
+/// [`record_tool_config`], and takes it ([`ToolRecord::fold_declined`]: what ASSIST computed for
+/// an excluded row stays in its file). Step 2 appends no arm row for it, since an arm row without
+/// a time reads as a capped FAIL.
 ///
 /// Returns the number of rows folded onto the core reference (the backward-compat
 /// count) and the number of standalone per-arm rows appended; the outcome
@@ -2620,6 +2623,11 @@ fn merge_assist(
     // 1. Backward-compatible fold onto core rows (asteroid_institute config only).
     let mut idx: std::collections::HashMap<(String, i64, String), &ToolRecord> = Default::default();
     for a in &assist {
+        // A named non-run is folded by step 1b, onto every reference row; none of its numbers
+        // (ASSIST ran Bennu) is paired here.
+        if a["assist_unsupported"].is_string() {
+            continue;
+        }
         if let (Some(o), Some(d), Some(arm)) = (
             a["object"].as_str(),
             f64_of(&a["dt_days"], "dt_days"),
@@ -2673,6 +2681,47 @@ fn merge_assist(
         n_folded += 1;
     }
 
+    // 1b. Named non-runs: each record's reason, release and run stamps onto every reference row
+    // of its object and horizon (each uncertainty method, not only the arms step 1 pairs). Hosted
+    // run 4: only the back-compat config's reason reached the rows, on 51 of Bennu's 119, and no
+    // record was taken, so ci-check named all 918 UNMATCHED. A record whose object and horizon
+    // has no reference row is not taken, and is named.
+    let mut declined: std::collections::HashMap<(String, i64), Vec<&ToolRecord>> =
+        Default::default();
+    for a in &assist {
+        if !a["assist_unsupported"].is_string() {
+            continue;
+        }
+        if let (Some(o), Some(d)) = (a["object"].as_str(), f64_of(&a["dt_days"], "dt_days")) {
+            declined
+                .entry((o.to_string(), d as i64))
+                .or_default()
+                .push(a);
+        }
+    }
+    let mut landed: std::collections::HashSet<(String, i64)> = Default::default();
+    for r in rows.iter_mut() {
+        if r.test_type != "propagation" || r.channel == "assist" {
+            continue;
+        }
+        let key = (r.object.clone(), r.dt_days as i64);
+        let Some(recs) = declined.get(&key) else {
+            continue;
+        };
+        for a in recs {
+            record_tool_config(r, "assist", a, "assist");
+        }
+        landed.insert(key);
+        n_folded += 1;
+    }
+    for (key, recs) in &declined {
+        if landed.contains(key) {
+            for a in recs {
+                a.fold_declined("assist_unsupported")?;
+            }
+        }
+    }
+
     // 2. Standalone per-arm rows (all six arms), appended as channel="assist".
     let mut appended: Vec<ValidationResult> = Vec::new();
     for a in &assist {
@@ -2684,7 +2733,7 @@ fn merge_assist(
             continue;
         };
         if a["assist_unsupported"].is_string() {
-            // Not run: its reason is on the reference rows (step 1), not an arm row.
+            // Not run: its reason is on the reference rows (step 1b), not an arm row.
             continue;
         }
         let key = (object.to_string(), dt as i64);
@@ -3110,7 +3159,9 @@ fn fold_adam_core_rust_fields(r: &mut ValidationResult, o: &ToolRecord) {
 /// runner-field table; every key is read, null or not, so the ledger sees it).
 fn fold_assist_fields(r: &mut ValidationResult, o: &ToolRecord) {
     o.mark_folded();
-    carry_run_stamps(r, "assist", o);
+    // The arm row carries the release it ran, like the reference rows step 1 folds onto
+    // (`assist_version` into `tool_versions`): every arm, not only the back-compat config's.
+    record_tool_config(r, "assist", o, "assist");
     r.assist_a1 = f64_of(&o["a1"], "a1");
     r.assist_a2 = f64_of(&o["a2"], "a2");
     r.assist_a3 = f64_of(&o["a3"], "a3");
@@ -3784,6 +3835,9 @@ fn merge_jorbit_not_attempted(
                 r.tool_unsupported
                     .get_or_insert_with(Default::default)
                     .insert("jorbit".to_string(), reason.clone());
+                // The record's run stamps (timestamp, release, epoch) travel with its reason,
+                // as on every other tool's named non-run.
+                carry_run_stamps(r, "jorbit", o);
                 n += 1;
             }
         }
@@ -7206,10 +7260,22 @@ mod tests {
         let why = "self-perturber: ASSIST integrates the sixteen SB441-N16 perturbers of \
                    sb441-n16.bsp and has no per-body exclusion, so the object would sit on \
                    its own 1/r² singularity";
+        // Bennu: excluded by the harness (JPL's AMRAT and RHO), though ASSIST ran it: its
+        // records carry numbers as well as the reason (hosted run 4).
+        let excluded = "force model not supported: AMRAT, RHO";
         let mut rows = Vec::new();
-        for (object, population) in [("Vesta", "Self-Perturber"), ("Eros", "NEO")] {
+        for (object, population) in [
+            ("Vesta", "Self-Perturber"),
+            ("Eros", "NEO"),
+            ("Bennu", "NEO"),
+        ] {
             for channel in ["rust", "core"] {
-                for arm in ["none_detection_on", "first_order_detection_on"] {
+                // Every uncertainty method's row, not only the two arms step 1 pairs.
+                for arm in [
+                    "none_detection_on",
+                    "first_order_detection_on",
+                    "monte_carlo_detection_on",
+                ] {
                     let mut r = ValidationResult::empty();
                     r.object = object.into();
                     r.population = population.into();
@@ -7233,6 +7299,13 @@ mod tests {
                 "assist_version": "1.2.3",
             }));
             records.push(serde_json::json!({
+                "object": "Bennu", "population": "NEO", "dt_days": 30.0,
+                "test_type": "assist", "propagation_uncertainty": arm,
+                "variational": variational, "assist_unsupported": excluded,
+                "assist_time_ms": 3.0, "a1": 0.0, "has_nongrav": false,
+                "assist_version": "1.2.3",
+            }));
+            records.push(serde_json::json!({
                 "object": "Eros", "population": "NEO", "dt_days": 30.0,
                 "test_type": "assist", "propagation_uncertainty": arm,
                 "variational": variational,
@@ -7249,13 +7322,23 @@ mod tests {
 
         assert_eq!(
             merge_assist(&mut rows, &path).unwrap().0,
-            8,
-            "four reference rows per object"
+            16,
+            "Eros's four paired rows, and all six rows each of Vesta and Bennu"
         );
         for r in rows.iter().filter(|r| r.channel != "assist") {
-            if r.object == "Vesta" {
-                assert_eq!(r.unsupported_by("assist"), Some(why), "{}", r.channel);
+            if r.object == "Vesta" || r.object == "Bennu" {
+                let reason = if r.object == "Vesta" { why } else { excluded };
+                assert_eq!(
+                    r.unsupported_by("assist"),
+                    Some(reason),
+                    "{} {:?}",
+                    r.channel,
+                    r.propagation_uncertainty
+                );
                 assert!(r.assist_time_ms.is_none() && r.emp_vs_assist_km.is_none());
+                assert!(r.speed_ratio.is_none(), "an excluded row is never compared");
+            } else if r.propagation_uncertainty.as_deref() == Some("monte_carlo_detection_on") {
+                assert!(r.tool_unsupported.is_none() && r.assist_time_ms.is_none());
             } else {
                 assert!(r.tool_unsupported.is_none());
                 assert_eq!(r.assist_time_ms, Some(2.0));
@@ -7265,6 +7348,28 @@ mod tests {
             rows.iter().filter(|r| r.channel == "assist").collect();
         assert_eq!(arm_rows.len(), 6, "the six arms of Eros only");
         assert!(arm_rows.iter().all(|r| r.object == "Eros"));
+        // Every arm row carries the release it ran, and the merge read every field it was
+        // handed: hosted run 4 dropped `assist_version` on the arms outside the back-compat
+        // config, which only the reference-row fold read.
+        for r in &arm_rows {
+            let version = r.tool_versions.as_ref().and_then(|v| v.get("assist"));
+            assert_eq!(
+                version.map(String::as_str),
+                Some("1.2.3"),
+                "{:?}",
+                r.propagation_uncertainty
+            );
+        }
+        comparators::settle_ledgers("assist", true);
+        let dropped = comparators::take_dropped();
+        assert!(
+            dropped.is_empty(),
+            "{}",
+            comparators::dropped_fields_error(&dropped)
+        );
+        // Every record was taken: hosted run 4's ci-check named all 918 declined ones UNMATCHED.
+        let unmatched = comparators::take_unmatched();
+        assert!(unmatched.is_empty(), "{unmatched:#?}");
 
         let results = write_results(dir.path(), "validation_core_merged.json", &rows);
         let out = dir.path().join("report.html");
@@ -10259,7 +10364,9 @@ mod tests {
         let jb = dir.path().join("jorbit.json");
         std::fs::write(
             &jb,
-            r#"[{"object":"Eros","test_type":"ephemeris",
+            // The record as run_jorbit.py writes it, run stamps included (hosted run 4 dropped them).
+            r#"[{"object":"Eros","test_type":"ephemeris","epoch_mjd_tdb":60000.0,
+                 "timestamp":"2026-12-18T00:00:00Z","source_version":"jorbit 1.2.3",
                  "jorbit_not_attempted":"no live Horizons",
                  "jorbit_not_attempted_observers":["F51","W84"],
                  "jorbit_not_attempted_rows":2}]"#,
@@ -10278,6 +10385,8 @@ mod tests {
         assert!(rows[0]["tool_unsupported"].is_null(), "observer 500 ran");
         for r in &rows[1..] {
             assert_eq!(r["tool_unsupported"]["jorbit"], "no live Horizons");
+            assert_eq!(r["tool_run"]["jorbit"]["source_version"], "jorbit 1.2.3");
+            assert_eq!(r["tool_run"]["jorbit"]["timestamp"], "2026-12-18T00:00:00Z");
         }
     }
 

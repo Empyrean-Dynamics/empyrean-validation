@@ -447,6 +447,18 @@ def run_findorb(
 FO_STATE_FRAME = "ecliptic_j2000/sun"  # the frame and origin, as the harness's contract spells them
 
 
+def planned_record(planned, test_type: str, obj: str, dt, observer=None) -> bool:
+    """Whether the plan carries this row, so find_orb's value for it may be written.
+
+    find_orb is asked for every epoch of an object at every observer at once, and so returns
+    values for pairs the plan does not carry: a row empyrean's engine refused is dropped from the
+    plan for every tool alike (hosted run 4: 1I, 2I and 3I at -15 and -10 years), and find_orb's
+    value for it has no row to land on, which ci-check names UNMATCHED. ``planned`` is None when
+    no plan was given: then every value is written.
+    """
+    return planned is None or (test_type, obj, dt, observer) in planned
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Run find_orb OD on PSV observation files"
@@ -488,18 +500,23 @@ def main() -> int:
     plan_epoch: Dict[str, float] = {}
     plan_dts: Dict[str, list] = {}
     plan_obs_codes: list = []
+    # The rows the plan carries, by identity: a value is written only for one of them.
+    planned: set | None = None
     if args.plan:
         with open(args.plan) as f:
             plan_rows = json.load(f)
         codes = set()
+        planned = set()
         for r in plan_rows:
             obj = r.get("object")
             if r.get("test_type") == "propagation":
                 plan_epoch[obj] = r.get("epoch_mjd_tdb")
                 plan_dts.setdefault(obj, set()).add(r.get("dt_days"))
+                planned.add(("propagation", obj, r.get("dt_days"), None))
             elif r.get("test_type") == "ephemeris" and r.get("observer"):
                 codes.add(r["observer"])
                 plan_dts.setdefault(obj, set()).add(r.get("dt_days"))
+                planned.add(("ephemeris", obj, r.get("dt_days"), r["observer"]))
         plan_obs_codes = sorted(codes)
         plan_dts = {k: sorted(v) for k, v in plan_dts.items()}
         print(f"  Plan: {len(plan_dts)} objects, observers: {plan_obs_codes}")
@@ -680,10 +697,13 @@ def main() -> int:
                 best = min(ephem_spec["dt_days"], key=lambda d: abs(d - dt))
                 return best if abs(best - dt) < 5e-3 else None
 
-            n_vec = n_obs_rows = 0
+            n_vec = n_obs_rows = n_unplanned = 0
             for v in (fo_result.get("vectors") or []):
                 dt = match_dt(v["jd_tt"])
                 if dt is None:
+                    continue
+                if not planned_record(planned, "propagation", obj_name, dt):
+                    n_unplanned += 1
                     continue
                 results.append({
                     "object": obj_name, "test_type": "propagation",
@@ -698,6 +718,9 @@ def main() -> int:
                     dt = match_dt(o["jd"])
                     if dt is None:
                         continue
+                    if not planned_record(planned, "ephemeris", obj_name, dt, code):
+                        n_unplanned += 1
+                        continue
                     results.append({
                         "object": obj_name, "test_type": "ephemeris",
                         "dt_days": dt, "observer": code, "timestamp": timestamp,
@@ -707,7 +730,10 @@ def main() -> int:
                         **tool_meta,
                     })
                     n_obs_rows += 1
-            print(f"  ephemerides: {n_vec} state vectors, {n_obs_rows} RA/Dec rows")
+            print(
+                f"  ephemerides: {n_vec} state vectors, {n_obs_rows} RA/Dec rows"
+                f" ({n_unplanned} at an epoch or observer the plan does not carry, not written)"
+            )
         print()
 
     # Save

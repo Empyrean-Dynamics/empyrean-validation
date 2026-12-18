@@ -393,6 +393,37 @@ impl ToolRecord {
         self.mark(key);
         self.value.get(key)
     }
+
+    /// Take a record of a named non-run. Its `unsupported_key` reason (the tool's own, or the
+    /// harness's force-model exclusion) is already on every row it names, so the record is
+    /// folded. The values the tool computed for it anyway stay in the runner's own file, a
+    /// published artifact of the run, and are put on no row: ASSIST runs Bennu, whose JPL model
+    /// (AMRAT, RHO) excludes it for every tool. This is the one reviewed exception, besides
+    /// [`PER_OBSERVATION_PAYLOADS`], to "every field of a folded record is read" (owner,
+    /// 2026-12-18), and only a record that carries its reason may take it.
+    pub fn fold_declined(&self, unsupported_key: &str) -> Result<(), String> {
+        if !self
+            .value
+            .get(unsupported_key)
+            .is_some_and(serde_json::Value::is_string)
+        {
+            return Err(format!(
+                "{} {}: folded as a named non-run without a `{unsupported_key}` reason",
+                self.test_type,
+                self.value
+                    .get("object")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-")
+            ));
+        }
+        if let Some(m) = self.value.as_object() {
+            for k in m.keys() {
+                self.mark(k);
+            }
+        }
+        self.mark_folded();
+        Ok(())
+    }
 }
 
 static NULL: serde_json::Value = serde_json::Value::Null;
