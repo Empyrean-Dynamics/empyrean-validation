@@ -437,3 +437,27 @@ def test_the_od_runner_states_the_frame_of_the_fitted_state():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     assert mod.FO_STATE_FRAME == "ecliptic_j2000/sun"
+
+
+
+def test_an_unreadable_config_directory_is_skipped_not_raised(monkeypatch, tmp_path):
+    """A non-root CI user cannot enter /root: on Python < 3.14, Path.is_file raises
+    PermissionError there instead of returning False. The real lookup must skip such a
+    directory, as find_orb's own fopen would, never raise."""
+    from pathlib import Path
+
+    import findorb_common as fc
+
+    denied = tmp_path / "home"
+    real_is_file = Path.is_file
+
+    def is_file(self):
+        if str(self).startswith(str(denied)):
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: denied))
+    assert fc._readable_file(denied / ".find_orb" / "cospar.txt") is False
+    found = fc.home_config_dir()  # must not raise
+    assert found is None or not str(found).startswith(str(denied))
