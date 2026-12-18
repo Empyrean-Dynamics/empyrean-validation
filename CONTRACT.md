@@ -18,7 +18,10 @@ change only with the owner's approval.
 Declared (owner's list, 2026-12-15): `runners/rust` has no Python tests. Its `tests/` directory holds
 Rust integration tests (`radar_regression.rs`), run by `cargo test` in that crate; the gate script
 runs that and records the declaration, and a pytest "nothing collected" (exit 5) is a failure, never a
-pass. `runners/adam-core` has real Python tests that import adam-core and fail by name when it is absent.
+pass. Suite gates test the suite, never the engine's results: whether empyrean converges or how close it
+gets is what the report measures, so a failure reaches the page as a named row instead of stopping the
+run (owner, 2026-12-18). `radar_regression.rs` checks that the radar records flow through the
+channel; the radar fit's outcome is the report's orbit-determination radar row. `runners/adam-core` has real Python tests that import adam-core and fail by name when it is absent.
 
 Epoch independence: jorbit evaluates at the requested instant and reports no independent epoch; its
 native-epoch rows are listed "not independently checkable" by ci-check, never passed. GRSS (`sim.t`),
