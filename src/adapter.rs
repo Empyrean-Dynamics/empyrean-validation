@@ -104,14 +104,18 @@ pub struct EpochReporting {
     pub note: &'static str,
 }
 
-/// The non-gravitational model a tool applies in orbit determination.
+/// The non-gravitational model a tool applies: for a propagation or an ephemeris (`JplHeld`,
+/// `JplHeldNoDt`) or in orbit determination (the others). See [`ToolContract::nongrav`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NonGravModel {
     /// The tool takes none.
     None,
-    /// JPL's A1, A2, A3, g(r) and DT, held at the catalog values (the tool does not fit them).
+    /// In a propagation or an ephemeris: JPL's A1, A2, A3, g(r) and DT, handed to the tool as
+    /// the catalog holds them. (Not an orbit-determination model: kete's and GRSS's fits are
+    /// not handed JPL's terms.)
     JplHeld,
-    /// JPL's A1, A2, A3 held, without the delay DT (the tool has no such term).
+    /// In a propagation or an ephemeris: JPL's A1, A2, A3 handed to the tool, without the delay
+    /// DT (the tool has no such term).
     JplHeldNoDt,
     /// The tool's own ladder: it adopts and fits terms from the data.
     OwnLadder,
@@ -406,7 +410,11 @@ pub struct ToolContract {
     /// Its fitted orbit and covariance; `None` when it fits none.
     pub fit_out: Option<FitConvention>,
     pub epoch: EpochReporting,
-    /// How it treats non-gravitational terms in orbit determination.
+    /// How it treats JPL's non-gravitational terms: [`NonGravModel::JplHeld`] and
+    /// [`NonGravModel::JplHeldNoDt`] describe a propagation or an ephemeris, where the tool is
+    /// handed JPL's terms; the others describe an orbit-determination fit. A tool's
+    /// orbit-determination model is always [`OdSetup::model`] (for kete and GRSS, the A terms JPL
+    /// estimated are estimated by the tool, and the model each fit ended with is in its row).
     pub nongrav: NonGravModel,
     /// The JPL non-gravitational terms it can hold in a propagation or an ephemeris, from its
     /// source. An object whose SBDB solution needs a term outside this list is excluded from the
@@ -854,9 +862,19 @@ pub const OORB_EPOCH_DECIMALS: i32 = 8;
 /// epoch OpenOrb propagates to is already up to half of that from the plan's before its print
 /// rounds it. Hosted run 4 (2026-12-18): Achilles at 434.39 us, over the print's half step alone.
 pub const OORB_INPUT_EPOCH_DECIMALS: i32 = 10;
+/// The spacing of an f64 MJD at and above 65536 (2^16), in microseconds: the mantissa's 52 bits
+/// give 2^-36 d = 1.2573 us there (2^-37 d below it, where the run 5 epochs sit, so this is the
+/// coarser of the two, for epochs past 2^16 d, about the year 2038).
+const MJD_F64_STEP_ABOVE_2_16_US: f64 = 86_400.0e6 / (1u64 << 36) as f64;
+/// The number of f64 half-step roundings an epoch passes through between the plan and the gate
+/// (owner's ruling, 2026-12-20), each a half step of [`MJD_F64_STEP_ABOVE_2_16_US`].
+const OORB_F64_HALF_STEP_ROUNDINGS: f64 = 3.0;
 /// The propagated epoch's resolution as the gate reads it: the print's step and the input's
-/// together (1e-8 d + 1e-10 d), so the tolerance, half of it, is 432 + 4.32 = 436.32 us.
-const OORB_EPOCH_RESOLUTION_US: f64 = 864.0 + 8.64;
+/// together (1e-8 d + 1e-10 d), and three f64 half-step roundings at the coarser step above MJD
+/// 65536 (so 3 steps of the resolution, which the tolerance halves), so the tolerance, half of
+/// it, is 432 + 4.32 + 1.5 x 1.2573 = 438.21 us.
+const OORB_EPOCH_RESOLUTION_US: f64 =
+    864.0 + 8.64 + OORB_F64_HALF_STEP_ROUNDINGS * MJD_F64_STEP_ABOVE_2_16_US;
 /// Its ephemeris epoch (MJD UTC) is printed with 10 decimals: 1e-10 d = 8.64 us.
 pub const OORB_SKY_EPOCH_DECIMALS: i32 = 10;
 const OORB_SKY_EPOCH_RESOLUTION_US: f64 = 8.64;
@@ -1230,7 +1248,7 @@ impl ToolAdapter for Kete {
         },
         nongrav: NonGravModel::JplHeld,
         holds: NG_TERMS_MARSDEN,
-        holds_evidence: "runners/kete/run_kete.py:326-346 passes A1, A2, A3, alpha, r_0, m, n, k and dt to NonGravModel.new_comet",
+        holds_evidence: "runners/kete/run_kete.py:331-351 passes A1, A2, A3, alpha, r_0, m, n, k and dt to NonGravModel.new_comet",
         od_setup: Some(OdSetup {
             start: OdStart::OwnIod,
             model: OdModel::Estimates(&[NgTerm::A1, NgTerm::A2, NgTerm::A3]),
@@ -1238,7 +1256,7 @@ impl ToolAdapter for Kete {
         }),
         light_time_model: "runner-composed from kete calls: three two-body step-backs with kete's own c, Newtonian",
         sky_model: Some(SkyModel::HORIZONS_ASTROMETRIC),
-        sky_evidence: "runners/kete/run_kete.py:411-416 composes the light time by three two-body step-backs with kete's own c and subtracts positions; no deflection or aberration call",
+        sky_evidence: "runners/kete/run_kete.py:416-421 composes the light time by three two-body step-backs with kete's own c and subtracts positions; no deflection or aberration call",
         fit_covariance: false,
         starts_from_state: true,
     };
@@ -1637,7 +1655,8 @@ mod tests {
 
     /// The declared OpenOrb epoch resolution is the printed digits, measured, plus the digits the
     /// runner hands it: every epoch in the captured output has exactly `OORB_EPOCH_DECIMALS`
-    /// decimals, and the declared resolution is one unit of the last of each.
+    /// decimals, and the declared resolution is one unit of the last of each, plus the three f64
+    /// half-step roundings (owner's ruling, 2026-12-20) at the coarser step above MJD 65536.
     #[test]
     fn openorbs_declared_epoch_resolution_matches_the_digits_it_prints() {
         let text = include_str!("../fixtures/known-answers/oorb_printed_output.txt");
@@ -1650,7 +1669,9 @@ mod tests {
         }
         assert!(n >= 6, "{n}");
         let step_us = |decimals: i32| 10f64.powi(-decimals) * 86_400.0e6;
-        let both = step_us(OORB_EPOCH_DECIMALS) + step_us(OORB_INPUT_EPOCH_DECIMALS);
+        let both = step_us(OORB_EPOCH_DECIMALS)
+            + step_us(OORB_INPUT_EPOCH_DECIMALS)
+            + OORB_F64_HALF_STEP_ROUNDINGS * MJD_F64_STEP_ABOVE_2_16_US;
         assert!(
             (OpenOrb::CONTRACT.epoch.resolution_us - both).abs() < 1e-9,
             "{both}"
@@ -1674,22 +1695,31 @@ mod tests {
         }
     }
 
-    /// Hosted run 4's Achilles epoch (434.392 us, both horizons) is inside the derived bound;
-    /// a step past the two roundings is not.
+    /// The bound is derived, never typed: the print's half step (432 us), half the input's step
+    /// (4.32 us) and three half-step f64 roundings at the coarser step above MJD 65536
+    /// (2^-36 d = 1.2573 us each side, 1.5 steps), 438.21 us. Hosted run 4's Achilles epoch
+    /// (434.392 us, both horizons) is inside it; a step past it is not.
     #[test]
     fn openorbs_epoch_tolerance_is_both_roundings() {
         let t = epoch_tolerance_us(&OpenOrb::CONTRACT);
-        assert!((t - 436.32).abs() < 1e-9, "{t}");
+        let step = 86_400.0e6 * 2f64.powi(-36);
+        assert!((step - 1.2573).abs() < 1e-4, "{step}");
+        let want = 432.0 + 4.32 + 1.5 * step;
+        assert!((t - want).abs() < 1e-9, "{t} vs {want}");
+        assert!((t - 438.21).abs() < 5e-3, "{t}");
         assert!(434.392 <= t, "Achilles, hosted run 4, is inside: {t}");
-        assert!(t < 436.33, "a step past both roundings is outside: {t}");
+        assert!(t < 438.22, "a step past the roundings is outside: {t}");
+        // The three roundings are the whole difference from the earlier 436.32 us bound.
+        assert!((t - 436.32 - 1.5 * step).abs() < 1e-9);
     }
 
     #[test]
     fn every_tool_tolerance_is_max_50_us_and_half_the_printed_step() {
         // OpenOrb prints its propagated epoch to 1e-8 d (864 us) of an epoch it was handed to
-        // 1e-10 d (8.64 us): half of both is 436.32 us; its sky epoch to 1e-10 d (8.64 us): half
-        // is 4.3 us, under the 50 us floor.
-        assert!((epoch_tolerance_us(&OpenOrb::CONTRACT) - 436.32).abs() < 1e-9);
+        // 1e-10 d (8.64 us): half of both is 436.32 us, and the three f64 half-step roundings add
+        // 1.5 x 1.2573 us (438.21 us in all); its sky epoch to 1e-10 d (8.64 us): half is 4.3 us,
+        // under the 50 us floor.
+        assert!((epoch_tolerance_us(&OpenOrb::CONTRACT) - 438.21).abs() < 5e-3);
         assert_eq!(sky_epoch_tolerance_us(&OpenOrb::CONTRACT), 50.0);
         for a in ADAPTERS {
             let c = a.contract;

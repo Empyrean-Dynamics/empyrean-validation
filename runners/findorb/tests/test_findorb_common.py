@@ -484,3 +484,31 @@ def test_both_ephemeris_stage_writers_ask_the_plan():
     src = (RUNNER / "run_findorb.py").read_text()
     assert 'planned_record(planned, "propagation", obj_name, dt)' in src
     assert 'planned_record(planned, "ephemeris", obj_name, dt, code)' in src
+
+
+def test_main_plans_an_ephemeris_row_with_its_observer_and_a_propagation_row_without_one():
+    """`main()` builds the set of rows the plan carries with `plan_spec`: an ephemeris row is
+    keyed by its observer (find_orb is asked per site), a propagation row by `None` (a
+    geocentric state has no observer). A row that is neither, or an ephemeris row with no
+    observer, is not planned: no value of find_orb's would have a row to land on."""
+    rows = [
+        {"object": "Eros", "test_type": "propagation", "dt_days": 30.0, "epoch_mjd_tdb": 60000.0},
+        {"object": "Eros", "test_type": "ephemeris", "dt_days": 30.0, "observer": "F51"},
+        {"object": "Eros", "test_type": "ephemeris", "dt_days": 30.0, "observer": "500"},
+        {"object": "Eros", "test_type": "ephemeris", "dt_days": 60.0, "observer": None},
+        {"object": "Eros", "test_type": "orbit_determination", "dt_days": 0.0},
+    ]
+    planned, epochs, dts, observers = OD.plan_spec(rows)
+    assert planned == {
+        ("propagation", "Eros", 30.0, None),
+        ("ephemeris", "Eros", 30.0, "F51"),
+        ("ephemeris", "Eros", 30.0, "500"),
+    }
+    assert (epochs, dts, observers) == ({"Eros": 60000.0}, {"Eros": [30.0]}, ["500", "F51"])
+    # The same keys `planned_record` is asked with.
+    assert OD.planned_record(planned, "ephemeris", "Eros", 30.0, "F51")
+    assert OD.planned_record(planned, "propagation", "Eros", 30.0)
+    assert not OD.planned_record(planned, "propagation", "Eros", 30.0, "F51")
+    # main() builds its set with it and nothing else.
+    src = (RUNNER / "run_findorb.py").read_text()
+    assert "planned, plan_epoch, plan_dts, plan_obs_codes = plan_spec(plan_rows)" in src

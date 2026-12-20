@@ -164,8 +164,9 @@ def od_start_input(
 ) -> tuple[dict, dict]:
     """The start for ``tool`` as (its input in the tool's basis, the record of the start used).
 
-    Refuses by name, with :class:`OdStartError`: an object with no start recorded (and why); a
-    start the sidecar did not prepare for this tool; one not in the tool's basis (``basis`` maps
+    Refuses with :class:`OdStartError`, a reason that begins with what it is (the row already
+    names the object, so the reason never repeats it, and the card groups reasons by that
+    beginning): an object with no start recorded (and why); a start the sidecar did not prepare for this tool; one not in the tool's basis (``basis`` maps
     frame, origin, time_scale, distance_unit to the expected labels); one not at the catalog epoch;
     and a start that IS JPL's orbit (its offset below ``MIN_OD_START_OFFSET_KM``, or its state
     equal to ``jpl_pos_au`` / ``jpl_vel_au_d``, JPL's catalog state, in the tool's basis when the
@@ -173,26 +174,26 @@ def od_start_input(
     """
     if entry is None:
         raise OdStartError(
-            f"{object_name}: the tool-inputs sidecar carries no start for the object: run with "
+            "the tool-inputs sidecar carries no start for the object: run with "
             "--tool-inputs (strip-plan draws it); GRSS and OrbFit never start from a default"
         )
     if "od_start_error" in entry:
-        raise OdStartError(f"{object_name}: no start: {entry['od_start_error']}")
+        raise OdStartError(f"no start: {entry['od_start_error']}")
     start = entry["od_start"]
     inp = (start.get("tool_inputs") or {}).get(tool)
     if inp is None:
-        raise OdStartError(f"{object_name}: the start carries no input prepared for {tool}")
+        raise OdStartError(f"the start carries no input prepared for {tool}")
     got = {k: inp.get(k) for k in basis}
     if got != basis:
-        raise OdStartError(f"{object_name}: the start for {tool} is in {got}, not {basis}")
+        raise OdStartError(f"the start for {tool} is in {got}, not {basis}")
     if abs(float(inp["epoch_mjd"]) - float(catalog_epoch_mjd_tdb)) > 1e-6 and basis.get("time_scale") == "tdb":
         raise OdStartError(
-            f"{object_name}: the start is at MJD {inp['epoch_mjd']}, not the catalog epoch {catalog_epoch_mjd_tdb}"
+            f"the start is at MJD {inp['epoch_mjd']}, not the catalog epoch {catalog_epoch_mjd_tdb}"
         )
     used = start["used"]
     if not used["position_offset_km"] >= MIN_OD_START_OFFSET_KM:
         raise OdStartError(
-            f"{object_name}: the start is {used['position_offset_km']} km from JPL's orbit: it is "
+            f"the start is {used['position_offset_km']} km from JPL's orbit: it is "
             "JPL's orbit, which GRSS and OrbFit must never be started from"
         )
     if (
@@ -200,5 +201,5 @@ def od_start_input(
         and list(inp["pos"]) == list(jpl_pos_au)
         and list(inp["vel"]) == list(jpl_vel_au_d)
     ):
-        raise OdStartError(f"{object_name}: the start equals JPL's catalog state: refused")
+        raise OdStartError("the start equals JPL's catalog state: refused")
     return inp, {k: used[k] for k in OD_START_USED_KEYS}

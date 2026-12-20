@@ -1591,7 +1591,7 @@ jobs:
 
       # The allowlisted tools are sealed here, after the setup that still
       # fetches upstream and before the run, which reads only the pinned sets.
-      # The seal covers all six hosts; no leg leaves NAIF open.
+      # The seal covers all seven hosts; no leg leaves NAIF open.
       - name: Seal the job from JPL, NAIF and the MPC (after setup, allowlisted tools)
         if: ${{ contains(fromJSON(env.UPSTREAM_FETCH_ALLOWLIST), matrix.tool) }}
         working-directory: empyrean-validation

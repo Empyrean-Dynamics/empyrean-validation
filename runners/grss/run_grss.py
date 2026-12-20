@@ -66,6 +66,14 @@ Fields emitted (all `None` when not computed — never 0, never a copied input):
                                force model and the plan's — so no row can be
                                read in isolation as like-for-like
     grss_error                 why this row produced nothing
+    grss_error_kind            what kind of failure it was, on an orbit-determination
+                               fit: `no_start`, `no_input`, `crashed`, `timeout`,
+                               `exception` or `not_converged` (absent on older data)
+    grss_od_nongrav_gravity_only  true when the fit was told no A term (OD rows)
+    grss_od_nongrav_a          A1, A2, A3 in au/day^2 the fit ended with: fitted for an
+                               estimated term, 0.0 for a held one (OD rows with A terms)
+    grss_od_nongrav_g          the g(r) constants [alpha, r0, m, n, k] of that model
+    grss_od_nongrav_dt_modelled  false: GRSS has no delay term and never estimates DT
 
 The radar residual columns are new to the suite: no other channel reports a
 delay/Doppler post-fit RMS, and `grss_n_delay_used` / `grss_n_doppler_used`
@@ -419,6 +427,51 @@ OD_GR_LAW = {
     "k": 4.6142,
 }
 ESTIMABLE = ("A1", "A2", "A3")
+
+# `grss_error_kind` of an orbit-determination fit that has no result, one per way it can fail.
+KIND_NO_START = "no_start"  # the harness drew no start for the object (or one that is JPL's orbit)
+KIND_NO_INPUT = "no_input"  # a plan row, fixture or sidecar record the fit needs is missing
+KIND_CRASHED = "crashed"  # the fit process died on a signal or exited without a result
+KIND_TIMEOUT = "timeout"  # the fit process ran past GRSS_FIT_TIMEOUT_S
+KIND_EXCEPTION = "exception"  # the fit raised
+KIND_NOT_CONVERGED = "not_converged"  # the LSQ ended without converging (last iterate written)
+
+
+def _failure(msg: str, kind: str, **extra) -> dict:
+    """An orbit-determination fit's failure: its reason and its kind, which the harness maps to
+    a named category on the card. Never one phrase for every failure."""
+    return {"grss_error": msg, "grss_error_kind": kind, **extra}
+
+
+def _fitted_nongrav(est: list[str], it) -> dict:
+    """The non-gravitational model the fit ended with, as `grss_od_nongrav_*` keys.
+
+    A1 to A3 are in au/day^2 (GRSS's own unit, `fit_simulation.py` labels them `AU/day^2`): the
+    fitted value `it.x_nom[key]` of an estimated term, 0.0 for a held term. g(r) is
+    `OD_GR_LAW`, the law the fit was given. DT is not modelled. A fit that estimated a term whose
+    value `x_nom` does not hold writes NONE of the keys (never inferred), and the harness refuses
+    it by name.
+    """
+    if not est:
+        return {"grss_od_nongrav_gravity_only": True, "grss_od_nongrav_dt_modelled": False}
+    a = []
+    for key in ("a1", "a2", "a3"):
+        if key not in est:
+            a.append(0.0)
+            continue
+        try:
+            v = float(it.x_nom[key])
+        except Exception:  # noqa: BLE001  (a term GRSS does not hold is not written)
+            return {}
+        if not math.isfinite(v):
+            return {}
+        a.append(v)
+    return {
+        "grss_od_nongrav_gravity_only": False,
+        "grss_od_nongrav_a": a,
+        "grss_od_nongrav_g": [OD_GR_LAW[k] for k in ("alpha", "r0_au", "m", "n", "k")],
+        "grss_od_nongrav_dt_modelled": False,
+    }
 
 
 def _od_nongrav_dict() -> dict:
@@ -1033,17 +1086,16 @@ def fit_object(ctx, obj: str, psv_path: Path, ic_row: dict, t_fit: float) -> dic
 
     terms = ctx.get("od_terms", {}).get(obj)
     if terms is None:
-        return {
-            "grss_error": (
-                f"{obj}: no od_estimate_terms for the object: run with --tool-inputs "
-                "(strip-plan writes the NAMES JPL estimated, beside the plan)"
-            )
-        }
+        return _failure(
+            "no od_estimate_terms for the object: run with --tool-inputs "
+            "(strip-plan writes the NAMES JPL estimated, beside the plan)",
+            KIND_NO_INPUT,
+        )
     est = _od_terms_to_estimate(terms)
     try:
         start_row, start_used = _od_start_row(ctx, obj, ic_row)
     except tool_inputs.OdStartError as e:
-        return {"grss_error": str(e)}
+        return _failure(str(e), KIND_NO_START)
     seed = _seed_state(ctx, start_row, t_fit)
     x_init = dict(zip(("t", "x", "y", "z", "vx", "vy", "vz"), [t_fit] + seed))
     # The terms JPL estimated are estimated here too, from zero: free parameters of the state.
@@ -1081,7 +1133,7 @@ def fit_object(ctx, obj: str, psv_path: Path, ic_row: dict, t_fit: float) -> dic
     note = "; ".join(notes) or None
     if len(fs.iters) < 2:
         return {
-            "grss_error": "GRSS LSQ recorded no iteration (see the log above)",
+            **_failure("GRSS LSQ recorded no iteration (see the log above)", KIND_EXCEPTION),
             "grss_time_ms": ms,
             "grss_model_note": note,
             "grss_od_start": start_used,
@@ -1125,6 +1177,7 @@ def fit_object(ctx, obj: str, psv_path: Path, ic_row: dict, t_fit: float) -> dic
         "grss_n_doppler_used": int(n_dop) if n_radar else None,
         # The start the fit was given (an IOD-sized offset of JPL's orbit), with its seed.
         "grss_od_start": start_used,
+        **_fitted_nongrav(est, it),
     }
     state_cov = _state_covariance(it.covariance)
     if state_cov is not None:
@@ -1135,9 +1188,12 @@ def fit_object(ctx, obj: str, psv_path: Path, ic_row: dict, t_fit: float) -> dic
     if note:
         out["grss_model_note"] = note
     if not fs.converged:
-        out["grss_error"] = (
-            f"GRSS LSQ did not converge in {fs.n_iter} iteration(s) "
-            f"(max {ctx['n_iter_max']}); post-fit values are the last iterate"
+        out.update(
+            _failure(
+                f"GRSS LSQ did not converge in {fs.n_iter} iteration(s) "
+                f"(max {ctx['n_iter_max']}); post-fit values are the last iterate",
+                KIND_NOT_CONVERGED,
+            )
         )
     return out
 
@@ -1225,33 +1281,59 @@ def _fit_in_worker(ctx, obj: str, psv_path: Path, ic_row: dict, t_fit: float) ->
         return _run_fit_worker(ctx, cmd, out)
 
 
+# The most a fit's worker process may run. Run 5's slowest hosted fit took 12.4 s (Eros, optical
+# plus radar); 600 s is fifty times that, so a fit that reaches it is hung, not slow.
+GRSS_FIT_TIMEOUT_S = 600
+
+
 def _run_fit_worker(ctx, cmd: list[str], out: Path) -> dict:
     """Run one worker and read what it left: its update, its exception, or its death.
 
-    An exception the fit raised is raised here again under its own type name, so the caller
-    records it exactly as it would have in-process (`LinAlgError: SVD did not converge`). The
-    self-perturbers the fit removed from GRSS's force model join the parent's list for the
-    summary. A worker that died on a signal, or exited without a result, is a `grss_error`.
+    The result is read BEFORE the exit code: the worker writes it atomically (`_fit_worker_main`),
+    so a result file that exists is complete, and it is used even when the process then exited
+    nonzero or died on a signal (an interpreter that segfaults at shutdown); the exit status is
+    recorded in the row's note, never dropped. An exception the fit raised is raised here again
+    under its own type name, so the caller records it exactly as it would have in-process
+    (`LinAlgError: SVD did not converge`). The self-perturbers the fit removed from GRSS's force
+    model join the parent's list for the summary. With no result, a worker that ran past
+    `GRSS_FIT_TIMEOUT_S` is a `timeout`, one that died on a signal or exited is `crashed`, each
+    naming the signal or status.
     """
-    proc = subprocess.run(cmd, check=False)
-    if proc.returncode < 0:
+    try:
+        proc = subprocess.run(cmd, check=False, timeout=GRSS_FIT_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        msg = f"GRSS timed out: the fit process ran past {GRSS_FIT_TIMEOUT_S} s"
+        print(f"  FAIL: {msg}", file=sys.stderr)
+        return _failure(msg, KIND_TIMEOUT)
+    rc = proc.returncode
+    if rc < 0:
         try:
-            how = signal.Signals(-proc.returncode).name
+            how = f"died on {signal.Signals(-rc).name}"
         except ValueError:
-            how = f"signal {-proc.returncode}"
-        msg = f"GRSS crashed: the fit process died on {how}, so no fit was produced"
+            how = f"died on signal {-rc}"
+    else:
+        how = f"exited with status {rc}"
+    if not out.is_file():
+        msg = (
+            f"GRSS crashed: the fit process {how}, so no fit was produced"
+            if rc < 0
+            else f"GRSS crashed: the fit process {how} and wrote no result"
+        )
         print(f"  FAIL: {msg}", file=sys.stderr)
-        return {"grss_error": msg}
-    if proc.returncode != 0 or not out.is_file():
-        msg = f"the GRSS fit process exited with status {proc.returncode} and wrote no result"
-        print(f"  FAIL: {msg}", file=sys.stderr)
-        return {"grss_error": msg}
+        return _failure(msg, KIND_CRASHED)
     result = json.loads(out.read_text())
     ctx["removed"].update(result["removed"])
     if "raised" in result:
         name, message = result["raised"]
         raise type(name, (Exception,), {})(message)
-    return result["update"]
+    update = result["update"]
+    if rc != 0:
+        note = f"the GRSS fit process {how} after writing its result; the result is used"
+        print(f"  NOTE: {note}", file=sys.stderr)
+        update["grss_model_note"] = "; ".join(
+            n for n in (update.get("grss_model_note"), note) if n
+        )
+    return update
 
 
 def _fit_worker_main(ctx, plan: list[dict], args) -> int:
@@ -1271,7 +1353,11 @@ def _fit_worker_main(ctx, plan: list[dict], args) -> int:
     except Exception as e:  # noqa: BLE001 - carried to the parent, which raises it again
         result = {"raised": [type(e).__name__, str(e)]}
     result["removed"] = sorted(ctx["removed"])
-    args.fit_worker_out.write_text(json.dumps(result, default=str))
+    # Written to a file beside the result and moved over it, so a result file that exists is
+    # complete: the parent reads it before it reads the exit code.
+    tmp = args.fit_worker_out.with_name(args.fit_worker_out.name + ".part")
+    tmp.write_text(json.dumps(result, default=str))
+    os.replace(tmp, args.fit_worker_out)
     return 0
 
 
@@ -1320,22 +1406,20 @@ def run_plan_pass(ctx, plan: list[dict], fixtures_dir: Path) -> list[dict]:
                 obj = row["object"]
                 psv = fixtures_dir / f"{_safe_name(obj)}.psv"
                 if not psv.is_file():
-                    update = {
-                        "grss_error": (
-                            f"no optical fixture {psv} — the OD fixtures come from "
-                            "the GCS snapshot pinned by fixtures/manifest.json; "
-                            "`make fixtures` fetches and verifies them"
-                        )
-                    }
+                    update = _failure(
+                        f"no optical fixture {psv} — the OD fixtures come from "
+                        "the GCS snapshot pinned by fixtures/manifest.json; "
+                        "`make fixtures` fetches and verifies them",
+                        KIND_NO_INPUT,
+                    )
                 elif obj not in ic_rows:
-                    update = {
-                        "grss_error": (
-                            "no initial condition in the plan for this object "
-                            "(the plan's IC row carries the force-model parameters of GRSS's start); "
-                            "the plan carries no propagation or "
-                            "ephemeris row with ic_pos_au for it"
-                        )
-                    }
+                    update = _failure(
+                        "no initial condition in the plan for this object "
+                        "(the plan's IC row carries the force-model parameters of GRSS's start); "
+                        "the plan carries no propagation or "
+                        "ephemeris row with ic_pos_au for it",
+                        KIND_NO_INPUT,
+                    )
                 else:
                     t_fit, source = _fit_epoch(row, ic_rows[obj])
                     print(
@@ -1346,7 +1430,7 @@ def run_plan_pass(ctx, plan: list[dict], fixtures_dir: Path) -> list[dict]:
         except Exception as e:  # noqa: BLE001
             # A row that blew up is a row with a reason, never an omission: an
             # omitted row is indistinguishable from a passing one downstream.
-            update = {"grss_error": f"{type(e).__name__}: {e}"}
+            update = _failure(f"{type(e).__name__}: {e}", KIND_EXCEPTION)
             print(
                 f"  {row.get('object')} {tt} dt={row.get('dt_days')} FAILED: "
                 f"{type(e).__name__}: {e}",
@@ -1450,7 +1534,7 @@ def run_radar_pass(
             )
             print(f"{obj} — optical+radar OD\n  FAIL: {msg}", file=sys.stderr)
             rows.append(
-                {**base, "epoch_mjd_tdb": 0.0, "t_mjd_tdb": 0.0, "grss_error": msg}
+                {**base, "epoch_mjd_tdb": 0.0, "t_mjd_tdb": 0.0, **_failure(msg, KIND_NO_INPUT)}
             )
             continue
         t_fit, source = _fit_epoch(od_rows.get(obj), ic)
@@ -1467,7 +1551,7 @@ def run_radar_pass(
         try:
             update = _fit_in_worker(ctx, obj, psv, ic, t_fit)
         except Exception as e:  # noqa: BLE001
-            update = {"grss_error": f"{type(e).__name__}: {e}"}
+            update = _failure(f"{type(e).__name__}: {e}", KIND_EXCEPTION)
             print(f"  FAIL: {type(e).__name__}: {e}", file=sys.stderr)
         if not update.get("grss_error"):
             n_fit += 1

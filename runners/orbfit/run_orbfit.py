@@ -112,6 +112,9 @@ OrbFit-specific fields emitted per row:
                               excludes more than one AST17 body
     orbfit_error             set (with the fit fields left unpopulated)
                               on any failure — never a silent skip
+    orbfit_error_kind        "no_start" when the harness drew no usable start, so
+                              OrbFit was never run (the report counts the arc
+                              not attempted); absent on every other failure
 
 Propagation and ephemeris rows are skipped — OrbFit's natural domain is
 OD, matching `run_findorb.py`. ASSIST is the propagation reference;
@@ -719,6 +722,9 @@ def process_od_row(
             object_name, tool_inputs.od_start_entry(row), "orbfit", want, ic["epoch_mjd_tdb"], None, None,
         )
     except tool_inputs.OdStartError as e:
+        # OrbFit is never run without a start: the arc is not attempted, and the report counts it
+        # so (`orbfit_error_kind`), never as a fit that did not converge.
+        out["orbfit_error_kind"] = "no_start"
         return fail(str(e))
     out["orbfit_seed_origin"] = "heliocentric; IOD-sized offset of JPL's orbit (prepared by empyrean)"
     out["orbfit_od_start"] = start_used

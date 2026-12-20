@@ -383,3 +383,62 @@ def test_the_od_model_frees_the_named_a_terms_and_holds_the_rest_out(runner, ket
     m3 = runner._od_nongrav_model(["A1", "A2", "A3"])
     assert list(m3.free_parameters) == ["a1", "a2", "a3"]
     assert isinstance(m, kete.propagation.NonGravModel)
+
+
+def test_the_od_model_passes_the_marsden_law_to_new_comet_explicitly(runner, monkeypatch):
+    """`new_comet` is handed alpha, r_0, m, n, k and dt explicitly (equal to its defaults, read in
+    kete 3.3.0's source, kete/rust/nongrav.rs `new_comet` signature) so the runner records what it
+    told kete; a held term is 0.0 and a freed one NaN."""
+    seen = {}
+
+    class NonGravModel:
+        @staticmethod
+        def new_comet(**kw):
+            seen.update(kw)
+            return "model"
+
+    fake = type("K", (), {"propagation": type("P", (), {"NonGravModel": NonGravModel})})
+    monkeypatch.setattr(runner, "kete", fake)
+    assert runner._od_nongrav_model(["A2"]) == "model"
+    assert (seen["alpha"], seen["r_0"], seen["m"], seen["n"], seen["k"]) == (
+        0.1112620426, 2.808, 2.15, 5.093, 4.6142,
+    )
+    assert seen["dt"] == 0.0
+    assert seen["a1"] == 0.0 and seen["a3"] == 0.0 and seen["a2"] != seen["a2"]  # NaN: freed
+
+
+def _fit_with(items):
+    """A fit result whose `non_grav.items` is `items`, as kete's `FitResult.non_grav` exposes it."""
+    ng = type("NG", (), {"items": items})()
+    return type("R", (), {"non_grav": ng})()
+
+
+def test_a_gravity_only_od_fit_records_that_it_is_gravity_only(runner):
+    assert runner._fitted_nongrav(None, object()) == {
+        "kete_od_nongrav_gravity_only": True,
+        "kete_od_nongrav_dt_modelled": False,
+    }
+
+
+def test_the_fitted_model_is_what_kete_holds_for_a_fit_with_only_a2_freed(runner):
+    """A1 and A3 are the 0.0 held, A2 the fitted value, as kete's result holds them; the law is
+    kete's; DT is not modelled."""
+    items = {"a1": 0.0, "a2": -3.1e-15, "a3": 0.0, "alpha": 0.1112620426, "r_0": 2.808,
+             "m": 2.15, "n": 5.093, "k": 4.6142, "dt": 0.0}
+    out = runner._fitted_nongrav(object(), _fit_with(items))
+    assert out == {
+        "kete_od_nongrav_gravity_only": False,
+        "kete_od_nongrav_a": [0.0, -3.1e-15, 0.0],
+        "kete_od_nongrav_g": [0.1112620426, 2.808, 2.15, 5.093, 4.6142],
+        "kete_od_nongrav_dt_modelled": False,
+    }
+
+
+def test_a_fit_whose_model_kete_does_not_expose_writes_no_model_never_an_inferred_one(runner):
+    """A fit told A terms whose result carries no `non_grav`, or no finite A values, writes none
+    of the keys: the harness refuses it by name."""
+    assert runner._fitted_nongrav(object(), type("R", (), {"non_grav": None})()) == {}
+    assert runner._fitted_nongrav(object(), _fit_with({"a1": 0.0, "a2": float("nan"), "a3": 0.0,
+                                                       "alpha": 1.0, "r_0": 1.0, "m": 2.0,
+                                                       "n": 0.0, "k": 0.0})) == {}
+    assert runner._fitted_nongrav(object(), _fit_with({"a1": 0.0})) == {}

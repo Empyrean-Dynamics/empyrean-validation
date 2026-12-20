@@ -19,9 +19,10 @@
 //! covariance where it has one, are carried there from the tool's own fit epoch by
 //! the engine's first-order propagation, under the non-gravitational model the tool
 //! fitted with ([`NonGrav`]): gravity only for empyrean's plain fit, find_orb and
-//! adam-core; JPL's A1 to A3 held fixed for GRSS (DT is not modelled); OrbFit's
-//! fitted A2 with A1 at zero; layup's adopted A-terms; each of the last two under an
-//! inverse-square law. The headline is the distance between the two positions in km.
+//! adam-core; the A1 to A3 and the g(r) law GRSS and kete ended their own fits with, as
+//! their runners record them (DT is modelled by neither, so it is carried as none);
+//! OrbFit's fitted A2 with A1 at zero; layup's adopted A-terms; each of the last two
+//! under an inverse-square law. The headline is the distance between the two positions in km.
 //! Behind it are \\( \\sigma_\\text{JPL} = \\sqrt{d^2/6} \\) with
 //! \\( d^2 = \\Delta^\\top \\Sigma_\\text{JPL}^{-1} \\Delta \\) from the kernel in
 //! [`crate::orbit_compare`], and, where the tool supplies a covariance, the combined
@@ -59,15 +60,12 @@ pub enum NonGrav {
     /// No non-gravitational terms: find_orb, adam-core, empyrean's plain fit of an
     /// object it solved state-only for, and OrbFit or layup on a gravity-only fit.
     GravityOnly,
-    /// JPL's own A1 to A3 and g(r) held as JPL fitted them. `dt` says whether the
-    /// non-gravitational time delay DT is held too (kete passes it in; GRSS does
-    /// not model it).
-    JplHeld { dt: bool },
-    /// The A1 to A3 a fit SOLVED for and the row records (empyrean's plain fit of an
-    /// object it solved non-gravitational terms for), carried under exactly the g(r)
-    /// constants `(alpha, r0, m, n, k)` and the DT the fit was made under, as the row
-    /// records them (all-zero constants are the engine's inverse-square law), never
-    /// the plan's.
+    /// The A1 to A3 a fit SOLVED for and the row records (empyrean's plain fit, and the
+    /// fits of GRSS and kete, whose runners write the model their fit ended with: the
+    /// fitted value of a term the fit estimated, 0.0 for one it held), carried under
+    /// exactly the g(r) constants `(alpha, r0, m, n, k)` and the DT the fit was made
+    /// under, as the row records them (all-zero constants are the engine's inverse-square
+    /// law), never the plan's. `dt` is none for GRSS and kete, which model no delay.
     Fitted {
         a: [f64; 3],
         g: [f64; 5],
@@ -86,8 +84,6 @@ impl NonGrav {
     pub fn treatment(&self) -> &'static str {
         match self {
             NonGrav::GravityOnly => "gravity only",
-            NonGrav::JplHeld { dt: false } => "holds JPL's non-grav terms fixed",
-            NonGrav::JplHeld { dt: true } => "holds JPL's non-grav terms and DT fixed",
             NonGrav::Fitted { .. } => "fitted A-terms",
             NonGrav::OrbfitA2(_) => "fits A2",
             NonGrav::LayupAdopted(_) => "adopted A-terms",
@@ -101,6 +97,116 @@ impl NonGrav {
             self,
             NonGrav::Fitted { .. } | NonGrav::OrbfitA2(_) | NonGrav::LayupAdopted(_)
         )
+    }
+}
+
+/// The reason a converged GRSS or kete fit that did not record its non-gravitational model is
+/// refused with: what the fit ended with is never inferred, and never defaulted.
+fn model_not_recorded(tool: &str) -> String {
+    format!(
+        "the fit's non-grav terms are not recorded: {tool}'s runner wrote no model for this fit"
+    )
+}
+
+/// The non-gravitational model GRSS's or kete's fit ended with, from the keys its runner wrote:
+/// gravity-only when the runner says the fit was told no A term, otherwise the A1 to A3
+/// (au/day squared) and the g(r) constants of the model, carried with no DT because neither tool
+/// models it. Keys that are absent (data from before the runner wrote them) are never read as
+/// gravity-only: the fit is refused by name, as is a record that contradicts itself or says the
+/// tool modelled DT.
+fn recorded_model(
+    tool: &str,
+    gravity_only: Option<bool>,
+    a: Option<[f64; 3]>,
+    g: Option<[f64; 5]>,
+    dt_modelled: Option<bool>,
+) -> Result<NonGrav, String> {
+    if dt_modelled == Some(true) {
+        return Err(format!(
+            "{tool}'s runner says the fit modelled DT, which this comparison does not carry"
+        ));
+    }
+    match (gravity_only, a, g, dt_modelled) {
+        (Some(true), None, None, Some(false)) => Ok(NonGrav::GravityOnly),
+        (Some(true), ..) => Err(format!(
+            "{tool}'s runner records a gravity-only fit beside A terms or g(r) constants: not understood"
+        )),
+        (Some(false), Some(a), Some(g), Some(false)) => {
+            if a.iter().chain(g.iter()).any(|v| !v.is_finite()) {
+                Err(format!("{tool}'s recorded non-grav model is not finite"))
+            } else {
+                Ok(NonGrav::Fitted { a, g, dt: None })
+            }
+        }
+        _ => Err(model_not_recorded(tool)),
+    }
+}
+
+/// How a GRSS failure is named, from the runner's `grss_error_kind` and its `grss_error`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrssFailure {
+    /// The named reason, beginning with its category.
+    pub reason: String,
+    /// The category the card groups by: the reason up to what varies from object to object.
+    pub category: String,
+    /// Whether the fit ran. A fit that was never started (no start, no input) is not attempted.
+    pub attempted: bool,
+}
+
+/// Name a GRSS failure by its kind. Each kind has its own category (`not attempted: no start`,
+/// `crashed: ...`, `timed out: ...`, `fit failed: <ExceptionType>: ...`, `did not converge`). An
+/// error with no kind (data from before the runner wrote it), or one the harness does not know,
+/// shows its own first line under that line, and is never relabelled `did not converge`.
+pub fn grss_failure(kind: Option<&str>, error: &str) -> GrssFailure {
+    let line = error.lines().next().unwrap_or("").trim().to_string();
+    let take = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+    // What a category keeps of a message: up to the first comma or bracket.
+    let head = |s: &str| take(s[..s.find([',', '(']).unwrap_or(s.len())].trim(), 70);
+    match kind {
+        Some("no_start") => GrssFailure {
+            reason: format!(
+                "not attempted: no start: {}",
+                line.strip_prefix("no start: ").unwrap_or(&line)
+            ),
+            category: "not attempted: no start".to_string(),
+            attempted: false,
+        },
+        Some("no_input") => GrssFailure {
+            reason: format!("not attempted: no input: {line}"),
+            category: "not attempted: no input".to_string(),
+            attempted: false,
+        },
+        Some("crashed") => {
+            let rest = line.strip_prefix("GRSS crashed: ").unwrap_or(&line);
+            GrssFailure {
+                reason: format!("crashed: {rest}"),
+                category: format!("crashed: {}", head(rest)),
+                attempted: true,
+            }
+        }
+        Some("timeout") => {
+            let rest = line.strip_prefix("GRSS timed out: ").unwrap_or(&line);
+            GrssFailure {
+                reason: format!("timed out: {rest}"),
+                category: format!("timed out: {}", head(rest)),
+                attempted: true,
+            }
+        }
+        Some("exception") => GrssFailure {
+            reason: format!("fit failed: {line}"),
+            category: take(&format!("fit failed: {line}"), 90),
+            attempted: true,
+        },
+        Some("not_converged") => GrssFailure {
+            reason: format!("did not converge: {line}"),
+            category: "did not converge".to_string(),
+            attempted: true,
+        },
+        _ => GrssFailure {
+            reason: line.clone(),
+            category: take(&line, 70),
+            attempted: true,
+        },
     }
 }
 
@@ -351,11 +457,21 @@ pub fn tool_fit(tool: &str, r: &ValidationResult, engine: &dyn crate::adapter::E
                 return Outcome::Absent;
             };
             if let Some(e) = &r.grss_error {
-                return Outcome::Refused(format!("did not converge ({})", first_line(e)));
+                return Outcome::Refused(grss_failure(r.grss_error_kind.as_deref(), e).reason);
             }
             if r.grss_converged != Some(true) {
                 return Outcome::Refused("did not converge".to_string());
             }
+            let nongrav = match recorded_model(
+                "GRSS",
+                r.grss_od_nongrav_gravity_only,
+                r.grss_od_nongrav_a,
+                r.grss_od_nongrav_g,
+                r.grss_od_nongrav_dt_modelled,
+            ) {
+                Ok(m) => m,
+                Err(why) => return Outcome::Refused(why),
+            };
             let (cov, why) = checked_cov(r.grss_cov);
             fit(ToolFit {
                 tool: "grss",
@@ -366,14 +482,18 @@ pub fn tool_fit(tool: &str, r: &ValidationResult, engine: &dyn crate::adapter::E
                 cov,
                 cov_frame: FitFrame::Icrf,
                 position_only: false,
-                nongrav: NonGrav::JplHeld { dt: false },
                 note: join_notes([
                     r.grss_cov
                         .is_none()
                         .then(|| "GRSS wrote no covariance in this data".to_string()),
                     why,
+                    // GRSS writes the 6x6 state block of a fit that may also have solved A
+                    // terms (`a[:6, :6]` in the runner).
+                    (nongrav.has_fitted_terms() && cov.is_some())
+                        .then(|| STATE_BLOCK_NOTE.to_string()),
                     r.grss_od_start.as_ref().map(|s| s.describe()),
                 ]),
+                nongrav,
             })
         }
         "adam-core-rust" => {
@@ -454,8 +574,19 @@ pub fn tool_fit(tool: &str, r: &ValidationResult, engine: &dyn crate::adapter::E
             if !converged {
                 return Outcome::Refused("did not converge".to_string());
             }
-            // kete fits under JPL's A1 to A3, g(r) and DT, which it is handed.
-            let nongrav = NonGrav::JplHeld { dt: true };
+            // The model kete's fit ended with, as its runner wrote it: the A1 to A3 the fit
+            // estimated (0.0 for a held term) and the g(r) constants, with no DT. A converged fit
+            // with no model recorded is refused by name, never carried under a default.
+            let nongrav = match recorded_model(
+                "kete",
+                r.kete_od_nongrav_gravity_only,
+                r.kete_od_nongrav_a,
+                r.kete_od_nongrav_g,
+                r.kete_od_nongrav_dt_modelled,
+            ) {
+                Ok(m) => m,
+                Err(why) => return Outcome::Refused(why),
+            };
             // The current runner writes the fitted state at kete's own fit epoch;
             // the 0.11.0 data carry only its position propagated to the plan epoch.
             if let (Some(p), Some(v), Some(epoch)) = (
@@ -490,13 +621,15 @@ pub fn tool_fit(tool: &str, r: &ValidationResult, engine: &dyn crate::adapter::E
                     cov,
                     cov_frame: frame,
                     position_only: false,
-                    nongrav,
                     note: join_notes([
                         r.kete_od_fit_cov
                             .is_none()
                             .then(|| "kete wrote no covariance".to_string()),
                         why,
+                        (nongrav.has_fitted_terms() && cov.is_some())
+                            .then(|| STATE_BLOCK_NOTE.to_string()),
                     ]),
+                    nongrav,
                 });
             }
             let Some(p) = r.kete_pos_au.filter(|p| p.iter().all(|x| x.is_finite())) else {
@@ -525,10 +658,6 @@ pub fn tool_fit(tool: &str, r: &ValidationResult, engine: &dyn crate::adapter::E
 /// The note a score carries when the fitted terms' correlation with the state is
 /// not in the covariance used.
 const STATE_BLOCK_NOTE: &str = "the covariance is the state block only: its correlation with the fitted non-gravitational terms is not carried";
-
-fn first_line(s: &str) -> String {
-    s.lines().next().unwrap_or("").chars().take(60).collect()
-}
 
 /// OrbFit's non-gravitational model from its `NGR` record `[first, A2]`: the first
 /// value is 0.0 on every fitted row of the data and is read as A1 held at zero
@@ -1008,28 +1137,9 @@ mod engine {
 
     /// A tool's orbit with its own non-gravitational model attached, so that
     /// propagating it carries the fit under the model the fit was made with.
-    pub fn with_model(orbit: Orbit, model: &NonGrav, plan: &ValidationResult) -> Orbit {
-        let plan_g = match (
-            plan.ic_g_alpha,
-            plan.ic_g_r0,
-            plan.ic_g_m,
-            plan.ic_g_n,
-            plan.ic_g_k,
-        ) {
-            (Some(a), Some(r0), Some(m), Some(n), Some(k)) => Some((a, r0, m, n, k)),
-            _ => None,
-        };
+    pub fn with_model(orbit: Orbit, model: &NonGrav) -> Orbit {
         let (a, g, dt) = match model {
             NonGrav::GravityOnly => ([0.0; 3], None, None),
-            NonGrav::JplHeld { dt } => (
-                [
-                    plan.ic_a1.unwrap_or(0.0),
-                    plan.ic_a2.unwrap_or(0.0),
-                    plan.ic_a3.unwrap_or(0.0),
-                ],
-                plan_g,
-                if *dt { plan.ic_non_grav_dt } else { None },
-            ),
             NonGrav::Fitted { a, g, dt } => (*a, Some((g[0], g[1], g[2], g[3], g[4])), *dt),
             NonGrav::OrbfitA2(a2) => ([0.0, *a2, 0.0], Some(INVERSE_SQUARE), None),
             NonGrav::LayupAdopted(a) => (*a, Some(INVERSE_SQUARE), None),
@@ -1047,11 +1157,10 @@ mod engine {
     pub fn carry(
         ctx: &Context,
         fit: &ToolFit,
-        plan: &ValidationResult,
         epoch_mjd_tdb: f64,
         cfg: &PropagationConfig,
     ) -> Result<Orbit, empyrean::Error> {
-        let orbit = with_model(fit_orbit(ctx, fit)?, &fit.nongrav, plan);
+        let orbit = with_model(fit_orbit(ctx, fit)?, &fit.nongrav);
         propagate_orbit(ctx, &orbit, epoch_mjd_tdb, cfg)
     }
 
@@ -1446,13 +1555,15 @@ mod tests {
                 r.grss_vel_au_d = Some([0.1, 0.2, 0.3]);
                 r.grss_epoch_mjd_tdb = Some(58_000.0);
                 r.grss_converged = Some(true);
+                r.grss_od_nongrav_gravity_only = Some(true);
+                r.grss_od_nongrav_dt_modelled = Some(false);
             }),
         ));
         assert_eq!(
             (g.frame, g.origin, g.epoch_mjd_tdb),
             (FitFrame::Icrf, FitOrigin::Ssb, 58_000.0)
         );
-        assert_eq!(g.nongrav, NonGrav::JplHeld { dt: false });
+        assert_eq!(g.nongrav, NonGrav::GravityOnly);
 
         let ac = fit_of(tool_fit(
             "adam-core-rust",
@@ -1743,14 +1854,22 @@ mod tests {
         }
     }
 
-    /// kete fits under JPL's A terms, g(r) and DT; a current row carries a full
-    /// state at its own fit epoch, a 0.11.0 row a position at the plan epoch.
+    /// The model a runner records for a fit whose A2 alone was estimated: A1 and A3 held at 0.0,
+    /// the Marsden g(r) law, no DT.
+    const MARSDEN_G: [f64; 5] = [0.1112620426, 2.808, 2.15, 5.093, 4.6142];
+
+    /// kete's fit is carried under the model its runner records it ended with; a current row
+    /// carries a full state at its own fit epoch, a 0.11.0 row a position at the plan epoch.
     #[test]
-    fn a_kete_fit_is_modelled_with_jpls_terms_and_dt_and_is_full_or_position_only() {
+    fn a_kete_fit_is_carried_under_the_model_it_ended_with_and_is_full_or_position_only() {
         let legacy = row_with(|r| {
             r.kete_pos_au = Some([1.0, 2.0, 3.0]);
             r.t_mjd_tdb = 61_000.0;
             r.kete_od_converged = Some(true);
+            r.kete_od_nongrav_gravity_only = Some(false);
+            r.kete_od_nongrav_a = Some([0.0, -3.1e-15, 0.0]);
+            r.kete_od_nongrav_g = Some(MARSDEN_G);
+            r.kete_od_nongrav_dt_modelled = Some(false);
         });
         let l = fit_of(tool_fit("kete", &legacy));
         assert!(
@@ -1758,7 +1877,15 @@ mod tests {
             "the 0.11.0 row is a position at the plan epoch"
         );
         assert_eq!(l.epoch_mjd_tdb, 61_000.0);
-        assert_eq!(l.nongrav, NonGrav::JplHeld { dt: true });
+        // Only A2 was freed: A1 and A3 are the 0.0 the fit held, the A2 is the fitted value.
+        assert_eq!(
+            l.nongrav,
+            NonGrav::Fitted {
+                a: [0.0, -3.1e-15, 0.0],
+                g: MARSDEN_G,
+                dt: None
+            }
+        );
         let mut modern = legacy.clone();
         modern.kete_od_fit_pos_au = Some([1.0, 2.0, 3.0]);
         modern.kete_od_fit_vel_au_d = Some([0.1, 0.2, 0.3]);
@@ -1767,10 +1894,178 @@ mod tests {
         let m = fit_of(tool_fit("kete", &modern));
         assert!(!m.position_only);
         assert_eq!((m.epoch_mjd_tdb, m.state[0]), (59_000.0, 1.0));
+        assert_eq!(m.nongrav.treatment(), "fitted A-terms");
+    }
+
+    /// GRSS with A1 to A3 all estimated is carried under the three fitted values and the law it
+    /// was given, with no DT.
+    #[test]
+    fn a_grss_fit_with_a1_to_a3_estimated_is_carried_under_its_fitted_terms() {
+        let r = row_with(|r| {
+            r.grss_pos_au = Some([1.0, 2.0, 3.0]);
+            r.grss_vel_au_d = Some([0.1, 0.2, 0.3]);
+            r.grss_epoch_mjd_tdb = Some(58_000.0);
+            r.grss_converged = Some(true);
+            r.grss_od_nongrav_gravity_only = Some(false);
+            r.grss_od_nongrav_a = Some([1.0e-9, -2.0e-10, 3.0e-11]);
+            r.grss_od_nongrav_g = Some(MARSDEN_G);
+            r.grss_od_nongrav_dt_modelled = Some(false);
+        });
         assert_eq!(
-            m.nongrav.treatment(),
-            "holds JPL's non-grav terms and DT fixed"
+            fit_of(tool_fit("grss", &r)).nongrav,
+            NonGrav::Fitted {
+                a: [1.0e-9, -2.0e-10, 3.0e-11],
+                g: MARSDEN_G,
+                dt: None
+            }
         );
+        // Its covariance is the state block of that fit, and the card says so. Mutation:
+        // dropping the note from GRSS's arm fails this.
+        let mut with_cov = r.clone();
+        let mut c = [[0.0; 6]; 6];
+        for (i, row) in c.iter_mut().enumerate() {
+            row[i] = 1e-12;
+        }
+        with_cov.grss_cov = Some(c);
+        let note = fit_of(tool_fit("grss", &with_cov)).note.unwrap_or_default();
+        assert!(note.contains(STATE_BLOCK_NOTE), "{note}");
+    }
+
+    /// A fit the runner says was told no A term is gravity-only, for each of the two tools.
+    #[test]
+    fn a_gravity_only_fit_is_carried_gravity_only_for_grss_and_kete() {
+        let grss = row_with(|r| {
+            r.grss_pos_au = Some([1.0, 2.0, 3.0]);
+            r.grss_vel_au_d = Some([0.1, 0.2, 0.3]);
+            r.grss_epoch_mjd_tdb = Some(58_000.0);
+            r.grss_converged = Some(true);
+            r.grss_od_nongrav_gravity_only = Some(true);
+            r.grss_od_nongrav_dt_modelled = Some(false);
+        });
+        assert_eq!(
+            fit_of(tool_fit("grss", &grss)).nongrav,
+            NonGrav::GravityOnly
+        );
+        let kete = row_with(|r| {
+            r.kete_pos_au = Some([1.0, 2.0, 3.0]);
+            r.t_mjd_tdb = 61_000.0;
+            r.kete_od_converged = Some(true);
+            r.kete_od_nongrav_gravity_only = Some(true);
+            r.kete_od_nongrav_dt_modelled = Some(false);
+        });
+        assert_eq!(
+            fit_of(tool_fit("kete", &kete)).nongrav,
+            NonGrav::GravityOnly
+        );
+    }
+
+    /// A converged fit whose runner wrote no model (data from before it did) is refused by name,
+    /// never read as gravity-only or carried under a default; so is a record that contradicts
+    /// itself, and one that says the tool modelled DT.
+    #[test]
+    fn a_converged_fit_with_no_recorded_model_is_refused_never_defaulted() {
+        let refused = |o: Outcome| match o {
+            Outcome::Refused(why) => why,
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        let grss = row_with(|r| {
+            r.grss_pos_au = Some([1.0, 2.0, 3.0]);
+            r.grss_vel_au_d = Some([0.1, 0.2, 0.3]);
+            r.grss_epoch_mjd_tdb = Some(58_000.0);
+            r.grss_converged = Some(true);
+        });
+        let why = refused(tool_fit("grss", &grss));
+        assert!(why.contains("non-grav terms are not recorded"), "{why}");
+        let kete = row_with(|r| {
+            r.kete_pos_au = Some([1.0, 2.0, 3.0]);
+            r.t_mjd_tdb = 61_000.0;
+            r.kete_od_converged = Some(true);
+        });
+        let why = refused(tool_fit("kete", &kete));
+        assert!(why.contains("non-grav terms are not recorded"), "{why}");
+        // Terms without the gravity-only flag, or a flag without its terms, are not a model.
+        let mut partial = kete.clone();
+        partial.kete_od_nongrav_a = Some([0.0, 1e-15, 0.0]);
+        partial.kete_od_nongrav_g = Some(MARSDEN_G);
+        partial.kete_od_nongrav_dt_modelled = Some(false);
+        assert!(refused(tool_fit("kete", &partial)).contains("not recorded"));
+        let mut no_terms = kete.clone();
+        no_terms.kete_od_nongrav_gravity_only = Some(false);
+        no_terms.kete_od_nongrav_dt_modelled = Some(false);
+        assert!(refused(tool_fit("kete", &no_terms)).contains("not recorded"));
+        // Gravity-only beside A terms contradicts itself.
+        let mut contradiction = partial.clone();
+        contradiction.kete_od_nongrav_gravity_only = Some(true);
+        assert!(refused(tool_fit("kete", &contradiction)).contains("not understood"));
+        // A tool that says it modelled DT is not carried: this comparison holds none.
+        let mut dt = partial.clone();
+        dt.kete_od_nongrav_gravity_only = Some(false);
+        dt.kete_od_nongrav_dt_modelled = Some(true);
+        assert!(refused(tool_fit("kete", &dt)).contains("DT"));
+    }
+
+    /// Each GRSS failure kind is its own named category; an error with no kind keeps its own
+    /// first line and is never relabelled `did not converge`; only a fit that never started is
+    /// not attempted.
+    #[test]
+    fn grss_failures_are_named_by_kind_and_an_unkinded_error_is_never_relabelled() {
+        let f = |k: Option<&str>, e: &str| grss_failure(k, e);
+        let ns = f(
+            Some("no_start"),
+            "no start: no measured IOD scale in the od-start fixture",
+        );
+        assert_eq!(ns.category, "not attempted: no start");
+        assert!(
+            ns.reason
+                .starts_with("not attempted: no start: no measured IOD scale")
+        );
+        assert!(!ns.attempted);
+        let cr = f(
+            Some("crashed"),
+            "GRSS crashed: the fit process died on SIGSEGV, so no fit was produced",
+        );
+        assert_eq!(cr.category, "crashed: the fit process died on SIGSEGV");
+        assert!(cr.attempted);
+        let to = f(
+            Some("timeout"),
+            "GRSS timed out: the fit process ran past 600 s",
+        );
+        assert_eq!(to.category, "timed out: the fit process ran past 600 s");
+        let ex = f(Some("exception"), "LinAlgError: SVD did not converge");
+        assert_eq!(ex.category, "fit failed: LinAlgError: SVD did not converge");
+        let ex2 = f(
+            Some("exception"),
+            "RuntimeError: LUDecompose: Matrix is degenerate",
+        );
+        assert_ne!(
+            ex.category, ex2.category,
+            "different exceptions are different categories"
+        );
+        let nc = f(
+            Some("not_converged"),
+            "GRSS LSQ did not converge in 10 iteration(s)",
+        );
+        assert_eq!(nc.category, "did not converge");
+        // No kind: its own first line, not a category the harness chose.
+        let old = f(None, "LinAlgError: SVD did not converge\nsecond line");
+        assert_eq!(old.reason, "LinAlgError: SVD did not converge");
+        assert_eq!(old.category, "LinAlgError: SVD did not converge");
+        assert!(old.attempted);
+        let unknown = f(Some("brand_new"), "something odd");
+        assert_eq!(unknown.category, "something odd");
+        // A converged-flagged fit that carries a kinded error is refused under its named reason.
+        let r = row_with(|r| {
+            r.grss_pos_au = Some([1.0, 2.0, 3.0]);
+            r.grss_vel_au_d = Some([0.1, 0.2, 0.3]);
+            r.grss_epoch_mjd_tdb = Some(58_000.0);
+            r.grss_converged = Some(false);
+            r.grss_error = Some("GRSS LSQ did not converge in 10 iteration(s)".into());
+            r.grss_error_kind = Some("not_converged".into());
+        });
+        match tool_fit("grss", &r) {
+            Outcome::Refused(why) => assert!(why.starts_with("did not converge: "), "{why}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

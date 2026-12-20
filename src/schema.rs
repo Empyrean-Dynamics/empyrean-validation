@@ -1451,6 +1451,12 @@ pub struct ValidationResult {
     /// merged report, never collapse into a blank.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orbfit_error: Option<String>,
+    /// What kind of failure [`orbfit_error`](Self::orbfit_error) is, when the runner names
+    /// one: `no_start` (the harness drew no usable start, so OrbFit was never run, and the arc
+    /// is not attempted). Absent on every other failure, a fit that ran, and on data from
+    /// before the runner wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbfit_error_kind: Option<String>,
 
     // ── layup external reference ────────────────────────────────────
     // OD reference. Independent orbit fitter (Smithsonian / CfA; Matthew
@@ -1734,6 +1740,29 @@ pub struct ValidationResult {
     /// report, never collapse into a blank.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grss_error: Option<String>,
+    /// What kind of failure `grss_error` is, on an orbit-determination fit: `no_start`
+    /// (the harness drew no start for the object), `no_input` (a plan row, fixture or
+    /// sidecar record the fit needs is missing), `crashed` (the fit process died on a signal
+    /// or exited with no result), `timeout`, `exception` (the fit raised) or `not_converged`.
+    /// Absent on data from before the runner wrote it: such an error is shown under its own
+    /// first line, never relabelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grss_error_kind: Option<String>,
+    /// Whether GRSS's fit was told no A term, so it is gravity-only (OD rows; absent on
+    /// data from before the runner wrote the model, which is not read as gravity-only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grss_od_nongrav_gravity_only: Option<bool>,
+    /// The A1, A2, A3 (au/day squared) GRSS's fit ended with: the fitted value of an
+    /// estimated term, 0.0 for a held one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grss_od_nongrav_a: Option<[f64; 3]>,
+    /// The g(r) constants `(alpha, r0, m, n, k)` of GRSS's fitted model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grss_od_nongrav_g: Option<[f64; 5]>,
+    /// Whether GRSS's fit modelled the non-gravitational delay DT: false (GRSS has no
+    /// delay term).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grss_od_nongrav_dt_modelled: Option<bool>,
 
     // ── runner fields the merge used to drop ─────────────────────────
     // Every field below is one a runner wrote and `merge-external` once discarded
@@ -2192,6 +2221,22 @@ pub struct ValidationResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kete_od_fit_cov: Option<[[f64; 6]; 6]>,
 
+    /// Whether kete's fit was told no A term, so it is gravity-only (OD rows; absent on
+    /// data from before the runner wrote the model, which is not read as gravity-only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_od_nongrav_gravity_only: Option<bool>,
+    /// The A1, A2, A3 (au/day squared) kete's fit ended with, as its fit result holds
+    /// them: the fitted value of a freed term, 0.0 for a held one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_od_nongrav_a: Option<[f64; 3]>,
+    /// The g(r) constants `(alpha, r0, m, n, k)` of kete's fitted model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_od_nongrav_g: Option<[f64; 5]>,
+    /// Whether kete's fit modelled the non-gravitational delay DT: false (its delay is
+    /// 0.0 and the runner never estimates DT).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kete_od_nongrav_dt_modelled: Option<bool>,
+
     /// The frame, origin and units of `findorb_state_vector` as the OD runner
     /// states them (heliocentric ecliptic J2000, au and au/day). New runner output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2268,8 +2313,8 @@ pub struct FitVsJpl {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub position_only: bool,
     /// How the tool's fit was carried to the comparison epoch: its own fitted
-    /// non-gravitational model (`gravity only`, `holds JPL's non-grav terms fixed`,
-    /// `fits A2`, `adopted A-terms`).
+    /// non-gravitational model (`gravity only`, `fitted A-terms`, `fits A2`,
+    /// `adopted A-terms`).
     pub treatment: String,
     /// For a position-only check at the plan epoch: empyrean's own offset from JPL
     /// at that same epoch, so the tool's band is like for like with it.
@@ -2565,6 +2610,7 @@ impl ValidationResult {
             orbfit_n_obs_rejected: None,
             orbfit_time_ms: None,
             orbfit_error: None,
+            orbfit_error_kind: None,
             layup_chi2: None,
             layup_reduced_chi2: None,
             layup_n_obs_used: None,
@@ -2627,6 +2673,11 @@ impl ValidationResult {
             grss_model_note: None,
             grss_od_start: None,
             grss_error: None,
+            grss_error_kind: None,
+            grss_od_nongrav_gravity_only: None,
+            grss_od_nongrav_a: None,
+            grss_od_nongrav_g: None,
+            grss_od_nongrav_dt_modelled: None,
             orbfit_epoch_mjd_tt: None,
             orbfit_epoch_scale: None,
             orbfit_covariance_frame: None,
@@ -2637,6 +2688,10 @@ impl ValidationResult {
             kete_od_fit_origin: None,
             kete_od_fit_vel_au_d: None,
             kete_od_fit_cov: None,
+            kete_od_nongrav_gravity_only: None,
+            kete_od_nongrav_a: None,
+            kete_od_nongrav_g: None,
+            kete_od_nongrav_dt_modelled: None,
             findorb_state_frame: None,
             grss_state_frame: None,
             layup_state_frame: None,

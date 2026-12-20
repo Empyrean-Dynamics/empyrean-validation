@@ -78,12 +78,16 @@ def test_an_object_with_no_start_is_refused_by_name_and_never_started_from_jpls_
     del od["od_start"]
     out = runner.process_od_row(od, {"Eros": [ic_row, od]}, psv, image="img", platform="p",
                                 timeout_s=1.0, source_version="v", massive=[])
-    assert "Eros" in out["orbfit_error"] and "no start" in out["orbfit_error"]
+    # The reason begins with what it is (the card groups by that), never with the object's name.
+    assert out["orbfit_error"].startswith("the tool-inputs sidecar carries no start")
     assert "seed" not in seen  # the container never ran
-    od["od_start_error"] = "Eros: kete's IOD failed (RuntimeError: no candidate orbit)"
+    # OrbFit never ran, so the arc is not attempted: the kind says so (the report reads it).
+    assert out["orbfit_error_kind"] == "no_start"
+    od["od_start_error"] = "kete's IOD failed (RuntimeError: no candidate orbit)"
     out = runner.process_od_row(od, {"Eros": [ic_row, od]}, psv, image="img", platform="p",
                                 timeout_s=1.0, source_version="v", massive=[])
     assert "no candidate orbit" in out["orbfit_error"] and "seed" not in seen
+    assert out["orbfit_error"].startswith("no start: ") and out["orbfit_error_kind"] == "no_start"
 
 
 def test_a_start_that_is_jpls_orbit_is_refused(runner, tmp_path, monkeypatch):
@@ -101,6 +105,8 @@ def test_a_row_without_the_prepared_seed_is_refused_by_name(runner, tmp_path, mo
                                 timeout_s=1.0, source_version="v", massive=[])
     assert "no heliocentric seed prepared" in out["orbfit_error"]
     assert "seed" not in seen
+    # Not a missing start: no kind is named (the report reads any other error as a fit that ran).
+    assert "orbfit_error_kind" not in out
 
 
 def test_the_runner_no_longer_reads_a_sun_state(runner):

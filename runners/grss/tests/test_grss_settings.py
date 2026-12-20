@@ -110,3 +110,34 @@ def test_the_od_fit_is_told_term_names_and_holds_no_jpl_value(runner):
     # and the law is the Marsden water-sublimation form.
     assert (d["a1"], d["a2"], d["a3"]) == (0.0, 0.0, 0.0)
     assert (d["alpha"], d["r0_au"], d["m"], d["n"], d["k"]) == (0.1112620426, 2.808, 2.15, 5.093, 4.6142)
+
+
+def test_the_fitted_model_is_the_fitted_terms_the_held_zeros_and_the_law(runner):
+    """What the fit ended with: A1 to A3 in au/day^2 (the fitted value of an estimated term, 0.0
+    for a held one), the law the fit was given, no DT."""
+    it = type("It", (), {"x_nom": {"a1": 1.0e-9, "a3": -3.0e-11, "x": 1.0}})()
+    law = [0.1112620426, 2.808, 2.15, 5.093, 4.6142]
+    assert runner._fitted_nongrav(["a1", "a3"], it) == {
+        "grss_od_nongrav_gravity_only": False,
+        "grss_od_nongrav_a": [1.0e-9, 0.0, -3.0e-11],
+        "grss_od_nongrav_g": law,
+        "grss_od_nongrav_dt_modelled": False,
+    }
+    full = type("It", (), {"x_nom": {"a1": 1.0, "a2": 2.0, "a3": 3.0}})()
+    assert runner._fitted_nongrav(["a1", "a2", "a3"], full)["grss_od_nongrav_a"] == [1.0, 2.0, 3.0]
+    # Told no A term: gravity-only, said so.
+    assert runner._fitted_nongrav([], it) == {
+        "grss_od_nongrav_gravity_only": True,
+        "grss_od_nongrav_dt_modelled": False,
+    }
+    # An estimated term whose value the fit does not hold writes no model, never a guess.
+    assert runner._fitted_nongrav(["a2"], it) == {}
+    nan = type("It", (), {"x_nom": {"a2": float("nan")}})()
+    assert runner._fitted_nongrav(["a2"], nan) == {}
+
+
+def test_every_failure_of_an_od_fit_is_named_by_its_kind(runner):
+    assert runner._failure("m", runner.KIND_NO_START) == {"grss_error": "m", "grss_error_kind": "no_start"}
+    kinds = {runner.KIND_NO_START, runner.KIND_NO_INPUT, runner.KIND_CRASHED, runner.KIND_TIMEOUT,
+             runner.KIND_EXCEPTION, runner.KIND_NOT_CONVERGED}
+    assert kinds == {"no_start", "no_input", "crashed", "timeout", "exception", "not_converged"}

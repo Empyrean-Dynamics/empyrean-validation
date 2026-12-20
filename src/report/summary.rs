@@ -704,10 +704,9 @@ fn known_exceptions(
                 tool: Some(panel.tool_label.to_string()),
                 object: Some(o.to_string()),
                 count: None,
-                text: format!(
-                    "{}: {o} optical+radar fit did not converge",
-                    panel.tool_label
-                ),
+                // "no fit", not "did not converge": the arc may have crashed or raised; the
+                // OD card's reason list names which (owner, 2026-12-20).
+                text: format!("{}: {o} optical+radar arc, no fit", panel.tool_label),
                 detail: Vec::new(),
                 anchor: "s08b".to_string(),
             });
@@ -1667,7 +1666,7 @@ mod tests {
             let head = &head[head.find('>').unwrap() + 1..];
             let mut want = format!("{} of {} arcs fit", t.fit, t.total);
             if t.not_converged > 0 {
-                want.push_str(&format!(" · {} did not converge", t.not_converged));
+                want.push_str(&format!(" · {} no fit", t.not_converged));
             }
             if t.not_attempted > 0 {
                 want.push_str(&format!(" · {} not attempted", t.not_attempted));
@@ -2000,7 +1999,7 @@ mod tests {
                 "`{want}` not in the folded detail: {lines}"
             );
         }
-        // GRSS did not converge on Bennu's radar arc.
+        // GRSS has no fit on Bennu's radar arc.
         let grss = chip(&d, ExceptionKind::ExternalRadarNotConverged).unwrap();
         assert_eq!(grss.object.as_deref(), Some("Bennu"));
 

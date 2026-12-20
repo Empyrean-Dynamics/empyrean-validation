@@ -209,3 +209,27 @@ def test_the_native_epoch_comes_from_the_simulations_own_clock_not_the_requested
     assert native
     for n in native:
         assert abs((n["epoch_mjd"] - 61230.0) - 0.25) < 1e-9, n
+
+
+def test_the_keys_of_a_declined_record_are_the_keys_the_merge_takes(runner):
+    """`merge-external` takes a record ASSIST declined with only the keys the runner writes on
+    one (`ASSIST_DECLINED_KEYS` in src/bin/cli.rs); every other key of it fails the merge as a
+    dropped field. The two lists are one list: a key added to `unsupported_rows` and not to the
+    merge's list fails here, not in a hosted run."""
+    import re
+
+    rows = runner.unsupported_rows(
+        "Vesta",
+        {"population": "Self-Perturber", "epoch": 61200.0, "notes": ""},
+        30.0,
+        runner.SELF_PERTURBER_UNSUPPORTED,
+        "2026-12-20T00:00:00+00:00",
+        "v",
+        {c: {} for c in ("assist_default", "assist_layup", "assist_asteroid_institute")},
+    )
+    written = set().union(*(r.keys() for r in rows))
+    src = (HERE.parent.parent / "src" / "bin" / "cli.rs").read_text()
+    const = re.search(r"const ASSIST_DECLINED_KEYS: &\[&str\] = &\[(.*?)\];", src, re.S)
+    assert const, "ASSIST_DECLINED_KEYS is not in src/bin/cli.rs"
+    taken = set(re.findall(r'"([a-z_0-9]+)"', const.group(1)))
+    assert written == taken

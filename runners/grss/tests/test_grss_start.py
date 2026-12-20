@@ -41,9 +41,9 @@ def test_the_fit_starts_from_the_drawn_offset_and_not_from_jpls_state(runner):
 def test_an_object_with_no_start_is_refused_by_name(runner):
     import tool_inputs
 
-    with pytest.raises(tool_inputs.OdStartError, match="Eros.*no start"):
-        runner._od_start_row({"od_starts": {"Eros": {"od_start_error": "Eros: no start"}}}, "Eros", IC)
-    with pytest.raises(tool_inputs.OdStartError, match="Eros.*carries no start"):
+    with pytest.raises(tool_inputs.OdStartError, match="^no start"):
+        runner._od_start_row({"od_starts": {"Eros": {"od_start_error": "no measured IOD scale"}}}, "Eros", IC)
+    with pytest.raises(tool_inputs.OdStartError, match="^the tool-inputs sidecar carries no start"):
         runner._od_start_row({"od_starts": {}}, "Eros", IC)
 
 
@@ -75,4 +75,6 @@ def test_the_seed_the_fit_integrates_is_the_start(runner, monkeypatch):
     seen.clear()
     ctx["od_starts"] = {}
     out = runner.fit_object(ctx, "Eros", pathlib.Path("x.psv"), IC, 60000.0)
-    assert "Eros" in out["grss_error"] and "pos" not in seen
+    # The reason begins with what it is (the card groups by that) and the kind says so.
+    assert out["grss_error"].startswith("the tool-inputs sidecar carries no start")
+    assert out["grss_error_kind"] == "no_start" and "pos" not in seen

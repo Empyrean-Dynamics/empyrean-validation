@@ -459,6 +459,32 @@ def planned_record(planned, test_type: str, obj: str, dt, observer=None) -> bool
     return planned is None or (test_type, obj, dt, observer) in planned
 
 
+def plan_spec(plan_rows: list) -> tuple:
+    """What the plan asks of find_orb: ``(planned, epochs, dts, observers)``.
+
+    ``planned`` is the set of row identities the plan carries, ``(test_type, object, dt_days,
+    observer)``: the observer is in the key of an ephemeris row (find_orb is asked per site) and
+    is None for a propagation row (a geocentric state has no observer). ``epochs`` is each
+    object's plan epoch (MJD TDB), ``dts`` its sorted horizons, ``observers`` the sorted distinct
+    observatory codes of the plan's ephemeris rows.
+    """
+    epochs: Dict[str, float] = {}
+    dts: Dict[str, set] = {}
+    codes = set()
+    planned = set()
+    for r in plan_rows:
+        obj = r.get("object")
+        if r.get("test_type") == "propagation":
+            epochs[obj] = r.get("epoch_mjd_tdb")
+            dts.setdefault(obj, set()).add(r.get("dt_days"))
+            planned.add(("propagation", obj, r.get("dt_days"), None))
+        elif r.get("test_type") == "ephemeris" and r.get("observer"):
+            codes.add(r["observer"])
+            dts.setdefault(obj, set()).add(r.get("dt_days"))
+            planned.add(("ephemeris", obj, r.get("dt_days"), r["observer"]))
+    return planned, epochs, {k: sorted(v) for k, v in dts.items()}, sorted(codes)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Run find_orb OD on PSV observation files"
@@ -505,20 +531,7 @@ def main() -> int:
     if args.plan:
         with open(args.plan) as f:
             plan_rows = json.load(f)
-        codes = set()
-        planned = set()
-        for r in plan_rows:
-            obj = r.get("object")
-            if r.get("test_type") == "propagation":
-                plan_epoch[obj] = r.get("epoch_mjd_tdb")
-                plan_dts.setdefault(obj, set()).add(r.get("dt_days"))
-                planned.add(("propagation", obj, r.get("dt_days"), None))
-            elif r.get("test_type") == "ephemeris" and r.get("observer"):
-                codes.add(r["observer"])
-                plan_dts.setdefault(obj, set()).add(r.get("dt_days"))
-                planned.add(("ephemeris", obj, r.get("dt_days"), r["observer"]))
-        plan_obs_codes = sorted(codes)
-        plan_dts = {k: sorted(v) for k, v in plan_dts.items()}
+        planned, plan_epoch, plan_dts, plan_obs_codes = plan_spec(plan_rows)
         print(f"  Plan: {len(plan_dts)} objects, observers: {plan_obs_codes}")
 
     data_dir = pathlib.Path(args.data_dir) if args.data_dir else None

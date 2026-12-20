@@ -36,6 +36,11 @@ Kete-specific fields:
     kete_od_fit_origin       — `ssb` or `sun`: their origin
     kete_od_fit_epoch_mjd_tdb — epoch kete fitted at, before propagation to
                                t_mjd_tdb (OD rows)
+    kete_od_nongrav_gravity_only — true when the fit was told no A term (OD rows)
+    kete_od_nongrav_a        — A1, A2, A3 (au/day^2) the fit ended with: fitted for a freed
+                               term, 0.0 for a held one (OD rows with A terms)
+    kete_od_nongrav_g        — the g(r) constants [alpha, r0, m, n, k] of that model
+    kete_od_nongrav_dt_modelled — false: DT is not modelled (delay 0.0), never estimated
     kete_od_error            — why an OD row has no fit (OD failure rows)
     kete_unsupported         — why kete does not run this row at all: the object
                                is one of the sixteen masses kete integrates
@@ -474,13 +479,21 @@ def _od_failure(row: dict, msg: str, extra: dict | None = None) -> dict:
     return {**(extra or {}), "kete_od_error": msg}
 
 
+# The g(r) constants of kete's `NonGravModel.new_comet`, as that function's defaults read in
+# kete 3.3.0's source (kete/rust/nongrav.rs, the `new_comet` signature): the Marsden
+# water-sublimation law, g(r) = alpha (r/r0)^-m (1 + (r/r0)^n)^-k, the form kete documents. They
+# are passed to `new_comet` explicitly so the row records what the runner told kete, and
+# `_fitted_nongrav` reads back what kete holds, which must equal them.
+KETE_COMET_G = {"alpha": 0.1112620426, "r_0": 2.808, "m": 2.15, "n": 5.093, "k": 4.6142}
+
+
 def _od_nongrav_model(terms):
     """The NonGravModel an orbit-determination fit is told: the A terms among the NAMES JPL
     estimated are FREE (NaN: kete fits them from zero), every other A term is held at 0.0, with
-    kete's own default g(r) law (`new_comet`'s defaults, the Marsden water-sublimation
-    constants). `None` (gravity-only) when none of A1-A3 is named. DT, AMRAT and RHO cannot be
-    estimated by kete (its NonGravModel frees only the A terms) and are not used. No JPL value
-    is in the model."""
+    kete's own default g(r) law (`KETE_COMET_G`, `new_comet`'s defaults, passed explicitly).
+    `None` (gravity-only) when none of A1-A3 is named. DT, AMRAT and RHO cannot be estimated by
+    kete (its NonGravModel frees only the A terms) and are not used; the model's delay is 0.0.
+    No JPL value is in the model."""
     free = {name: name in terms for name in ("A1", "A2", "A3")}
     if not any(free.values()):
         return None
@@ -489,7 +502,39 @@ def _od_nongrav_model(terms):
         a1=nan if free["A1"] else 0.0,
         a2=nan if free["A2"] else 0.0,
         a3=nan if free["A3"] else 0.0,
+        dt=0.0,
+        **KETE_COMET_G,
     )
+
+
+def _fitted_nongrav(told, result) -> dict:
+    """The non-gravitational model the fit ended with, as `kete_od_nongrav_*` keys.
+
+    - `kete_od_nongrav_gravity_only`: true when the fit was told no A term (the model is `None`).
+    - `kete_od_nongrav_a`: A1, A2, A3 in au/day^2, as `result.non_grav.items` holds them: the
+      fitted value of a freed term, 0.0 for a held term.
+    - `kete_od_nongrav_g`: the g(r) constants `[alpha, r0, m, n, k]` kete holds.
+    - `kete_od_nongrav_dt_modelled`: false. kete's delay is 0.0 and the runner never estimates DT.
+
+    A fit that was told A terms and whose result exposes no finite A1 to A3 writes NONE of the
+    keys (never inferred): the harness refuses such a fit by name.
+    """
+    if told is None:
+        return {"kete_od_nongrav_gravity_only": True, "kete_od_nongrav_dt_modelled": False}
+    try:
+        items = result.non_grav.items
+        a = [float(items[k]) for k in ("a1", "a2", "a3")]
+        g = [float(items[k]) for k in ("alpha", "r_0", "m", "n", "k")]
+    except Exception:  # noqa: BLE001  (a model kete does not expose is not written)
+        return {}
+    if not all(math.isfinite(v) for v in (*a, *g)):
+        return {}
+    return {
+        "kete_od_nongrav_gravity_only": False,
+        "kete_od_nongrav_a": a,
+        "kete_od_nongrav_g": g,
+        "kete_od_nongrav_dt_modelled": False,
+    }
 
 
 def _od_with_kete(row: dict, fixtures_dir: Path, debias) -> dict | None:
@@ -574,6 +619,7 @@ def _od_with_kete(row: dict, fixtures_dir: Path, debias) -> dict | None:
         "kete_od_n_obs_used": len(residuals),
         "kete_od_fit_epoch_mjd_tdb": result.state.jd - 2_400_000.5,
         **_fitted_state(result),
+        **_fitted_nongrav(model, result),
     }
 
 

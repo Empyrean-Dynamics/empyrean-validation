@@ -83,7 +83,7 @@ def test_attach_od_start_sets_the_start_or_the_reason_on_od_rows_only(tmp_path):
         {"object": "Eros", "test_type": "orbit_determination", "dt_days": 0.0, "observer": None,
          "od_estimate_terms": [], "od_start": _start()},
         {"object": "Bennu", "test_type": "orbit_determination", "dt_days": 0.0, "observer": None,
-         "od_estimate_terms": [], "od_start_error": "Bennu: no measured IOD scale"},
+         "od_estimate_terms": [], "od_start_error": "no measured IOD scale"},
     ])
     rows = [
         {"object": "Eros", "test_type": "orbit_determination"},
@@ -93,7 +93,7 @@ def test_attach_od_start_sets_the_start_or_the_reason_on_od_rows_only(tmp_path):
     ]
     assert T.attach_od_start(rows, p) == 2
     assert rows[0]["od_start"]["used"]["seed"] == 5 and "od_start" not in rows[1]
-    assert rows[2]["od_start_error"].startswith("Bennu")
+    assert rows[2]["od_start_error"] == "no measured IOD scale"
     assert T.od_start_entry(rows[3]) is None
     assert set(T.od_starts_by_object(rows)) == {"Eros", "Bennu"}
 
@@ -101,10 +101,10 @@ def test_attach_od_start_sets_the_start_or_the_reason_on_od_rows_only(tmp_path):
 def test_od_start_input_refuses_a_missing_a_failed_and_a_jpl_exact_start():
     ok, used = T.od_start_input("Eros", {"od_start": _start()}, "grss", BASIS, 60000.0, [1.0, 0.5, 0.1], [0.0, 0.015, 0.001])
     assert ok["pos"] == [1.001, 0.5, 0.1] and used["seed"] == 5
-    with pytest.raises(T.OdStartError, match="Eros.*no start"):
+    with pytest.raises(T.OdStartError, match="^the tool-inputs sidecar carries no start"):
         T.od_start_input("Eros", None, "grss", BASIS, 60000.0, None, None)
-    with pytest.raises(T.OdStartError, match="Bennu.*no measured IOD scale"):
-        T.od_start_input("Bennu", {"od_start_error": "Bennu: no measured IOD scale"}, "grss", BASIS, 60000.0, None, None)
+    with pytest.raises(T.OdStartError, match="^no start: no measured IOD scale"):
+        T.od_start_input("Bennu", {"od_start_error": "no measured IOD scale"}, "grss", BASIS, 60000.0, None, None)
     # JPL's own state is refused, and so is an offset under the minimum.
     with pytest.raises(T.OdStartError, match="equals JPL"):
         T.od_start_input("Eros", {"od_start": _start(pos=(1.0, 0.5, 0.1), vel=(0.0, 0.015, 0.001))}, "grss", BASIS, 60000.0, [1.0, 0.5, 0.1], [0.0, 0.015, 0.001])

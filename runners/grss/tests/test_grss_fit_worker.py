@@ -44,7 +44,8 @@ def test_a_fit_that_kills_its_process_is_a_named_failure_not_the_legs(runner, tm
     )
     ctx = {"removed": set()}
     assert runner._run_fit_worker(ctx, cmd, out) == {
-        "grss_error": "GRSS crashed: the fit process died on SIGSEGV, so no fit was produced"
+        "grss_error": "GRSS crashed: the fit process died on SIGSEGV, so no fit was produced",
+        "grss_error_kind": "crashed",
     }
     assert ctx["removed"] == set()
 
@@ -82,7 +83,10 @@ def test_a_finished_fit_returns_its_update_as_the_worker_wrote_it(runner, tmp_pa
 def test_a_worker_that_exits_without_a_result_is_a_named_failure(runner, tmp_path):
     cmd = [sys.executable, "-I", "-c", "raise SystemExit(3)"]
     got = runner._run_fit_worker({"removed": set()}, cmd, tmp_path / "never-written.json")
-    assert got == {"grss_error": "the GRSS fit process exited with status 3 and wrote no result"}
+    assert got == {
+        "grss_error": "GRSS crashed: the fit process exited with status 3 and wrote no result",
+        "grss_error_kind": "crashed",
+    }
 
 
 def test_every_fit_goes_through_a_worker(runner):
@@ -114,3 +118,105 @@ def test_the_worker_is_started_fresh_with_this_runs_arguments(runner, monkeypatc
     i = cmd.index("--fit-worker")
     assert cmd[i + 1] == "C/2023 A3, B"
     assert float(cmd[cmd.index("--fit-worker-epoch") + 1]) == 60000.123456789
+
+
+def test_a_fit_that_runs_past_the_limit_is_a_named_timeout_and_the_limit_is_600_s(runner, monkeypatch):
+    """Run 5's slowest hosted fit took 12.4 s (Eros, radar): 600 s is a hung fit. The worker is
+    handed `timeout=GRSS_FIT_TIMEOUT_S`; `subprocess.run` kills the child it started when it
+    expires, and the row says what happened."""
+    assert runner.GRSS_FIT_TIMEOUT_S == 600
+    seen = {}
+
+    def fake_run(cmd, check, timeout):
+        seen["timeout"] = timeout
+        raise runner.subprocess.TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    got = runner._run_fit_worker({"removed": set()}, ["w"], pathlib.Path("/nonexistent/fit.json"))
+    assert seen["timeout"] == 600
+    assert got == {
+        "grss_error": "GRSS timed out: the fit process ran past 600 s",
+        "grss_error_kind": "timeout",
+    }
+
+
+def test_a_complete_result_is_used_even_when_the_worker_then_dies_and_the_exit_is_recorded(runner, tmp_path):
+    """The result is read before the exit code: a worker that wrote its result and then died on
+    a signal at shutdown (or exited nonzero) did produce the fit, and the row says how it ended."""
+    update = {"grss_converged": True, "grss_n_iter": 4}
+    cmd, out = _worker(
+        tmp_path,
+        f"""
+        import json, os, signal, sys
+        with open(sys.argv[1], "w") as f:
+            json.dump({{"update": {update!r}, "removed": ["Vesta"]}}, f)
+        os.kill(os.getpid(), signal.SIGSEGV)
+        """,
+    )
+    ctx = {"removed": set()}
+    got = runner._run_fit_worker(ctx, cmd, out)
+    assert got["grss_converged"] is True and got["grss_n_iter"] == 4
+    assert "died on SIGSEGV after writing its result" in got["grss_model_note"]
+    assert ctx["removed"] == {"Vesta"}
+    # A nonzero exit after a result is recorded the same way, and joins any note the fit wrote.
+    cmd, out = _worker(
+        tmp_path,
+        """
+        import json, sys
+        with open(sys.argv[1], "w") as f:
+            json.dump({"update": {"grss_model_note": "a radar note"}, "removed": []}, f)
+        raise SystemExit(3)
+        """,
+    )
+    got = runner._run_fit_worker({"removed": set()}, cmd, out)
+    assert got["grss_model_note"].startswith("a radar note; ")
+    assert "exited with status 3 after writing its result" in got["grss_model_note"]
+
+
+def test_a_clean_exit_adds_no_note(runner, tmp_path):
+    cmd, out = _worker(
+        tmp_path,
+        """
+        import json, sys
+        with open(sys.argv[1], "w") as f:
+            json.dump({"update": {"grss_converged": True}, "removed": []}, f)
+        """,
+    )
+    assert runner._run_fit_worker({"removed": set()}, cmd, out) == {"grss_converged": True}
+
+
+def test_the_worker_writes_its_result_atomically_and_carries_a_raise(runner, monkeypatch, tmp_path):
+    """`_fit_worker_main` writes beside the result and moves it over (`os.replace`), so a result
+    file that exists is complete; a fit that raises is written as its type and message."""
+    moved = []
+    real_replace = runner.os.replace
+
+    def spy(src, dst):
+        if str(src).endswith(".part"):  # `os` is shared: pytest replaces files too
+            moved.append((pathlib.Path(src).name, pathlib.Path(dst).name))
+            assert pathlib.Path(src).is_file()
+        real_replace(src, dst)
+
+    monkeypatch.setattr(runner.os, "replace", spy)
+    out = tmp_path / "fit.json"
+    plan = [{"object": "Eros", "test_type": "propagation", "epoch_mjd_tdb": 60000.0,
+             "ic_pos_au": [1.0, 0.0, 0.0], "ic_vel_au_d": [0.0, 0.01, 0.0]}]
+    ctx = {"removed": {"Pallas"}}
+    args = type("A", (), {"fit_worker": "Eros", "fit_worker_fixture": tmp_path / "e.psv",
+                          "fit_worker_epoch": 60000.0, "fit_worker_out": out})()
+    monkeypatch.setattr(runner, "fit_object", lambda *a: {"grss_converged": True})
+    assert runner._fit_worker_main(ctx, plan, args) == 0
+    assert json.loads(out.read_text()) == {"update": {"grss_converged": True}, "removed": ["Pallas"]}
+    assert moved == [("fit.json.part", "fit.json")]
+    assert not (tmp_path / "fit.json.part").exists()
+
+    def boom(*a):
+        raise ZeroDivisionError("division by zero")
+
+    monkeypatch.setattr(runner, "fit_object", boom)
+    assert runner._fit_worker_main(ctx, plan, args) == 0
+    assert json.loads(out.read_text())["raised"] == ["ZeroDivisionError", "division by zero"]
+    # An object the plan carries no initial condition for is carried as a raise, not a crash.
+    args.fit_worker = "Nowhere"
+    assert runner._fit_worker_main(ctx, plan, args) == 0
+    assert json.loads(out.read_text())["raised"][0] == "LookupError"

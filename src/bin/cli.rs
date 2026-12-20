@@ -1110,22 +1110,21 @@ fn strip_plan(args: StripPlanArgs) -> Result<(), Box<dyn std::error::Error>> {
             .get(&object)
             .ok_or_else(|| format!("{object}: not a catalog object: no JPL estimate names"))?;
         let start = match query_of.get(object.as_str()) {
-            None => Err(format!("{object}: not a catalog object: no start")),
+            None => Err("not a catalog object: no start".to_string()),
             Some(q) => match empyrean_validation::seed::load(q, &args.sbdb_dir) {
                 Ok(Some(seed)) => {
                     empyrean_validation::od_start::start_record(&ctx, &object, &seed, &scale)
                 }
-                Ok(None) => Err(format!(
-                    "{object}: JPL's SBDB record publishes no covariance, so there is no \
+                Ok(None) => Err("JPL's SBDB record publishes no covariance, so there is no \
                      covariance to draw the start from"
-                )),
-                Err(e) => Err(format!("{object}: JPL's SBDB covariance: {e}")),
+                    .to_string()),
+                Err(e) => Err(format!("JPL's SBDB covariance: {e}")),
             },
         };
         let (od_start, od_start_error) = match start {
             Ok(s) => (Some(s), None),
             Err(e) => {
-                eprintln!("  no start for GRSS and OrbFit: {e}");
+                eprintln!("  no start for GRSS and OrbFit: {object}: {e}");
                 (None, Some(e))
             }
         };
@@ -1575,7 +1574,7 @@ fn merge_fit_vs_jpl(
                     )
                 } else {
                     (
-                        jpl_fit::carry(&ctx, fit, plan, common, &cfg)
+                        jpl_fit::carry(&ctx, fit, common, &cfg)
                             .map_err(|e| err("carrying the fit to the common epoch", e))?,
                         jpl.clone(),
                         common,
@@ -1588,7 +1587,7 @@ fn merge_fit_vs_jpl(
                     // empyrean's own offset at the same plan epoch, so the band is
                     // like for like with this row.
                     if let Some(ef) = &emp_fit {
-                        let at_plan = jpl_fit::carry(&ctx, ef, plan, epoch, &cfg)
+                        let at_plan = jpl_fit::carry(&ctx, ef, epoch, &cfg)
                             .map_err(|e| err("carrying empyrean's fit to the plan epoch", e))?;
                         score.empyrean_offset_km = Some(
                             jpl_fit::offset_km(&ctx, &at_plan, &jpl_at)
@@ -1979,7 +1978,7 @@ fn exclude_record(rec: &mut ToolRecord, unsupported_key: &str, why: String) {
         }
         _ => why,
     };
-    rec.derive(unsupported_key, serde_json::json!(full));
+    rec.exclude(unsupported_key, serde_json::json!(full));
 }
 
 /// Convert every record's native result and compute its comparison with Horizons, in the
@@ -2559,6 +2558,30 @@ fn assist_settings_note(a: &ToolRecord) -> String {
 /// ASSIST arm rows: propagated position (AU), wall-clock (ms), and population.
 type CoreF64Snapshot = ([f64; 3], Option<f64>, String);
 
+/// The keys `runners/assist/run_assist.py` (`unsupported_rows`) writes on a record it declined
+/// itself. A runner-declined record is taken with these keys only; a record the harness excluded
+/// itself ([`exclude_record`]) is taken whole ([`ToolRecord::fold_declined`]). A test in
+/// `runners/assist/tests` keeps this list equal to the runner's.
+const ASSIST_DECLINED_KEYS: &[&str] = &[
+    "object",
+    "population",
+    "epoch_mjd_tdb",
+    "dt_days",
+    "t_mjd_tdb",
+    "force_model",
+    "test_type",
+    "propagation_uncertainty",
+    "assist_config",
+    "variational",
+    "assist_unsupported",
+    "timestamp",
+    "notes",
+    "source_version",
+    "assist_version",
+    "rebound_version",
+    "assist_config_settings",
+];
+
 /// Fold the ASSIST channel onto the core reference and append the standalone
 /// per-arm rows. Two things happen:
 ///
@@ -2717,7 +2740,7 @@ fn merge_assist(
     for (key, recs) in &declined {
         if landed.contains(key) {
             for a in recs {
-                a.fold_declined("assist_unsupported")?;
+                a.fold_declined("assist_unsupported", ASSIST_DECLINED_KEYS)?;
             }
         }
     }
@@ -2987,6 +3010,7 @@ fn merge_orbfit(
         r.orbfit_n_obs_rejected = u32_of(&f["orbfit_n_obs_rejected"], "orbfit_n_obs_rejected");
         r.orbfit_time_ms = f64_of(&f["orbfit_time_ms"], "orbfit_time_ms");
         r.orbfit_error = string_of(&f["orbfit_error"], "orbfit_error");
+        r.orbfit_error_kind = string_of(&f["orbfit_error_kind"], "orbfit_error_kind");
         record_tool_config(r, "orbfit", f, "orbfit");
         fold_orbfit_fields(r, f);
         n += 1;
@@ -3206,6 +3230,16 @@ fn fold_grss_fields(r: &mut ValidationResult, o: &ToolRecord) {
     carry_run_stamps(r, "grss", o);
     r.grss_state_frame = string_of(&o["grss_state_frame"], "grss_state_frame");
     r.grss_cov = matrix6_of(&o["grss_cov"], "grss_cov");
+    r.grss_od_nongrav_gravity_only = bool_of(
+        &o["grss_od_nongrav_gravity_only"],
+        "grss_od_nongrav_gravity_only",
+    );
+    r.grss_od_nongrav_a = array_of::<3>(&o["grss_od_nongrav_a"], "grss_od_nongrav_a");
+    r.grss_od_nongrav_g = array_of::<5>(&o["grss_od_nongrav_g"], "grss_od_nongrav_g");
+    r.grss_od_nongrav_dt_modelled = bool_of(
+        &o["grss_od_nongrav_dt_modelled"],
+        "grss_od_nongrav_dt_modelled",
+    );
     r.grss_od_start = comparators::record_of(&o["grss_od_start"], "grss_od_start");
     r.grss_pos_au = array_of::<3>(&o["grss_pos_au"], "grss_pos_au");
     r.grss_vel_au_d = array_of::<3>(&o["grss_vel_au_d"], "grss_vel_au_d");
@@ -3222,6 +3256,16 @@ fn fold_kete_fields(r: &mut ValidationResult, o: &ToolRecord) {
     o.mark_folded();
     carry_run_stamps(r, "kete", o);
     r.kete_od_fit_cov = matrix6_of(&o["kete_od_fit_cov"], "kete_od_fit_cov");
+    r.kete_od_nongrav_gravity_only = bool_of(
+        &o["kete_od_nongrav_gravity_only"],
+        "kete_od_nongrav_gravity_only",
+    );
+    r.kete_od_nongrav_a = array_of::<3>(&o["kete_od_nongrav_a"], "kete_od_nongrav_a");
+    r.kete_od_nongrav_g = array_of::<5>(&o["kete_od_nongrav_g"], "kete_od_nongrav_g");
+    r.kete_od_nongrav_dt_modelled = bool_of(
+        &o["kete_od_nongrav_dt_modelled"],
+        "kete_od_nongrav_dt_modelled",
+    );
     r.kete_od_fit_vel_au_d = array_of::<3>(&o["kete_od_fit_vel_au_d"], "kete_od_fit_vel_au_d");
     r.kete_od_fit_pos_au = array_of::<3>(&o["kete_od_fit_pos_au"], "kete_od_fit_pos_au");
     r.kete_od_fit_frame = string_of(&o["kete_od_fit_frame"], "kete_od_fit_frame");
@@ -3646,6 +3690,7 @@ fn merge_grss(
         // tells "GRSS tried and could not" from "GRSS was never asked".
         r.grss_time_ms = f64_of(&g["grss_time_ms"], "grss_time_ms");
         r.grss_error = string_of(&g["grss_error"], "grss_error");
+        r.grss_error_kind = string_of(&g["grss_error_kind"], "grss_error_kind");
         // A named force-model difference travels on every axis, because it
         // applies to the number on the row rather than to one kind of number.
         r.grss_model_note = string_of(&g["grss_model_note"], "grss_model_note");
@@ -3799,7 +3844,8 @@ fn fold_kete(r: &mut ValidationResult, o: &ToolRecord) {
 /// which the suite's seal forbids, so it runs the geocentric observer only and
 /// writes ONE record per object naming the observers it skipped and why. Each
 /// reference ephemeris row of that object at one of those observers receives the
-/// reason in `tool_unsupported`, like any tool's named non-run. Returns the rows
+/// reason in `tool_unsupported`, like any tool's named non-run. A record is taken only
+/// when a row took it (an unmatched one is reported UNMATCHED). Returns the rows
 /// folded; a count that disagrees with the runner's own `jorbit_not_attempted_rows`
 /// is said out loud, never adjusted.
 fn merge_jorbit_not_attempted(
@@ -3815,7 +3861,6 @@ fn merge_jorbit_not_attempted(
         ) else {
             continue;
         };
-        o.mark_folded();
         let observers = strings_of(
             &o["jorbit_not_attempted_observers"],
             "jorbit_not_attempted_observers",
@@ -3847,6 +3892,11 @@ fn merge_jorbit_not_attempted(
                 declared.unwrap_or_default(),
                 pairs.len()
             );
+        }
+        // Taken only when a row took it: a record that matched no reference row stays unmatched,
+        // and the ledger names it, never counts it folded.
+        if n > 0 {
+            o.mark_folded();
         }
         n_total += n;
     }
@@ -7320,20 +7370,32 @@ mod tests {
         let path = dir.path().join("validation_assist.json");
         std::fs::write(&path, serde_json::to_string(&records).unwrap()).unwrap();
 
+        // The harness excludes Bennu by JPL's own model (AMRAT, RHO), as a full run does with the
+        // SBDB snapshot: that exclusion, not the record's words, takes the record whole.
+        let snapshot = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/sbdb");
+        let terms = empyrean_validation::seed::terms_by_object(&snapshot).unwrap();
+        JPL_TERMS.with(|t| *t.borrow_mut() = Some(terms));
+        let merged = merge_assist(&mut rows, &path);
+        JPL_TERMS.with(|t| *t.borrow_mut() = None);
         assert_eq!(
-            merge_assist(&mut rows, &path).unwrap().0,
+            merged.unwrap().0,
             16,
             "Eros's four paired rows, and all six rows each of Vesta and Bennu"
         );
         for r in rows.iter().filter(|r| r.channel != "assist") {
             if r.object == "Vesta" || r.object == "Bennu" {
-                let reason = if r.object == "Vesta" { why } else { excluded };
-                assert_eq!(
-                    r.unsupported_by("assist"),
-                    Some(reason),
-                    "{} {:?}",
-                    r.channel,
-                    r.propagation_uncertainty
+                // Vesta keeps the runner's words; Bennu carries the harness's reason, which
+                // begins with the same words.
+                let reason = r.unsupported_by("assist").unwrap_or_default();
+                let ok = if r.object == "Vesta" {
+                    reason == why
+                } else {
+                    reason.starts_with(excluded)
+                };
+                assert!(
+                    ok,
+                    "{} {} {:?}: {reason}",
+                    r.object, r.channel, r.propagation_uncertainty
                 );
                 assert!(r.assist_time_ms.is_none() && r.emp_vs_assist_km.is_none());
                 assert!(r.speed_ratio.is_none(), "an excluded row is never compared");
@@ -7398,6 +7460,83 @@ mod tests {
             block.contains(why) && block.contains("Vesta") && !block.contains("Eros"),
             "the reason with its object"
         );
+    }
+
+    /// A record ASSIST's runner declined itself is taken with the keys the runner writes on one,
+    /// and no more: a number on it (`assist_time_ms`) is a runner field nobody read, which fails
+    /// the merge as a dropped field. That holds when the runner words its reason like the
+    /// harness's ("force model not supported: DT", as `run_assist.py` does): who excluded the
+    /// record decides, never its words. A record the harness's force-model rule excluded (the
+    /// object's JPL model needs DT, which ASSIST cannot hold) is taken whole, since ASSIST may
+    /// have run it. Mutations: `fold_declined` marking every key again fails the first two
+    /// cases; deciding by the reason's prefix fails the second; `exclude_record` not marking
+    /// the record fails the third.
+    #[test]
+    fn a_runner_declined_record_with_an_unexpected_key_fails_the_merge() {
+        let record = |object: &str, why: &str| {
+            serde_json::json!({
+                "object": object, "population": "NEO", "dt_days": 30.0,
+                "test_type": "assist",
+                "propagation_uncertainty": "assist_default_variational_off",
+                "variational": false, "assist_unsupported": why,
+                "assist_time_ms": 3.0, "assist_version": "1.2.3",
+            })
+        };
+        // `needs_dt`: the object's JPL model carries A2 and a DT (inverse-square law), which the
+        // harness's force-model rule excludes for ASSIST.
+        let merged = |why: &str, needs_dt: bool| {
+            let mut r = ValidationResult::empty();
+            r.object = "Eros".into();
+            r.population = "NEO".into();
+            r.channel = "core".into();
+            r.test_type = "propagation".into();
+            r.dt_days = 30.0;
+            r.t_mjd_tdb = 60030.0;
+            r.propagation_uncertainty = Some("none_detection_on".into());
+            if needs_dt {
+                r.ic_a1 = Some(0.0);
+                r.ic_a2 = Some(-2.9e-14);
+                r.ic_a3 = Some(0.0);
+                r.ic_non_grav_dt = Some(5.0);
+                (r.ic_g_alpha, r.ic_g_r0, r.ic_g_m, r.ic_g_n, r.ic_g_k) =
+                    (Some(1.0), Some(1.0), Some(2.0), Some(1.0), Some(0.0));
+            }
+            let mut rows = vec![r];
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("validation_assist.json");
+            std::fs::write(&path, serde_json::json!([record("Eros", why)]).to_string()).unwrap();
+            merge_assist(&mut rows, &path).unwrap();
+            comparators::settle_ledgers("assist", true);
+            comparators::take_dropped()
+        };
+        let only_the_time = |dropped: &[comparators::DroppedField]| {
+            assert!(
+                dropped.iter().any(|d| d.field == "assist_time_ms"),
+                "{}",
+                comparators::dropped_fields_error(dropped)
+            );
+            assert!(
+                dropped.iter().all(|d| d.field == "assist_time_ms"),
+                "only the key the runner never writes on a declined record: {dropped:?}"
+            );
+        };
+        // The runner's own reason (a self-perturber): its `assist_time_ms` is a dropped field.
+        only_the_time(&merged(
+            "self-perturber: ASSIST has no per-body exclusion",
+            false,
+        ));
+        // The runner's reason in the harness's words, on an object the harness does not exclude:
+        // still the runner's decline, so the same field is dropped.
+        only_the_time(&merged(
+            "force model not supported: DT: ASSIST has no delay term",
+            false,
+        ));
+        // The harness's exclusion (the object needs DT): the same record is taken whole.
+        let dropped = merged(
+            "force model not supported: DT: ASSIST has no delay term",
+            true,
+        );
+        assert!(dropped.is_empty(), "{dropped:?}");
     }
 
     /// The Rust-API channel folds into its own fields and its own tool id, and
@@ -9028,6 +9167,60 @@ mod tests {
         ),
         (
             "grss",
+            "grss_error_kind",
+            "grss_error_kind",
+            r#""exception""#,
+        ),
+        (
+            "grss",
+            "grss_od_nongrav_gravity_only",
+            "grss_od_nongrav_gravity_only",
+            r#"false"#,
+        ),
+        (
+            "grss",
+            "grss_od_nongrav_a",
+            "grss_od_nongrav_a",
+            r#"[1.0e-9,2.0e-9,0.0]"#,
+        ),
+        (
+            "grss",
+            "grss_od_nongrav_g",
+            "grss_od_nongrav_g",
+            r#"[0.1112620426,2.808,2.15,5.093,4.6142]"#,
+        ),
+        (
+            "grss",
+            "grss_od_nongrav_dt_modelled",
+            "grss_od_nongrav_dt_modelled",
+            r#"false"#,
+        ),
+        (
+            "kete",
+            "kete_od_nongrav_gravity_only",
+            "kete_od_nongrav_gravity_only",
+            r#"false"#,
+        ),
+        (
+            "kete",
+            "kete_od_nongrav_a",
+            "kete_od_nongrav_a",
+            r#"[1.0e-9,2.0e-9,0.0]"#,
+        ),
+        (
+            "kete",
+            "kete_od_nongrav_g",
+            "kete_od_nongrav_g",
+            r#"[0.1112620426,2.808,2.15,5.093,4.6142]"#,
+        ),
+        (
+            "kete",
+            "kete_od_nongrav_dt_modelled",
+            "kete_od_nongrav_dt_modelled",
+            r#"false"#,
+        ),
+        (
+            "grss",
             "grss_cov",
             "grss_cov",
             r#"[[1.0,0.0,0.0,0.0,0.0,0.0],[0.0,2.0,0.0,0.0,0.0,0.0],[0.0,0.0,3.0,0.0,0.0,0.0],[0.0,0.0,0.0,4.0,0.0,0.0],[0.0,0.0,0.0,0.0,5.0,0.0],[0.0,0.0,0.0,0.0,0.0,6.0]]"#,
@@ -9435,6 +9628,12 @@ mod tests {
             "orbfit_error_model",
             "orbfit_error_model",
             r#""s""#,
+        ),
+        (
+            "orbfit",
+            "orbfit_error_kind",
+            "orbfit_error_kind",
+            r#""no_start""#,
         ),
         (
             "orbfit",
@@ -10390,6 +10589,46 @@ mod tests {
         }
     }
 
+    /// A jorbit "not attempted" record is folded only when a reference ephemeris row took it. One
+    /// that names an object, or observers, no row carries is reported UNMATCHED, never counted
+    /// folded. Mutation: `mark_folded` before the loop (as it was) and the unmatched list is empty.
+    #[test]
+    fn a_jorbit_not_attempted_record_no_row_took_is_reported_unmatched() {
+        let mk = |object: &str, obs: &str| {
+            let mut r = ValidationResult::empty();
+            r.object = object.into();
+            r.test_type = "ephemeris".into();
+            r.observer = Some(obs.into());
+            r
+        };
+        let record = |object: &str, observers: &str| {
+            format!(
+                r#"[{{"object":"{object}","test_type":"ephemeris","epoch_mjd_tdb":60000.0,
+                     "jorbit_not_attempted":"no live Horizons",
+                     "jorbit_not_attempted_observers":{observers},
+                     "jorbit_not_attempted_rows":1}}]"#
+            )
+        };
+        let run = |object: &str, observers: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("jorbit.json");
+            std::fs::write(&path, record(object, observers)).unwrap();
+            let mut rows = vec![mk("Eros", "F51")];
+            let n = merge_jorbit_not_attempted(&mut rows, &path).unwrap();
+            comparators::settle_ledgers("jorbit", true);
+            (n, comparators::take_unmatched())
+        };
+        // A record a row took is folded, and nothing is unmatched.
+        let (n, unmatched) = run("Eros", r#"["F51"]"#);
+        assert_eq!((n, unmatched.len()), (1, 0), "{unmatched:?}");
+        // The object has no reference row, or no row at a named observer: UNMATCHED.
+        for (object, observers) in [("Bennu", r#"["F51"]"#), ("Eros", r#"["W84"]"#)] {
+            let (n, unmatched) = run(object, observers);
+            assert_eq!(n, 0);
+            assert_eq!(unmatched.len(), 1, "{object} {observers}: {unmatched:?}");
+        }
+    }
+
     #[test]
     fn ketes_combined_rms_is_derived_from_its_ra_and_dec_rms() {
         let (dir, r) = merge_one(
@@ -10592,10 +10831,11 @@ mod tests {
     #[cfg(feature = "kernel-tests")] // used only by kernel tests
     const FAR_KM: f64 = 1.0e6;
 
-    /// A fit carried to the common epoch under its own model. GRSS holds JPL's A
-    /// terms: a fit that is JPL's solution propagated (with its A terms) to some
-    /// epoch E comes back to JPL's own state at the common epoch and scores zero,
-    /// while the fit's own position at E is a very long way from JPL's.
+    /// A fit carried to the common epoch under its own model. GRSS's runner records the model
+    /// its fit ended with; here it records JPL's own A terms and law (a fit that happened to
+    /// end on them), so a fit that is JPL's solution propagated (with its A terms) to some
+    /// epoch E comes back to JPL's own state at the common epoch and scores zero, while the
+    /// fit's own position at E is a very long way from JPL's.
     // Builds an engine context (the registered kernels): `kernel-tests` only.
     #[cfg(feature = "kernel-tests")]
     #[test]
@@ -10619,13 +10859,17 @@ mod tests {
             od.grss_vel_au_d = Some([s[3], s[4], s[5]]);
             od.grss_epoch_mjd_tdb = Some(epoch);
             od.grss_converged = Some(true);
+            od.grss_od_nongrav_gravity_only = Some(false);
+            od.grss_od_nongrav_a = Some([5e-13, -2.901766637153165e-14, 0.0]);
+            od.grss_od_nongrav_g = Some([1.0, 1.0, 2.0, 0.0, 0.0]);
+            od.grss_od_nongrav_dt_modelled = Some(false);
         });
         assert_eq!(
             score.epoch_mjd_tdb, seed.epoch_mjd_tdb,
             "the common epoch is JPL's covariance epoch"
         );
         assert_eq!(score.fit_epoch_mjd_tdb, epoch);
-        assert_eq!(score.treatment, "holds JPL's non-grav terms fixed");
+        assert_eq!(score.treatment, "fitted A-terms");
         assert!(score.offset_km.unwrap() < 5.0, "carried back: {score:?}");
         assert!(score.sigma_jpl.unwrap() < 0.5, "{score:?}");
     }
@@ -10684,6 +10928,21 @@ mod tests {
                     od.grss_vel_au_d = Some([g[3], g[4], g[5]]);
                     od.grss_epoch_mjd_tdb = Some(epoch);
                     od.grss_converged = Some(true);
+                    // GRSS records the model it ended with (JPL's terms and law here).
+                    od.grss_od_nongrav_gravity_only = Some(false);
+                    od.grss_od_nongrav_a = Some([
+                        plan.ic_a1.unwrap_or(0.0),
+                        plan.ic_a2.unwrap_or(0.0),
+                        plan.ic_a3.unwrap_or(0.0),
+                    ]);
+                    od.grss_od_nongrav_g = Some([
+                        plan.ic_g_alpha.unwrap(),
+                        plan.ic_g_r0.unwrap(),
+                        plan.ic_g_m.unwrap(),
+                        plan.ic_g_n.unwrap(),
+                        plan.ic_g_k.unwrap(),
+                    ]);
+                    od.grss_od_nongrav_dt_modelled = Some(false);
                 }),
             ],
             &captured_line(s, epoch),
@@ -10864,6 +11123,20 @@ mod tests {
                     od.kete_pos_au = Some([k[0], k[1], k[2]]);
                     od.t_mjd_tdb = plan_epoch;
                     od.kete_od_converged = Some(true);
+                    od.kete_od_nongrav_gravity_only = Some(false);
+                    od.kete_od_nongrav_a = Some([
+                        plan.ic_a1.unwrap_or(0.0),
+                        plan.ic_a2.unwrap_or(0.0),
+                        plan.ic_a3.unwrap_or(0.0),
+                    ]);
+                    od.kete_od_nongrav_g = Some([
+                        plan.ic_g_alpha.unwrap(),
+                        plan.ic_g_r0.unwrap(),
+                        plan.ic_g_m.unwrap(),
+                        plan.ic_g_n.unwrap(),
+                        plan.ic_g_k.unwrap(),
+                    ]);
+                    od.kete_od_nongrav_dt_modelled = Some(false);
                 }),
             ],
             &captured_line(k, plan_epoch),

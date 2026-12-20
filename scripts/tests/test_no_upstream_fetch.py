@@ -153,7 +153,7 @@ def test_the_allowlist_only_shrinks_and_the_workflow_agrees():
     assert sorted(json.loads(m.group(1))) == sorted(ALLOWLIST), "the workflow's allowlist and this file's disagree"
 
 
-def test_every_engine_job_seals_all_six_hosts_before_any_setup():
+def test_every_engine_job_seals_all_seven_hosts_before_any_setup():
     all_jobs = jobs(VALIDATION)
     for name in ENGINE_JOBS:
         st = steps(all_jobs[name])
@@ -163,7 +163,7 @@ def test_every_engine_job_seals_all_six_hosts_before_any_setup():
             cmds = [ln.strip() for ln in run.splitlines() if ln.strip() and ln.strip() != "|" and not ln.strip().startswith("#")]
             assert cmds and all(c.startswith("echo ") for c in cmds), f"{name}: only logging may precede the checkout and the seal"
         assert is_seal(st[i + 1]), f"{name}: the step after the checkout must be the seal"
-        assert re.search(r"run: \./scripts/seal-upstream\.sh\s*$", st[i + 1], re.MULTILINE), f"{name}: an engine job seals all six hosts"
+        assert re.search(r"run: \./scripts/seal-upstream\.sh\s*$", st[i + 1], re.MULTILINE), f"{name}: an engine job seals all seven hosts"
         assert sum(is_seal(s) for s in st) == 1, f"{name}: one seal, before setup"
 
 
@@ -173,7 +173,7 @@ def test_external_legs_seal_before_setup_unless_allowlisted():
     early, late = st[1], [s for s in st if is_seal(s)]
     assert is_seal(early), "an external leg seals right after its checkout"
     assert "if: ${{ !contains(fromJSON(env.UPSTREAM_FETCH_ALLOWLIST), matrix.tool) }}" in early
-    assert re.search(r"run: \./scripts/seal-upstream\.sh\s*$", early, re.MULTILINE), "the early seal covers all six hosts"
+    assert re.search(r"run: \./scripts/seal-upstream\.sh\s*$", early, re.MULTILINE), "the early seal covers all seven hosts"
     assert len(late) == 2
     late = late[1]
     assert "if: ${{ contains(fromJSON(env.UPSTREAM_FETCH_ALLOWLIST), matrix.tool) }}" in late
@@ -182,15 +182,24 @@ def test_external_legs_seal_before_setup_unless_allowlisted():
     i_run = next(i for i, n in enumerate(names) if n.startswith("name: Run ${{ matrix.tool }}"))
     i_late = st.index(late)
     assert i_setup < i_late < i_run, "the allowlisted tools seal after setup and before the run"
-    assert re.search(r"run: \./scripts/seal-upstream\.sh\s*$", late, re.MULTILINE), "the late seal covers all six hosts too"
+    assert re.search(r"run: \./scripts/seal-upstream\.sh\s*$", late, re.MULTILINE), "the late seal covers all seven hosts too"
     assert "--allow-naif" not in VALIDATION, "no leg leaves NAIF open"
 
 
-def test_the_seal_script_always_covers_all_six_hosts():
+def test_the_seal_script_always_covers_all_seven_hosts():
     text = SEAL.read_text()
     hosts = re.search(r"HOSTS=\(\n(.*?)\n\)", text, re.DOTALL).group(1).split()
     assert sorted(hosts) == sorted(
-        ["ssd.jpl.nasa.gov", "ssd-api.jpl.nasa.gov", "naif.jpl.nasa.gov", "data.minorplanetcenter.net", "minorplanetcenter.net", "www.minorplanetcenter.net"]
+        [
+            "ssd.jpl.nasa.gov",
+            "ssd-api.jpl.nasa.gov",
+            "naif.jpl.nasa.gov",
+            "data.minorplanetcenter.net",
+            "minorplanetcenter.net",
+            "www.minorplanetcenter.net",
+            # `import grss` asks the ESA Gaia archive for its status messages (astroquery.gaia).
+            "gea.esac.esa.int",
+        ]
     )
     assert "HOSTS+=" not in text and "--allow-naif" not in text, "the seal has no way to leave a host open"
 

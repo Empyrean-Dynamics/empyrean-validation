@@ -2874,7 +2874,7 @@ fn grid_key_html(axis: GridAxis) -> String {
             "1–100 km",
             "100 km–1e4 (R⊕)",
             "1e4–1e6 (lunar)",
-            "&gt;1e6 (1 AU)",
+            "&gt;1e6 (1 au)",
         ],
         GridAxis::EphMas => [
             "&lt;1 µas",
@@ -3353,8 +3353,8 @@ fn od_state_cell(
         }
         Some(false) => {
             let title = match reason {
-                Some(r) => format!("did not converge: {}", attr_escape(r)),
-                None => "ran, did not converge".to_string(),
+                Some(r) => format!("no fit: {}", attr_escape(r)),
+                None => "ran, no fit".to_string(),
             };
             format!("<td class=\"oc fail\" title=\"{title}\"><span class=\"ocg\">✕</span></td>")
         }
@@ -3487,12 +3487,14 @@ fn od_panel_counts(
     od_group_counts(optical, radar, &all, radar_objs)
 }
 
-/// "35 of 55 arcs fit", then "· 2 did not converge" and "· 20 not attempted"
-/// when there are any: the one count phrase every OD panel headline opens with.
+/// "35 of 55 arcs fit", then "· 2 no fit" and "· 20 not attempted" when there are any: the
+/// one count phrase every OD panel headline opens with. "no fit" is an arc the tool ran that
+/// ended with no converged fit, for whatever reason (it did not converge, crashed, raised or
+/// timed out); each cell's hover names which (owner, 2026-12-20).
 fn od_counts_text(c: OdCounts) -> String {
     let mut t = format!("{} of {} arcs fit", c.fit, c.total());
     if c.not_converged > 0 {
-        t.push_str(&format!(" · {} did not converge", c.not_converged));
+        t.push_str(&format!(" · {} no fit", c.not_converged));
     }
     if c.not_attempted > 0 {
         t.push_str(&format!(" · {} not attempted", c.not_attempted));
@@ -3720,8 +3722,8 @@ fn od_panel_table(
                         Some(true) => (hover.clone(), hover.clone()),
                         Some(false) => (
                             match c.reason.as_deref() {
-                                Some(r) => format!("did not converge: {}", attr_escape(r)),
-                                None => "ran, did not converge".to_string(),
+                                Some(r) => format!("no fit: {}", attr_escape(r)),
+                                None => "ran, no fit".to_string(),
                             },
                             String::new(),
                         ),
@@ -4217,7 +4219,9 @@ fn build_od_closeness_grid(
     // definite and "converged, no comparison record" both read as —, with the
     // specific reason on each cell's hover.
     h.push_str("<span class=\"gk\" title=\"no closeness number, the cell hover gives the reason (reference covariance not positive-definite, or no comparison record)\">—</span>");
-    h.push_str("<span class=\"gk\" title=\"ran, did not converge\">✕</span>");
+    h.push_str(
+        "<span class=\"gk\" title=\"ran, no fit (the cell hover gives the reason)\">✕</span>",
+    );
     h.push_str(&format!("<span class=\"gk\"><span class=\"gk-sw hatch\" title=\"{HATCH_NOT_ATTEMPTED}\"></span>{HATCH_NOT_ATTEMPTED}</span>"));
     h.push_str("</div>");
 
@@ -5354,6 +5358,11 @@ fn adam_core_convergence_cell(key: &str, label: &str, r: &ValidationResult) -> C
 
 fn orbfit_convergence_cell(r: &ValidationResult) -> ConvergenceCell {
     if let Some(e) = &r.orbfit_error {
+        // OrbFit is never run without a start (the runner names it `no_start`): that arc is not
+        // attempted. Every other error is a fit that ran and ended without a result.
+        if r.orbfit_error_kind.as_deref() == Some("no_start") {
+            return ConvergenceCell::NotAttempted { reason: e.clone() };
+        }
         return ConvergenceCell::NotConverged {
             reason: Some(e.clone()),
         };
@@ -5392,8 +5401,16 @@ fn kete_convergence_cell(r: &ValidationResult) -> ConvergenceCell {
 
 fn grss_convergence_cell(r: &ValidationResult) -> ConvergenceCell {
     if let Some(e) = &r.grss_error {
-        return ConvergenceCell::NotConverged {
-            reason: Some(e.clone()),
+        // Named by the kind the runner wrote. A fit that was never started (no start, no
+        // input) is not attempted; every other failure is a fit that ran and ended without a
+        // result, and says how.
+        let f = crate::jpl_fit::grss_failure(r.grss_error_kind.as_deref(), e);
+        return if f.attempted {
+            ConvergenceCell::NotConverged {
+                reason: Some(f.reason),
+            }
+        } else {
+            ConvergenceCell::NotAttempted { reason: f.reason }
         };
     }
     match r.grss_converged {
@@ -5533,8 +5550,8 @@ fn build_convergence_matrix_html(results: &[ValidationResult]) -> String {
         },
         ConvergenceCell::NotConverged { reason } => {
             let title = match reason {
-                Some(r) => format!("did not converge: {}", attr_escape(&r)),
-                None => "did not converge (no reason recorded on the row)".to_string(),
+                Some(r) => format!("no fit: {}", attr_escape(&r)),
+                None => "ran, no fit (no reason recorded on the row)".to_string(),
             };
             h.push_str(&format!(
                 "<td class=\"fc\" style=\"color:#d05080\" title=\"{title}\">&#10007;</td>"
@@ -5605,7 +5622,7 @@ fn build_convergence_matrix_html(results: &[ValidationResult]) -> String {
     h.push_str(&format!(
         "<tr class=\"gsub\"><td colspan=\"{ncols}\"><div class=\"grid-key\">\
          <span class=\"gk\"><span style=\"color:#3d9a6d\">&#10003;</span> converged</span>\
-         <span class=\"gk\"><span style=\"color:#d05080\">&#10007;</span> ran, did not converge (hover for the reason)</span>\
+         <span class=\"gk\"><span style=\"color:#d05080\">&#10007;</span> ran, no fit (hover for the reason)</span>\
          <span class=\"gk\"><span style=\"color:#8b9198\">&mdash;</span> not attempted (hover for who excluded it)</span>\
          </div></td></tr>"
     ));
@@ -11286,7 +11303,7 @@ pub fn generate_report_corrected(
       <tr><td>Observation weights</td><td>Vereš–Farnocchia–Chesley 2017 (VFC17) per-station RMS floors + nightly deweighting; Eggl–Farnocchia–Chamberlin–Chesley 2020 (EFCC2020) star-catalog debiasing</td></tr>
       <tr><td>Outlier rejection</td><td>empyrean OD: adaptive information-aware χ² rejection (residual statistics per Carpino, Milani &amp; Chesley 2003)</td></tr>
       <tr><td>JPL source of truth</td><td>One JPL solution, two views: <b>Horizons</b> vectors + ephemerides give the propagation / sky-plane truth; <b>SBDB</b> gives the fitted elements, covariance (Fitted Orbit &amp; Covariance panel), and the reported fit quality (normalized rms, n_obs, radar counts, arc, condition code) used as JPL's OD result.</td></tr>
-      <tr><td>Cross-channel fidelity</td><td>distribution channels are bit-identical to the reference to ≤ 10⁻¹⁰ km (100 nm, a sub-ULP floor; float64 ULP at 1 AU ≈ 30 µm)</td></tr>
+      <tr><td>Cross-channel fidelity</td><td>distribution channels are bit-identical to the reference to ≤ 10⁻¹⁰ km (100 nm, a sub-ULP floor; float64 ULP at 1 au ≈ 30 µm)</td></tr>
       <tr><td>Coverage</td><td>{coverage_line}</td></tr>
       <tr><td>Test epoch</td><td>{test_epoch_label}</td></tr>
       <tr><td>Report generated</td><td>{report_run_date}</td></tr>
@@ -12843,7 +12860,7 @@ function fmtErrorKm(km) {{
     if (km < 1.0) return (km * 1000.0).toFixed(1) + ' m';
     if (km < 1000.0) return km.toFixed(2) + ' km';
     if (km < 1e6) return km.toFixed(0) + ' km';
-    return (km / AU_KM).toFixed(3) + ' AU';
+    return (km / AU_KM).toFixed(3) + ' au';
 }}
 // ─────────── Section 04: ASSIST comparison ───────────
 // The external-tool comparison fields (assist_vs_horizons_km, emp_vs_assist_km,
@@ -14043,6 +14060,55 @@ fn ymd_from_unix_days(unix_days: i64) -> (i32, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A GRSS arc with no start (or no input) is not attempted; a crash, a timeout, an exception
+    /// and a non-convergence are fits that ran and ended without a result, each with its reason.
+    /// An error with no kind is attempted and says its own words, never "did not converge".
+    /// Mutation: map every error to `NotConverged` and the `no_start` case fails.
+    #[test]
+    fn a_grss_no_start_is_not_attempted_and_the_other_failures_are_not_converged() {
+        let cell = |kind: Option<&str>, error: &str| {
+            let mut r = ValidationResult::empty();
+            r.grss_error = Some(error.to_string());
+            r.grss_error_kind = kind.map(str::to_string);
+            grss_convergence_cell(&r)
+        };
+        match cell(Some("no_start"), "no start: no measured IOD scale") {
+            ConvergenceCell::NotAttempted { reason } => {
+                assert!(reason.contains("no measured IOD scale"), "{reason}")
+            }
+            _ => panic!("unexpected cell"),
+        }
+        assert!(matches!(
+            cell(Some("no_input"), "the tool-inputs sidecar carries no start"),
+            ConvergenceCell::NotAttempted { .. }
+        ));
+        for (kind, error) in [
+            (
+                "crashed",
+                "GRSS crashed: the fit process died on SIGSEGV, so no fit was produced",
+            ),
+            ("timeout", "GRSS timed out: the fit process ran past 600 s"),
+            ("exception", "LinAlgError: singular matrix"),
+            (
+                "not_converged",
+                "GRSS LSQ did not converge in 10 iteration(s)",
+            ),
+        ] {
+            match cell(Some(kind), error) {
+                ConvergenceCell::NotConverged { reason: Some(r) } => {
+                    assert!(!r.is_empty(), "{kind}")
+                }
+                _ => panic!("{kind}: unexpected cell"),
+            }
+        }
+        match cell(None, "RuntimeError: degenerate matrix") {
+            ConvergenceCell::NotConverged { reason: Some(r) } => {
+                assert_eq!(r, "RuntimeError: degenerate matrix")
+            }
+            _ => panic!("unexpected cell"),
+        }
+    }
     use crate::schema::ValidationResult;
 
     fn synthetic_rust_prop_row(object: &str, dt_days: f64) -> ValidationResult {
@@ -19179,6 +19245,27 @@ mod tests {
         );
     }
 
+    /// OrbFit's arc with no start (the runner's `no_start` kind) is not attempted, with its
+    /// reason; any other OrbFit error is a fit that ran and did not converge. Mutation: dropping
+    /// the kind check makes the first assert fail.
+    #[test]
+    fn orbfits_no_start_arc_is_not_attempted_and_its_other_errors_are_not_converged() {
+        let mut r = synthetic_core_od_row("Hygiea");
+        let why = "no start: no measured IOD scale in the od-start fixture";
+        r.orbfit_error = Some(why.to_string());
+        r.orbfit_error_kind = Some("no_start".to_string());
+        match orbfit_convergence_cell(&r) {
+            ConvergenceCell::NotAttempted { reason } => assert_eq!(reason, why),
+            _ => panic!("expected not attempted"),
+        }
+        r.orbfit_error = Some("neofit2.x produced no post-fit orbit".to_string());
+        r.orbfit_error_kind = None;
+        assert!(matches!(
+            orbfit_convergence_cell(&r),
+            ConvergenceCell::NotConverged { .. }
+        ));
+    }
+
     /// Every OD fitter's named unsupported row is a cell of its own with the
     /// tool's reason: never a failed fit, never "not attempted", never blank.
     #[test]
@@ -21921,7 +22008,7 @@ mod tests {
             "converged cell did not show its iteration count"
         );
         assert!(
-            html.contains("did not converge: singular normal matrix"),
+            html.contains("no fit: singular normal matrix"),
             "a non-converged fit did not render its status"
         );
         // Every tool the plan fits with is a column: the external find_orb
@@ -22060,7 +22147,7 @@ mod tests {
         let html = build_convergence_matrix_html(&rows);
         assert!(
             html.contains(
-                "did not converge: layup flag 3, FLAG_NO_ROOT_CONVERGED: candidates were \
+                "no fit: layup flag 3, FLAG_NO_ROOT_CONVERGED: candidates were \
                  produced, none converged on the primary interval; no fit of the arc, so no \u{3c7}\u{b2} is shown"
             ),
             "the flag-3 cell must name the flag and withhold the chi2"
@@ -22858,8 +22945,8 @@ console.log('ok');
         assert!(od_arc_row(emp, "Bennu", "+ radar").contains("oc fail"));
     }
 
-    /// `(fit, did not converge, not attempted, total)` from a count phrase such as
-    /// "35 of 55 arcs fit · 2 did not converge · 18 not attempted".
+    /// `(fit, no fit, not attempted, total)` from a count phrase such as
+    /// "35 of 55 arcs fit · 2 no fit · 18 not attempted".
     fn parse_counts(text: &str) -> (usize, usize, usize, usize) {
         let num_before = |marker: &str| -> usize {
             text.find(marker)
@@ -22884,7 +22971,7 @@ console.log('ok');
             .unwrap();
         (
             fit,
-            num_before(" did not converge"),
+            num_before(" no fit"),
             num_before(" not attempted"),
             total,
         )
@@ -22949,15 +23036,14 @@ console.log('ok');
         let head = |key: &str| summary_of(od_panel(&panels, key));
         // empyrean: 5 of 6 fit (Bennu's radar arc did not converge).
         assert!(
-            head("empyrean/jpl")
-                .starts_with("5 of 6 arcs fit \u{b7} 1 did not converge \u{b7} σ_eq"),
+            head("empyrean/jpl").starts_with("5 of 6 arcs fit \u{b7} 1 no fit \u{b7} σ_eq"),
             "{}",
             head("empyrean/jpl")
         );
         // find_orb: 3 optical + Apophis radar fit; Bennu radar did not; Ceres never.
         assert_eq!(
             head("findorb/jpl"),
-            "4 of 6 arcs fit \u{b7} 1 did not converge \u{b7} 1 not attempted \u{b7} find_orb publishes no covariance, so no closeness metric in this run"
+            "4 of 6 arcs fit \u{b7} 1 no fit \u{b7} 1 not attempted \u{b7} find_orb publishes no covariance, so no closeness metric in this run"
         );
         // adam-core: no radar arc, so two arcs not attempted, none failed.
         assert_eq!(
@@ -23313,14 +23399,14 @@ console.log('ok');
         let grss = od_panel(&panels, "grss/jpl");
         assert_eq!(
             state_title(&od_arc_row(grss, "Bennu", "+ radar")),
-            "did not converge: GRSS radar fit failed"
+            "no fit: GRSS radar fit failed"
         );
         // find_orb: the coverage floor on a failed radar arc, the not-attempted
         // reason on an object it was never given.
         let fo = od_panel(&panels, "findorb/jpl");
         let t = state_title(&od_arc_row(fo, "Bennu", "+ radar"));
         assert!(
-            t.starts_with("did not converge: find_orb used 10/40 observations"),
+            t.starts_with("no fit: find_orb used 10/40 observations"),
             "{t}"
         );
         let t = state_title(&od_arc_row(fo, "Ceres", "optical"));
@@ -23333,9 +23419,7 @@ console.log('ok');
         let lay = od_panel(&panels, "layup/jpl");
         let t = state_title(&od_arc_row(lay, "Bennu", "optical"));
         assert!(
-            t.starts_with(
-                "did not converge: layup flag 3, FLAG_NO_ROOT_CONVERGED: candidates were produced"
-            ),
+            t.starts_with("no fit: layup flag 3, FLAG_NO_ROOT_CONVERGED: candidates were produced"),
             "{t}"
         );
         assert!(!t.contains("no fit of the arc"), "one short sentence: {t}");
@@ -23356,7 +23440,7 @@ console.log('ok');
         }
         let emp = od_panel(&panels, "empyrean/jpl");
         assert!(
-            emp.contains("4 of 5 arcs fit \u{b7} 1 did not converge"),
+            emp.contains("4 of 5 arcs fit \u{b7} 1 no fit"),
             "NEO group summary"
         );
     }
@@ -23392,7 +23476,7 @@ console.log('ok');
         let lay_row = od_arc_row(od_panel(&panels, "layup/jpl"), "Apophis", "optical");
         let t = state_title(&lay_row);
         assert!(
-            t.starts_with("did not converge: layup flag 3, FLAG_NO_ROOT_CONVERGED"),
+            t.starts_with("no fit: layup flag 3, FLAG_NO_ROOT_CONVERGED"),
             "the radar note replaced layup's own reason: {t}"
         );
         assert!(!lay_row.contains("radar observations"), "{lay_row}");

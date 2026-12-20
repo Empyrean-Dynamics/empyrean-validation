@@ -895,6 +895,20 @@ fn od_emp_cells(
     emp_cells(results, "orbit_determination", None, f)
 }
 
+/// The reference channel's plain orbit-determination row of each object (no uncertainty method),
+/// which carries every tool's merged fit.
+fn plain_od_rows(results: &[ValidationResult]) -> BTreeMap<&str, &ValidationResult> {
+    results
+        .iter()
+        .filter(|r| {
+            r.channel == REFERENCE_CHANNEL
+                && r.test_type == "orbit_determination"
+                && r.propagation_uncertainty.is_none()
+        })
+        .map(|r| (r.object.as_str(), r))
+        .collect()
+}
+
 /// A tool's plain-fit values by object, from the reference channel's untagged
 /// OD rows, where the merge folded the tool's per-object fit.
 fn od_tool_cells(
@@ -950,18 +964,50 @@ pub fn od_timing_card(results: &[ValidationResult], pops: &BTreeMap<String, Stri
 /// The post-fit RMS rows of the orbit-determination card: fit quality, not accuracy.
 pub fn od_rms_card(results: &[ValidationResult], pops: &BTreeMap<String, String>) -> LflCard {
     let emp = od_emp_cells(results, &|r| r.od_rms_combined_arcsec);
+    let plain = plain_od_rows(results);
     let tools: Vec<ToolCells> = registry_tools()
         .filter_map(|spec| {
             let f = spec.od_rms?;
-            let cells = od_tool_cells(results, &|r| (f.get)(r));
-            (!cells.is_empty()).then(|| ToolCells {
+            // GRSS and kete write a post-fit RMS for a fit that ended without converging too: the
+            // table counts only the fits the tool itself reports as converged, and lists the
+            // others under the reason the orbit-determination card gives. find_orb and OrbFit
+            // write an RMS only for a fit that produced a result, and are read as they are.
+            let converged: Option<fn(&ValidationResult) -> bool> = match spec.slug {
+                "grss" => Some(|r| r.grss_converged == Some(true)),
+                "kete" => Some(|r| r.kete_od_converged == Some(true)),
+                _ => None,
+            };
+            // A tool that wrote no RMS at all was not run on this data and has no row.
+            if od_tool_cells(results, &|r| (f.get)(r)).is_empty() {
+                return None;
+            }
+            let cells = od_tool_cells(results, &|r| {
+                if converged.is_none_or(|ok| ok(r)) {
+                    (f.get)(r)
+                } else {
+                    None
+                }
+            });
+            let mut excluded: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            if converged.is_some() {
+                let ran: BTreeSet<&str> = cells.keys().map(|k| k.0.as_str()).collect();
+                for (obj, r) in &plain {
+                    if !ran.contains(obj) {
+                        excluded
+                            .entry(not_run_reason(spec.slug, obj, Some(r)))
+                            .or_default()
+                            .insert(obj.to_string());
+                    }
+                }
+            }
+            Some(ToolCells {
                 slug: spec.slug,
                 label: spec.label.to_string(),
                 qualifier: None,
                 note: None,
                 cells,
                 emp_cells: None,
-                excluded: BTreeMap::new(),
+                excluded,
             })
         })
         .collect();
@@ -1061,14 +1107,22 @@ fn not_run_reason(tool: &str, object: &str, row: Option<&ValidationResult>) -> S
     {
         return "suite runner defect (fixture path), fixed for the next run".to_string();
     }
+    // GRSS's failure is named by the kind its runner wrote (`not attempted: no start`,
+    // `crashed: ...`, `timed out: ...`, `fit failed: <ExceptionType>: ...`, `did not converge`);
+    // an error with no kind shows its own first line, never `did not converge`.
+    if tool == "grss"
+        && let Some(e) = &r.grss_error
+    {
+        return crate::jpl_fit::grss_failure(r.grss_error_kind.as_deref(), e).category;
+    }
     let own = match tool {
         "findorb" => r.findorb_error.clone(),
         "orbfit" => r.orbfit_error.clone(),
-        "grss" => r
-            .grss_error
-            .as_ref()
-            .map(|_| "did not converge".to_string()),
-        "kete" => r.kete_od_error.clone(),
+        // A fit that ran and ended without converging says so on the row's flag.
+        "grss" => (r.grss_converged == Some(false)).then(|| "did not converge".to_string()),
+        "kete" => r.kete_od_error.clone().or_else(|| {
+            (r.kete_od_converged == Some(false)).then(|| "did not converge".to_string())
+        }),
         "layup" => r.layup_error.clone(),
         _ => None,
     };
@@ -1094,15 +1148,7 @@ pub(super) fn od_card(
     let rms = od_rms_card(results, pops);
     let total_arcs = panels.panels.first().map(|p| p.counts.total()).unwrap_or(0);
     // The plain OD row of the reference channel carries every tool's score.
-    let plain: BTreeMap<&str, &ValidationResult> = results
-        .iter()
-        .filter(|r| {
-            r.channel == "core"
-                && r.test_type == "orbit_determination"
-                && r.propagation_uncertainty.is_none()
-        })
-        .map(|r| (r.object.as_str(), r))
-        .collect();
+    let plain = plain_od_rows(results);
     let cells_of =
         |tool: &str, pick: &dyn Fn(&crate::schema::FitVsJpl) -> Option<f64>| -> CellVals {
             let mut out = CellVals::new();
@@ -1883,7 +1929,7 @@ pub fn od_card_html(c: &OdCard) -> String {
             esc(&t.label)
         };
         h.push_str(&format!(
-            "<div class=\"vr-row\"><span class=\"vr-t{me}\">{}</span><span class=\"vr-bar{me}{hc}\" role=\"img\" aria-label=\"{} fit, {} did not converge, {} not attempted\"><i class=\"fit\" style=\"width:{:.2}%\"></i><i class=\"nc\" style=\"width:{:.2}%\"></i><i class=\"na\" style=\"width:{:.2}%\"></i></span><span class=\"vr-v\"><b>{}</b> · {} · {}</span></div>",
+            "<div class=\"vr-row\"><span class=\"vr-t{me}\">{}</span><span class=\"vr-bar{me}{hc}\" role=\"img\" aria-label=\"{} fit, {} no fit, {} not attempted\"><i class=\"fit\" style=\"width:{:.2}%\"></i><i class=\"nc\" style=\"width:{:.2}%\"></i><i class=\"na\" style=\"width:{:.2}%\"></i></span><span class=\"vr-v\"><b>{}</b> · {} · {}</span></div>",
             label_html,
             t.fit,
             t.not_converged,
@@ -1896,7 +1942,7 @@ pub fn od_card_html(c: &OdCard) -> String {
             t.not_attempted
         ));
     }
-    h.push_str("<span class=\"vr-key vq-fitkey\"><span><i class=\"kb\"></i>fit</span><span><i class=\"knc\"></i>did not converge</span><span><i class=\"kh\"></i>not attempted</span></span>");
+    h.push_str("<span class=\"vr-key vq-fitkey\"><span><i class=\"kb\"></i>fit</span><span><i class=\"knc\"></i>no fit</span><span><i class=\"kh\"></i>not attempted</span></span>");
     if c.fits.iter().any(|t| t.needed_help) {
         h.push_str(&help_legend_html());
     }
@@ -2024,7 +2070,7 @@ pub fn od_details_html(c: &OdCard) -> String {
     rms.anchor = "s08b-rms".to_string();
     h.push_str(&details_table_html(&rms));
     h.push_str(&format!(
-        "<div class=\"grid-summary\">arcs fit · did not converge · not attempted, of {} arcs ({} optical, {} with radar)</div><div class=\"grid-scroll\"><table class=\"agrid r1grid lfl\" data-lfl=\"s08b-arcs\"><tbody>",
+        "<div class=\"grid-summary\">arcs fit · no fit · not attempted, of {} arcs ({} optical, {} with radar)</div><div class=\"grid-scroll\"><table class=\"agrid r1grid lfl\" data-lfl=\"s08b-arcs\"><tbody>",
         c.total_arcs,
         c.total_arcs - c.radar_arcs,
         c.radar_arcs
@@ -2713,6 +2759,152 @@ mod tests {
             html.matches("class=\"vq-help-legend\"").count() >= 3,
             "accuracy, arcs fit, RMS"
         );
+    }
+
+    /// The card names why a tool has no fit by how it began, not by an object's name: OrbFit's
+    /// reason for Hygiea was `Hygiea: no start: Hygiea: no measured IOD scale ...`, which the
+    /// first-colon cut turned into the category "Hygiea". The reasons now begin with what they
+    /// are (the object is the row's, not the reason's), and the category is `no start`.
+    /// Mutation: put the object back in front of the reason and the category is its name.
+    #[test]
+    fn a_no_start_reason_shows_its_category_not_the_objects_name() {
+        let mut r = row("core", "orbit_determination", "Hygiea", "MBA", 0.0, None);
+        r.orbfit_error = Some(
+            "no start: no measured IOD scale in the od-start fixture, so no start is made for \
+             GRSS and OrbFit (never a default)"
+                .to_string(),
+        );
+        assert_eq!(not_run_reason("orbfit", "Hygiea", Some(&r)), "no start");
+        // A start refused for another cause begins with its own words, never the name either.
+        r.orbfit_error = Some("the start equals JPL's catalog state: refused".to_string());
+        assert_eq!(
+            not_run_reason("orbfit", "Hygiea", Some(&r)),
+            "the start equals JPL's catalog state"
+        );
+    }
+
+    /// GRSS's failures are named by the kind its runner wrote, each its own category; an error
+    /// with no kind shows its own first line and is never relabelled `did not converge`.
+    /// Mutation: map every `grss_error` to `did not converge` again and every assert below but
+    /// the last fails.
+    #[test]
+    fn a_grss_failure_is_named_by_its_kind_on_the_od_card() {
+        let reason = |kind: Option<&str>, error: &str, converged: Option<bool>| {
+            let mut r = row("core", "orbit_determination", "X", "NEO", 0.0, None);
+            r.grss_error = Some(error.to_string());
+            r.grss_error_kind = kind.map(str::to_string);
+            r.grss_converged = converged;
+            not_run_reason("grss", "X", Some(&r))
+        };
+        assert_eq!(
+            reason(
+                Some("no_start"),
+                "no start: no measured IOD scale in the fixture",
+                None
+            ),
+            "not attempted: no start"
+        );
+        assert_eq!(
+            reason(
+                Some("crashed"),
+                "GRSS crashed: the fit process died on SIGSEGV, so no fit was produced",
+                None
+            ),
+            "crashed: the fit process died on SIGSEGV"
+        );
+        assert_eq!(
+            reason(
+                Some("timeout"),
+                "GRSS timed out: the fit process ran past 600 s",
+                None
+            ),
+            "timed out: the fit process ran past 600 s"
+        );
+        assert_eq!(
+            reason(Some("exception"), "LinAlgError: SVD did not converge", None),
+            "fit failed: LinAlgError: SVD did not converge"
+        );
+        assert_eq!(
+            reason(
+                Some("not_converged"),
+                "GRSS LSQ did not converge in 10 iteration(s)",
+                Some(false)
+            ),
+            "did not converge"
+        );
+        // Older data: no kind. The error's own first line, whatever it says.
+        assert_eq!(
+            reason(
+                None,
+                "RuntimeError: LUDecompose: Matrix is degenerate",
+                None
+            ),
+            "RuntimeError: LUDecompose: Matrix is degenerate"
+        );
+        // A fit that ended without converging and wrote no error says so on its flag.
+        let mut flagged = row("core", "orbit_determination", "X", "NEO", 0.0, None);
+        flagged.grss_converged = Some(false);
+        assert_eq!(
+            not_run_reason("grss", "X", Some(&flagged)),
+            "did not converge"
+        );
+    }
+
+    /// The post-fit RMS table counts a GRSS or kete fit only when the tool reports it converged,
+    /// and lists the others under the reason the orbit-determination card gives. Run 5 counted
+    /// GRSS 29 (24 converged and 5 not) and kete 45 (41 and 4). Mutation: drop the `converged`
+    /// gate and the objects of the not-converged fits are cells again.
+    #[test]
+    fn the_rms_table_counts_only_the_fits_a_tool_reports_converged() {
+        let mut rows = Vec::new();
+        // (object, GRSS converged, GRSS error kind, kete converged)
+        for (obj, g, gk, k) in [
+            ("A", Some(true), None, Some(true)),
+            ("B", Some(false), Some("not_converged"), Some(false)),
+            ("C", Some(true), None, Some(true)),
+            ("D", Some(false), Some("not_converged"), Some(true)),
+        ] {
+            let mut e = row("rust", "orbit_determination", obj, "NEO", 0.0, None);
+            e.od_rms_combined_arcsec = Some(0.5);
+            let mut c = row("core", "orbit_determination", obj, "NEO", 0.0, None);
+            c.grss_rms_arcsec = Some(0.6);
+            c.grss_converged = g;
+            if let Some(k) = gk {
+                c.grss_error = Some("GRSS LSQ did not converge in 10 iteration(s)".into());
+                c.grss_error_kind = Some(k.to_string());
+            }
+            c.kete_od_rms_arcsec = Some(0.7);
+            c.kete_od_converged = k;
+            c.findorb_rms_residual = Some(0.8);
+            c.orbfit_rms_arcsec = Some(0.9);
+            rows.extend([e, c]);
+        }
+        let card = od_rms_card(&rows, &pops(&rows));
+        let tool = |slug: &str| card.tools.iter().find(|t| t.slug == slug).unwrap();
+        assert_eq!(tool("grss").objects, 2, "A and C converged");
+        assert_eq!(tool("kete").objects, 3, "A, C and D converged");
+        // find_orb and OrbFit write an RMS only for a fit that produced one: read as they are.
+        assert_eq!(tool("findorb").objects, 4);
+        assert_eq!(tool("orbfit").objects, 4);
+        let why = |slug: &str| {
+            tool(slug)
+                .not_run_why
+                .iter()
+                .map(|g| (g.population.clone(), g.objects.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            why("grss"),
+            vec![(
+                "did not converge".to_string(),
+                vec!["B".to_string(), "D".to_string()]
+            )]
+        );
+        assert_eq!(
+            why("kete"),
+            vec![("did not converge".to_string(), vec!["B".to_string()])]
+        );
+        assert!(why("findorb").is_empty() && why("orbfit").is_empty());
     }
 
     #[test]

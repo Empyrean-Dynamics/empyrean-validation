@@ -1046,7 +1046,7 @@ def _single_fit(batch: dict, object_id: str, what: str) -> dict:
     if not entry.get("delivered"):
         raise ValueError(
             f"{object_id} {what}: fit failed for "
-            f"{entry.get('object_id')} — {entry.get('error')} "
+            f"{entry.get('object_id')}: {entry.get('error')} "
             f"[{entry.get('error_kind')}]"
         )
     return entry

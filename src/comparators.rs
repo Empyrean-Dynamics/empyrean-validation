@@ -228,6 +228,10 @@ pub struct ToolRecord {
     index: usize,
     /// The runner's own non-null fields of this record (not identity, not a plan echo).
     payload: Vec<String>,
+    /// Whether the harness excluded this record from the comparison ([`ToolRecord::exclude`]):
+    /// set only by the harness's own exclusion, never read off the record's text, so a runner
+    /// that words its own reason like the harness's is still a runner-declined record.
+    harness_excluded: bool,
 }
 
 thread_local! {
@@ -388,20 +392,38 @@ impl ToolRecord {
         }
     }
 
+    /// Exclude the record from the comparison by the harness's own rule: `reason` is derived
+    /// under `key` (the record's `<prefix>_unsupported`), and the record is marked as one the
+    /// harness excluded, which is what [`ToolRecord::fold_declined`] reads.
+    pub fn exclude(&mut self, key: &str, reason: serde_json::Value) {
+        self.derive(key, reason);
+        self.harness_excluded = true;
+    }
+
     /// The field's value, if present (recorded as read).
     pub fn get(&self, key: &str) -> Option<&serde_json::Value> {
         self.mark(key);
         self.value.get(key)
     }
 
-    /// Take a record of a named non-run. Its `unsupported_key` reason (the tool's own, or the
-    /// harness's force-model exclusion) is already on every row it names, so the record is
-    /// folded. The values the tool computed for it anyway stay in the runner's own file, a
-    /// published artifact of the run, and are put on no row: ASSIST runs Bennu, whose JPL model
-    /// (AMRAT, RHO) excludes it for every tool. This is the one reviewed exception, besides
-    /// [`PER_OBSERVATION_PAYLOADS`], to "every field of a folded record is read" (owner,
-    /// 2026-12-18), and only a record that carries its reason may take it.
-    pub fn fold_declined(&self, unsupported_key: &str) -> Result<(), String> {
+    /// Take a record of a named non-run. Its `unsupported_key` reason is already on every row it
+    /// names, so the record is folded; what is read of it depends on who declined it.
+    ///
+    /// - A **harness exclusion** (the harness excluded the record itself, [`ToolRecord::exclude`];
+    ///   decided by who excluded it, never by the reason's words, which a runner may share): the
+    ///   tool may have run the row anyway (ASSIST runs Bennu, whose JPL model
+    ///   AMRAT and RHO excludes it for every tool), and the values it computed stay in the
+    ///   runner's own file, a published artifact of the run, and are put on no row. Every key of
+    ///   the record is marked read. This is the one reviewed exception, besides
+    ///   [`PER_OBSERVATION_PAYLOADS`], to "every field of a folded record is read" (owner,
+    ///   2026-12-18).
+    /// - A **runner-declined** record (one the harness did not exclude: the runner's own reason,
+    ///   a self-perturber, or a term the runner names in the harness's words): only `runner_keys`, the keys that runner writes on a declined record, are
+    ///   marked read. Any other non-null key falls to the ledger's "would DROP" error, so a
+    ///   declined record that grows a number is a failure, never a silent drop.
+    ///
+    /// Only a record that carries its reason may be taken.
+    pub fn fold_declined(&self, unsupported_key: &str, runner_keys: &[&str]) -> Result<(), String> {
         if !self
             .value
             .get(unsupported_key)
@@ -415,10 +437,12 @@ impl ToolRecord {
                     .and_then(|v| v.as_str())
                     .unwrap_or("-")
             ));
-        }
+        };
         if let Some(m) = self.value.as_object() {
             for k in m.keys() {
-                self.mark(k);
+                if self.harness_excluded || runner_keys.contains(&k.as_str()) {
+                    self.mark(k);
+                }
             }
         }
         self.mark_folded();
@@ -886,6 +910,7 @@ pub fn read_tool_records(path: &Path) -> Result<Vec<ToolRecord>, String> {
                 folded: std::cell::Cell::new(false),
                 index,
                 payload,
+                harness_excluded: false,
             }
         })
         .collect())

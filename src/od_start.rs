@@ -122,18 +122,18 @@ impl ScaleFixture {
     }
 
     /// The measured position offset of the object's IOD from JPL's orbit, km, with its entry; an
-    /// error naming the object when the fixture has no entry for it, kete's IOD failed on it, or
-    /// the measured offset is not a positive finite number.
+    /// error when the fixture has no entry for it, kete's IOD failed on it, or the measured offset
+    /// is not a positive finite number. The reasons do not repeat the object's name: the record
+    /// they land on names it, and the report groups reasons by how they begin.
     pub fn scale_of(&self, object: &str) -> Result<(f64, &ScaleEntry), String> {
         let e = self.objects.get(object).ok_or_else(|| {
-            format!(
-                "{object}: no measured IOD scale in the od-start fixture, so no start is made for \
-                 GRSS and OrbFit (never a default)"
-            )
+            "no measured IOD scale in the od-start fixture, so no start is made for \
+             GRSS and OrbFit (never a default)"
+                .to_string()
         })?;
         if e.status != "measured" {
             return Err(format!(
-                "{object}: kete's IOD failed ({}), so there is no measured IOD scale and no start \
+                "kete's IOD failed ({}), so there is no measured IOD scale and no start \
                  for GRSS and OrbFit (never a default)",
                 e.failure.as_deref().unwrap_or("no reason recorded")
             ));
@@ -141,7 +141,7 @@ impl ScaleFixture {
         match e.position_offset_km {
             Some(p) if p.is_finite() && p > 0.0 => Ok((p, e)),
             other => Err(format!(
-                "{object}: the measured IOD position offset is {other:?}, not a positive finite \
+                "the measured IOD position offset is {other:?}, not a positive finite \
                  distance: a start equal to JPL's orbit is refused"
             )),
         }
@@ -336,11 +336,11 @@ pub fn draw_start(
 ) -> Result<Start, String> {
     if !(target_km.is_finite() && target_km >= MIN_OFFSET_KM) {
         return Err(format!(
-            "{object}: a start {target_km} km from JPL's orbit is JPL's orbit, not an IOD-sized \
+            "a start {target_km} km from JPL's orbit is JPL's orbit, not an IOD-sized \
              offset (smaller than {MIN_OFFSET_KM} km): refused"
         ));
     }
-    let (l, s) = factor(sigma).map_err(|e| format!("{object}: {e}"))?;
+    let (l, s) = factor(sigma)?;
     let seed = seed_of(object);
     let mut stream = Stream::new(seed);
     let mut rejected: Vec<RejectedDraw> = Vec::new();
@@ -364,7 +364,7 @@ pub fn draw_start(
         }
     }
     Err(format!(
-        "{object}: all {MAX_DRAWS} draws of seed {seed} were rejected (the last: {}); no start",
+        "all {MAX_DRAWS} draws of seed {seed} were rejected (the last: {}); no start",
         rejected.last().map_or("none", |r| r.reason.as_str())
     ))
 }
@@ -400,7 +400,6 @@ fn scale_to(
 /// A start must not be JPL's orbit: refuse one whose position offset is below [`MIN_OFFSET_KM`]
 /// or whose state is bit for bit JPL's.
 pub fn check_start(
-    object: &str,
     jpl_state: &[f64; 6],
     start_state: &[f64; 6],
     position_offset_km: f64,
@@ -409,7 +408,7 @@ pub fn check_start(
         || !(position_offset_km.is_finite() && position_offset_km >= MIN_OFFSET_KM)
     {
         return Err(format!(
-            "{object}: the start is JPL's orbit (offset {position_offset_km} km): GRSS and OrbFit \
+            "the start is JPL's orbit (offset {position_offset_km} km): GRSS and OrbFit \
              must start from an IOD-sized offset of it, never from the answer"
         ));
     }
@@ -615,7 +614,7 @@ mod engine {
     ) -> Result<OdStartRecord, String> {
         let (target_km, _) = fixture.scale_of(object)?;
         let jpl = cartesian_of(ctx, seed.epoch_mjd_tdb, seed.elements)
-            .map_err(|e| format!("{object}: JPL's catalog state: {e}"))?;
+            .map_err(|e| format!("JPL's catalog state: {e}"))?;
         let epoch = seed.epoch_mjd_tdb;
         let mut probe = |e: &[f64; 6]| -> Result<Probe, String> {
             let state = cartesian_of(ctx, epoch, *e)?;
@@ -633,12 +632,7 @@ mod engine {
             target_km,
             &mut probe,
         )?;
-        check_start(
-            object,
-            &jpl,
-            &start.probe.state,
-            start.probe.position_offset_km,
-        )?;
+        check_start(&jpl, &start.probe.state, start.probe.position_offset_km)?;
         let catalog = crate::adapter::CatalogState {
             epoch_mjd_tdb: epoch,
             target_mjd_tdb: epoch,
@@ -660,7 +654,7 @@ mod engine {
             .filter(|a| a.contract.starts_from_state)
         {
             let input = (a.convert_inputs)(&catalog, &eng)
-                .map_err(|e| format!("{object}: {}: {e}", a.contract.id))?;
+                .map_err(|e| format!("{}: {e}", a.contract.id))?;
             tool_inputs.insert(a.contract.id.to_string(), input);
         }
         Ok(OdStartRecord {
@@ -813,7 +807,7 @@ mod tests {
     fn a_stream_that_is_always_rejected_gives_no_start() {
         let mut p = |_: &[f64; 6]| Err::<Probe, String>("never physical".to_string());
         let e = draw_start("Eros", &sigma(), CAT, 1.0e3, &mut p).unwrap_err();
-        assert!(e.contains("Eros") && e.contains("rejected"), "{e}");
+        assert!(e.starts_with("all ") && e.contains("rejected"), "{e}");
     }
 
     /// A JPL-exact start is refused: a zero or tiny measured scale, and a start that equals JPL's
@@ -823,19 +817,22 @@ mod tests {
     fn a_jpl_exact_start_is_refused() {
         let mut p = linear_probe(CAT);
         let e = draw_start("Eros", &sigma(), CAT, 0.0, &mut p).unwrap_err();
-        assert!(e.contains("Eros") && e.contains("JPL's orbit"), "{e}");
+        assert!(
+            e.starts_with("a start ") && e.contains("JPL's orbit"),
+            "{e}"
+        );
         let mut p = linear_probe(CAT);
         assert!(draw_start("Eros", &sigma(), CAT, 1e-9, &mut p).is_err());
         let st = [1.0, 2.0, 3.0, 0.1, 0.2, 0.3];
         assert!(
-            check_start("Eros", &st, &st, 5.0e3)
+            check_start(&st, &st, 5.0e3)
                 .unwrap_err()
                 .contains("JPL's orbit")
         );
         let mut other = st;
         other[0] += 1e-9;
-        assert!(check_start("Eros", &st, &other, 1e-6).is_err());
-        assert!(check_start("Eros", &st, &other, 5.0e3).is_ok());
+        assert!(check_start(&st, &other, 1e-6).is_err());
+        assert!(check_start(&st, &other, 5.0e3).is_ok());
     }
 
     fn fixture(entries: &[(&str, ScaleEntry)]) -> ScaleFixture {
@@ -863,10 +860,11 @@ mod tests {
         }
     }
 
-    /// A missing scale and a failed IOD each name the object. Mutation: return a default scale
-    /// for a missing entry (the first unwrap_err panics).
+    /// A missing scale and a failed IOD each give a reason that begins with what it is and does
+    /// not repeat the object's name (the card groups reasons by their beginning). Mutation:
+    /// return a default scale for a missing entry (the first unwrap_err panics).
     #[test]
-    fn a_missing_scale_names_the_object() {
+    fn a_missing_scale_is_a_reason_that_starts_with_what_it_is() {
         let f = fixture(&[
             ("Bennu", measured(1.0e4)),
             (
@@ -884,18 +882,25 @@ mod tests {
         assert_eq!(f.scale_of("Bennu").unwrap().0, 1.0e4);
         let missing = f.scale_of("Apophis").unwrap_err();
         assert!(
-            missing.contains("Apophis") && missing.contains("never a default"),
+            missing.starts_with("no measured IOD scale")
+                && missing.contains("never a default")
+                && !missing.contains("Apophis"),
             "{missing}"
         );
         let failed = f.scale_of("Eros").unwrap_err();
         assert!(
-            failed.contains("Eros") && failed.contains("no candidate orbit"),
+            failed.starts_with("kete's IOD failed")
+                && failed.contains("no candidate orbit")
+                && !failed.contains("Eros"),
             "{failed}"
         );
         let zero = fixture(&[("Bennu", measured(0.0))])
             .scale_of("Bennu")
             .unwrap_err();
-        assert!(zero.contains("Bennu"), "{zero}");
+        assert!(
+            zero.starts_with("the measured IOD position offset"),
+            "{zero}"
+        );
     }
 
     /// The fixture on disk is read, is the pinned snapshot's measurement, and gives every
@@ -965,7 +970,10 @@ mod tests {
         m[1][0] = 5.0e-12;
         let mut p = linear_probe(CAT);
         let e = draw_start("Eros", &m, CAT, 1.0e3, &mut p).unwrap_err();
-        assert!(e.contains("Eros") && e.contains("positive definite"), "{e}");
+        assert!(
+            e.contains("positive definite") && !e.contains("Eros"),
+            "{e}"
+        );
     }
 
     /// With the engine and the registered kernel set: every OD catalog object that has a measured
