@@ -14190,7 +14190,15 @@ loadPredict();
     let c = &summary_data.cards;
     let html = [
         ("s02", cards::details_table_html(&c.propagation)),
-        ("s06", cards::details_table_html(&c.ephemeris)),
+        (
+            "s06",
+            format!(
+                "{}{}",
+                cards::details_table_html(&c.ephemeris),
+                // The engine's messages, once, where the Known exceptions chip links.
+                cards::refused_messages_html(&dropped.engine_refused)
+            ),
+        ),
         ("s08b", cards::od_details_html(&c.orbit_determination)),
         ("s-prop-c", cards::details_table_html(&c.propagation_timing)),
         ("s-eph-c", cards::details_table_html(&c.ephemeris_timing)),
@@ -14835,13 +14843,19 @@ mod tests {
         )
         .unwrap();
         let page = std::fs::read_to_string(&html).unwrap();
+        // Named once in Known exceptions, with the engine's message verbatim in the one Details
+        // block it links to; the cards carry none of it.
         assert!(
-            page.contains("Apophis: 1 row refused by empyrean&#39;s engine")
-                || page.contains("Apophis: 1 row refused by empyrean's engine"),
+            page.contains("empyrean refused 1 row"),
             "the page names the refused row"
         );
-        assert!(page.contains("step size underflow"));
-        assert!(page.contains("coverage") && page.contains("no other tool"));
+        assert!(page.contains("Apophis: 1 propagation row"));
+        assert!(page.contains("id=\"refused-messages\""));
+        assert!(page.contains(
+            "<blockquote class=\"vq-msg\">empyrean FAIL (step size underflow)</blockquote>"
+        ));
+        assert!(!page.contains("refused by empyrean&#39;s engine"));
+        assert!(!page.contains("counted against empyrean"));
         assert!(page.contains("Runner records no row took (1)"));
         assert!(page.contains("propagation Eros dt=365 kete_time_ms"));
         assert!(page.contains("Rows the harness refused (1)"));
@@ -14919,10 +14933,10 @@ mod tests {
         )
         .unwrap();
         generate_report(&rows, &[], &html_b, Some(&sum_b), None, &[], &[], None).unwrap();
-        let line =
-            "Apophis: 2 rows have no JPL reference (Horizons gives no ephemeris before 2014-12-31)";
+        let line = "Apophis: 2 rows have no JPL reference (before 2014-12-31), run by no tool";
         let a = std::fs::read_to_string(&html_a).unwrap();
         assert!(a.contains(line), "the page names the rows");
+        assert!(!a.contains("counted against no tool"), "no card footnote");
         assert!(
             !std::fs::read_to_string(&html_b)
                 .unwrap()

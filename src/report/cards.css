@@ -80,6 +80,11 @@
   .vq-fold > summary:hover { background: var(--vq-hover); }
   .vq-fold > summary:focus-visible { outline: 2px solid var(--ed-focus-ring); outline-offset: 1px; }
   .vq-fold .in { padding: 4px 6px 0; }
+  .vq-refused { font-family: var(--ed-font-body); font-size: 12px; color: var(--ed-text-secondary); margin: 0 0 10px; }
+  .vq-refobj { margin: 0 0 6px; }
+  .vq-refobj b { color: var(--ed-text-primary); font-weight: 600; }
+  .vq-msg { margin: 2px 0 2px 12px; padding: 0 0 0 8px; border-left: 2px solid var(--ed-border); font-family: var(--ed-font-mono); font-size: 11px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .vq-samenum { margin: 0 0 2px 20px; font-size: 11px; color: var(--ed-text-muted); }
   .vq-fold .vq-null { margin: 0 0 6px; }
   .vq-fold .vq-axis + .vq-null { margin: 2px 0 8px; }
   .vq-fold .vq-key { margin-bottom: 4px; }

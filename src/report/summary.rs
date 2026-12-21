@@ -220,6 +220,12 @@ pub enum ExceptionKind {
     FewObservationFit,
     /// An external tool's radar fit that did not converge.
     ExternalRadarNotConverged,
+    /// A tool that ran but is left out of a card's comparison.
+    NotCompared,
+    /// Rows the reference engine (empyrean) refused: its own coverage only.
+    EmpyreanRefused,
+    /// Rows JPL Horizons has no ephemeris for: run by no tool.
+    NoJplReference,
 }
 
 /// One known exception.
@@ -267,10 +273,10 @@ pub struct RunFacts<'a> {
     pub correction_date: Option<&'a str>,
     /// The errata text a superseding page carries, `None` for any other render.
     pub errata: Option<&'a str>,
-    /// Rows no tool ran because JPL Horizons has no ephemeris there (named on the cards).
+    /// Rows no tool ran because JPL Horizons has no ephemeris there (named in Known exceptions).
     pub no_reference: &'a [crate::schema::NoReferenceRow],
-    /// Rows the reference engine refused: empyrean's own failures, named on the cards and counted
-    /// against empyrean's coverage only.
+    /// Rows the reference engine refused: empyrean's own failures, named in Known exceptions and
+    /// counted against empyrean's coverage only.
     pub engine_refused: &'a [crate::schema::RefusedRow],
 }
 
@@ -450,8 +456,9 @@ fn known_exceptions(
     results: &[ValidationResult],
     od: &OdPanelSet<'_>,
     cards: &Cards,
-    n_objects: usize,
+    facts: &RunFacts<'_>,
 ) -> Vec<ExceptionChip> {
+    let n_objects = facts.n_objects;
     let mut chips: Vec<ExceptionChip> = Vec::new();
 
     // The fits ci-check excuses by name, and what it decided on each.
@@ -719,7 +726,141 @@ fn known_exceptions(
             });
         }
     }
+    chips.extend(not_compared_chip(cards));
+    chips.extend(no_reference_chip(facts.no_reference));
+    chips.extend(engine_refused_chip(facts.engine_refused));
     chips
+}
+
+/// Tools that ran but are left out of a card's comparison, one line per tool and reason, the
+/// cards it covers named on the line. The cards themselves print nothing of it.
+fn not_compared_chip(cards: &Cards) -> Option<ExceptionChip> {
+    let list: [(&str, &super::cards::LflCard); 6] = [
+        ("propagation", &cards.propagation),
+        ("ephemeris", &cards.ephemeris),
+        ("orbit determination", &cards.orbit_determination.accuracy),
+        ("propagation timing", &cards.propagation_timing),
+        ("ephemeris timing", &cards.ephemeris_timing),
+        (
+            "orbit determination timing",
+            &cards.orbit_determination_timing,
+        ),
+    ];
+    // (tool, why) -> the cards, in card order; the anchor of the first.
+    let mut lines: Vec<(String, String, Vec<&str>)> = Vec::new();
+    let mut tools: BTreeSet<&str> = BTreeSet::new();
+    let mut anchor: Option<&str> = None;
+    for (name, card) in list {
+        for (tool, why) in &card.not_compared {
+            tools.insert(tool);
+            anchor.get_or_insert(card.anchor.as_str());
+            match lines.iter_mut().find(|(t, w, _)| t == tool && w == why) {
+                Some((_, _, names)) => names.push(name),
+                None => lines.push((tool.clone(), why.clone(), vec![name])),
+            }
+        }
+    }
+    let anchor = anchor?;
+    Some(ExceptionChip {
+        kind: ExceptionKind::NotCompared,
+        tool: None,
+        object: None,
+        count: Some(tools.len()),
+        text: format!(
+            "{} not compared on a card",
+            plural(tools.len(), "tool", "tools")
+        ),
+        detail: lines
+            .iter()
+            .map(|(tool, why, names)| {
+                let (last, rest) = names.split_last().expect("a line names a card");
+                let cards = if rest.is_empty() {
+                    (*last).to_string()
+                } else {
+                    format!("{} and {last}", rest.join(", "))
+                };
+                format!("{tool}, {cards}: {why}")
+            })
+            .collect(),
+        anchor: anchor.to_string(),
+    })
+}
+
+/// The rows JPL Horizons has no ephemeris for, counted once over the run: run by no tool.
+fn no_reference_chip(rows: &[crate::schema::NoReferenceRow]) -> Option<ExceptionChip> {
+    let by_object = super::cards::no_reference_by_object(rows);
+    if by_object.is_empty() {
+        return None;
+    }
+    let n: usize = by_object.iter().map(|(_, n, _)| n).sum();
+    let line = |object: &str, n: usize, dates: &[String]| {
+        format!(
+            "{object}: {} no JPL reference (before {})",
+            if n == 1 {
+                "1 row has".to_string()
+            } else {
+                format!("{n} rows have")
+            },
+            dates.join(", ")
+        )
+    };
+    let (text, detail) = match by_object.as_slice() {
+        [(o, n, dates)] => (
+            format!("{}, run by no tool", line(o, *n, dates)),
+            Vec::new(),
+        ),
+        _ => (
+            format!(
+                "{n} rows on {} have no JPL reference, run by no tool",
+                plural(by_object.len(), "object", "objects")
+            ),
+            by_object
+                .iter()
+                .map(|(o, n, dates)| line(o, *n, dates))
+                .collect(),
+        ),
+    };
+    Some(ExceptionChip {
+        kind: ExceptionKind::NoJplReference,
+        tool: None,
+        object: None,
+        count: Some(n),
+        text,
+        detail,
+        anchor: "s06".to_string(),
+    })
+}
+
+/// The rows empyrean's engine refused, over the run, every test type and method. One line per
+/// object; the chip links to the one Details block of the engine's own messages.
+fn engine_refused_chip(rows: &[crate::schema::RefusedRow]) -> Option<ExceptionChip> {
+    if rows.is_empty() {
+        return None;
+    }
+    Some(ExceptionChip {
+        kind: ExceptionKind::EmpyreanRefused,
+        tool: Some("empyrean".to_string()),
+        object: None,
+        count: Some(rows.len()),
+        text: format!("empyrean refused {}", plural(rows.len(), "row", "rows")),
+        detail: super::cards::engine_refused_by_object(rows)
+            .into_iter()
+            .map(|(object, by_type)| {
+                let parts: Vec<String> = by_type
+                    .iter()
+                    .map(|(t, n)| {
+                        format!(
+                            "{n} {} {}",
+                            t.replace('_', " "),
+                            if *n == 1 { "row" } else { "rows" }
+                        )
+                    })
+                    .collect();
+                format!("{object}: {}", parts.join(", "))
+            })
+            .collect(),
+        anchor: super::cards::REFUSED_ANCHOR.to_string(),
+    })
 }
 
 /// A fit that used fewer observations than this does not determine the orbit (six elements
@@ -812,8 +953,7 @@ pub fn build_summary(
     facts: &RunFacts<'_>,
 ) -> SummaryData {
     let od = od_panel_set(results, orbit_comparisons);
-    let tool_cards =
-        super::cards::build_cards(results, &od, facts.no_reference, facts.engine_refused);
+    let tool_cards = super::cards::build_cards(results, &od);
     let cards = Cards {
         propagation: tool_cards.propagation,
         ephemeris: tool_cards.ephemeris,
@@ -833,7 +973,7 @@ pub fn build_summary(
     } else {
         (dt_min, dt_max)
     };
-    let exceptions = known_exceptions(results, &od, &cards, facts.n_objects);
+    let exceptions = known_exceptions(results, &od, &cards, facts);
     SummaryData {
         schema: SUMMARY_SCHEMA,
         run: RunInfo {
@@ -2056,8 +2196,202 @@ mod tests {
         assert!(!k4.contains(&ExceptionKind::FindorbCoverageFloor));
     }
 
-    /// The strip stays short: at most six top-level chips, the per-tool lines
-    /// folded inside one closed <details> chip, every exception one click away.
+    fn refused_row(
+        object: &str,
+        test_type: &str,
+        dt: f64,
+        reason: &str,
+    ) -> crate::schema::RefusedRow {
+        crate::schema::RefusedRow {
+            object: object.into(),
+            test_type: test_type.into(),
+            propagation_uncertainty: "monte_carlo".into(),
+            dt_days: dt,
+            observer: None,
+            force_model: "default".into(),
+            reason: reason.into(),
+        }
+    }
+
+    fn no_ref_row(object: &str, test_type: &str, dt: f64) -> crate::schema::NoReferenceRow {
+        crate::schema::NoReferenceRow {
+            object: object.into(),
+            test_type: test_type.into(),
+            dt_days: dt,
+            observer: None,
+            reason: format!(
+                "no JPL reference: Horizons has no ephemeris for {object} before 2014-12-31 23:59:07 TDB"
+            ),
+        }
+    }
+
+    /// The three chips that replace the cards' footnotes: their text and counts, the partition
+    /// (every refused row once, every no-reference row once, every not-compared tool and card
+    /// pair on a line), and the cards printing none of it. Mutations: count one test type only
+    /// and the refused total drops; skip a card in `not_compared_chip` and its pair is lost.
+    #[test]
+    fn the_footnotes_are_known_exceptions_chips_and_the_cards_print_none() {
+        let (rows, cmps) = fixture();
+        let refused = vec![
+            refused_row("Bennu", "ephemeris", 1.0, "empyrean FAIL (step 1 failed)"),
+            refused_row("Bennu", "ephemeris", 2.0, "empyrean FAIL (step 2 failed)"),
+            refused_row("Bennu", "propagation", 2.0, "empyrean FAIL (step 2 failed)"),
+            refused_row(
+                "Eros",
+                "orbit_determination",
+                0.0,
+                "second order has no implementation",
+            ),
+        ];
+        let one_ref = vec![
+            no_ref_row("2020 CD3", "propagation", -5475.0),
+            no_ref_row("2020 CD3", "ephemeris", -5475.0),
+        ];
+        let facts = RunFacts {
+            no_reference: &one_ref,
+            engine_refused: &refused,
+            ..facts_for(&rows)
+        };
+        let d = build_summary(&rows, &cmps, None, &facts);
+        let chip = |kind: ExceptionKind| d.exceptions.iter().find(|c| c.kind == kind).unwrap();
+
+        // empyrean refused: every row of the run, every test type, once.
+        let r = chip(ExceptionKind::EmpyreanRefused);
+        assert_eq!(r.text, "empyrean refused 4 rows");
+        assert_eq!(r.count, Some(refused.len()));
+        assert_eq!(r.anchor, "refused-messages");
+        assert_eq!(
+            r.detail,
+            [
+                "Bennu: 2 ephemeris rows, 1 propagation row",
+                "Eros: 1 orbit determination row"
+            ]
+        );
+        let per_object: usize = r
+            .detail
+            .iter()
+            .map(|l| {
+                l.split(": ")
+                    .nth(1)
+                    .unwrap()
+                    .split(", ")
+                    .map(|p| p.split(' ').next().unwrap().parse::<usize>().unwrap())
+                    .sum::<usize>()
+            })
+            .sum();
+        assert_eq!(
+            per_object,
+            refused.len(),
+            "partition: each refused row is in one line"
+        );
+
+        // No JPL reference: one object, so one line, no detail.
+        let n = chip(ExceptionKind::NoJplReference);
+        assert_eq!(
+            n.text,
+            "2020 CD3: 2 rows have no JPL reference (before 2014-12-31), run by no tool"
+        );
+        assert_eq!(n.count, Some(2));
+        assert!(n.detail.is_empty());
+        // Several objects: a count and a line per object.
+        let several = vec![
+            no_ref_row("A", "propagation", -1.0),
+            no_ref_row("B", "propagation", -1.0),
+            no_ref_row("B", "ephemeris", -1.0),
+        ];
+        let d2 = build_summary(
+            &rows,
+            &cmps,
+            None,
+            &RunFacts {
+                no_reference: &several,
+                ..facts_for(&rows)
+            },
+        );
+        let n2 = d2
+            .exceptions
+            .iter()
+            .find(|c| c.kind == ExceptionKind::NoJplReference)
+            .unwrap();
+        assert_eq!(
+            n2.text,
+            "3 rows on 2 objects have no JPL reference, run by no tool"
+        );
+        assert_eq!(n2.detail.len(), 2);
+        assert!(
+            n2.detail[1].starts_with("B: 2 rows have no JPL reference"),
+            "{:?}",
+            n2.detail
+        );
+
+        // Not compared: find_orb on propagation and ephemeris, one line, one tool.
+        let nc = chip(ExceptionKind::NotCompared);
+        assert_eq!(nc.text, "1 tool not compared on a card");
+        assert_eq!(
+            nc.detail,
+            ["find_orb, propagation and ephemeris: propagates its own orbit fit, not JPL's state"]
+        );
+        // Partition: every (tool, card) pair of the cards is on a line.
+        let pairs: usize = [
+            &d.cards.propagation,
+            &d.cards.ephemeris,
+            &d.cards.orbit_determination.accuracy,
+            &d.cards.propagation_timing,
+            &d.cards.ephemeris_timing,
+            &d.cards.orbit_determination_timing,
+        ]
+        .iter()
+        .map(|c| c.not_compared.len())
+        .sum();
+        assert_eq!(pairs, 2);
+
+        // Nothing is on a card: no footnote line, in any card of the layer.
+        let layer = layer_html(&d);
+        let cards = between(
+            &layer,
+            "<div class=\"vr-cards g6\">",
+            "<div class=\"vr-cards g2\">",
+        );
+        assert!(!cards.contains("vq-null"), "a footnote on a card");
+        for words in [
+            "not compared",
+            "no JPL reference",
+            "refused by empyrean",
+            "counted against",
+        ] {
+            assert!(!cards.contains(words), "`{words}` on a card");
+        }
+        // The chips are folded, closed, and carry no em dash.
+        let strip = between(&layer, "id=\"vr-exceptions\"", "</section>");
+        assert!(strip.contains("empyrean refused 4 rows"));
+        assert!(!strip.contains('\u{2014}'));
+    }
+
+    /// The tools that report a reduced chi-square and no post-fit RMS are named in the OD
+    /// Details, read off the registry for the tools the run carries.
+    #[test]
+    fn the_od_details_name_the_chi_square_only_tools() {
+        let (rows, cmps) = fixture();
+        let d = summary_for(&rows, &cmps);
+        assert!(
+            d.cards
+                .orbit_determination
+                .chi2_only
+                .contains(&"layup".to_string()),
+            "{:?}",
+            d.cards.orbit_determination.chi2_only
+        );
+        let html = super::super::cards::od_details_html(&d.cards.orbit_determination);
+        assert!(html.contains("reduced chi-square only: "), "{html}");
+        assert!(
+            !super::super::cards::od_card_html(&d.cards.orbit_determination)
+                .contains("chi-square only")
+        );
+    }
+
+    /// The strip stays short: at most seven top-level chips on the fixture (the six exceptions
+    /// of the rows, and the not-compared chip), the per-tool lines folded inside one closed
+    /// <details> chip, every exception one click away.
     #[test]
     fn the_exceptions_strip_has_at_most_six_chips_with_the_detail_folded() {
         let (rows, cmps) = fixture();
@@ -2068,7 +2402,7 @@ mod tests {
             .map(|i| i + 12)
             .unwrap_or(strip.len())];
         let top = strip.matches("class=\"vr-chip").count();
-        assert!(top <= 6, "{top} top-level chips in the strip");
+        assert!(top <= 7, "{top} top-level chips in the strip");
         assert!(top >= 5, "the strip lost chips: {top}");
         let folds = strip.matches("<details class=\"vr-chip vr-fold\"").count();
         assert!(folds >= 2, "the not-attempted and layup chips are folded");
@@ -2243,7 +2577,8 @@ mod tests {
                 "{t} on propagation"
             );
         }
-        // find_orb propagates its own orbit fit: named on the card, not compared.
+        // find_orb propagates its own orbit fit: left out of the card's comparison, and named
+        // in Known exceptions, never on the card.
         assert!(
             d.cards
                 .propagation

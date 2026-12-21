@@ -246,9 +246,14 @@ fn orbit_outcome_channel(
             Some(reason) => (true, format!("cov_withheld:{reason}")),
             None => (true, "delivered".to_string()),
         },
+        // An unnamed code carries the engine's message here, so the outcome is never a bare
+        // number.
         OrbitOutcome::Failed { code, message } => (
             false,
-            format!("failed:{}", propagate_failure_variant(*code, message)),
+            match propagate_failure_name(*code) {
+                Some(name) => format!("failed:{name}"),
+                None => format!("failed:code_{code}({})", message.replace(['\n', '\r'], " ")),
+            },
         ),
     }
 }
@@ -260,30 +265,36 @@ fn no_entry_reason(outcome: Option<&empyrean::OrbitOutcome>) -> String {
     match outcome {
         Some(empyrean::OrbitOutcome::Failed { code, message }) => format!(
             "the ephemeris returned no entry: failed:{} {}",
-            propagate_failure_variant(*code, message),
+            propagate_failure_name(*code)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("code_{code}")),
             message.replace(['\n', '\r'], " ")
         ),
         _ => "the ephemeris returned no entry".to_string(),
     }
 }
 
-/// Name an `EMPYREAN_PROPAGATE_FAILURE_*` classification code. The integer
-/// codes are the C-ABI contract (header `EMPYREAN_PROPAGATE_FAILURE_*`); an
-/// unrecognized code falls back to the engine's own message so no failure is
-/// ever reported as a bare number.
-fn propagate_failure_variant(code: i32, message: &str) -> String {
-    match code {
-        1 => "integration".to_string(),
-        2 => "kepler_dt_backprop".to_string(),
-        3 => "transform".to_string(),
-        4 => "covariance_input".to_string(),
-        5 => "sigma_point".to_string(),
-        6 => "sampled_parameter".to_string(),
-        7 => "ensemble_member".to_string(),
-        8 => "output_assembly".to_string(),
-        99 => "other".to_string(),
-        other => format!("code_{other}({message})"),
-    }
+/// Name an `EMPYREAN_PROPAGATE_FAILURE_*` classification code, `None` for a code this runner does
+/// not know. The integer codes are the C-ABI contract (the 0.11.0 header
+/// `EMPYREAN_PROPAGATE_FAILURE_*`; the 0.11.0 crates do not export the constants). An unnamed code
+/// is never reported as a bare number: [`orbit_outcome_channel`] carries the engine's message with
+/// it, and [`no_entry_reason`] appends the message once, after `code_<n>`.
+fn propagate_failure_name(code: i32) -> Option<&'static str> {
+    Some(match code {
+        1 => "integration",
+        2 => "kepler_dt_backprop",
+        3 => "transform",
+        4 => "covariance_input",
+        5 => "sigma_point",
+        6 => "sampled_parameter",
+        7 => "ensemble_member",
+        8 => "output_assembly",
+        9 => "ephemeris_overlap_covariance_untransportable",
+        10 => "parameter_axis_without_force_record",
+        11 => "ephemeris_overlap_sensitivity_untransportable",
+        99 => "other",
+        _ => return None,
+    })
 }
 
 /// Fill a row's six Gaussian-mixture tallies from the wrapper's retained
@@ -4330,8 +4341,8 @@ mod tests {
             ),
             (false, "failed:integration".to_string())
         );
-        // An unrecognized code falls back to the engine message, never a bare
-        // number.
+        // An unrecognized code carries the engine's message, never a bare number.
+        // Mutation: drop the message from the fallback and this reads `failed:code_77`.
         assert_eq!(
             orbit_outcome_channel(
                 &OrbitOutcome::Failed {
@@ -4342,6 +4353,41 @@ mod tests {
             ),
             (false, "failed:code_77(unexpected)".to_string())
         );
+        // Every code of the 0.11.0 header is named. Mutation: drop an arm and it reads
+        // `code_<n>(...)`.
+        for (code, name) in [
+            (9, "ephemeris_overlap_covariance_untransportable"),
+            (10, "parameter_axis_without_force_record"),
+            (11, "ephemeris_overlap_sensitivity_untransportable"),
+        ] {
+            assert_eq!(
+                orbit_outcome_channel(
+                    &OrbitOutcome::Failed {
+                        code,
+                        message: "named".to_string(),
+                    },
+                    None,
+                ),
+                (false, format!("failed:{name}"))
+            );
+        }
+        // The ephemeris reason carries the message once, after the name, for a named and an
+        // unnamed code alike.
+        for (code, name) in [
+            (9, "ephemeris_overlap_covariance_untransportable"),
+            (77, "code_77"),
+        ] {
+            let out = OrbitOutcome::Failed {
+                code,
+                message: "the engine said so".to_string(),
+            };
+            let reason = no_entry_reason(Some(&out));
+            assert_eq!(
+                reason,
+                format!("the ephemeris returned no entry: failed:{name} the engine said so")
+            );
+            assert_eq!(reason.matches("the engine said so").count(), 1);
+        }
     }
 
     /// The six Gaussian-mixture tallies are counted off the retained-component

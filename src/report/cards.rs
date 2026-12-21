@@ -228,26 +228,16 @@ pub struct LflCard {
     pub axis: Option<Axis>,
     pub empyrean: LflRow,
     pub tools: Vec<LflRow>,
-    /// Tools whose rows are shown but not compared: they do not start from JPL's state
-    /// (label, why).
+    /// Tools that ran but are left out of this card's comparison (label, why). The card does not
+    /// print them: the Known exceptions strip names each once.
     pub not_compared: Vec<(String, String)>,
-    /// Rows no tool was asked to run because JPL Horizons has no ephemeris there, by object
-    /// (`2020 CD3: 10 rows have no JPL reference (Horizons gives no ephemeris before
-    /// 2014-12-31)`). The plan holds none of them, so they are in no tool's numerator and in
-    /// every tool's denominator alike; this is where the page names them.
-    pub no_reference: Vec<String>,
-    /// Rows the reference engine (empyrean) refused, by object, with its reason
-    /// (`2020 CD3: 3 rows refused by empyrean's engine (FAIL (...))`). empyrean's own failures:
-    /// the plan holds none of them for any tool, so they are counted against empyrean's coverage
-    /// and against no other tool's.
-    pub engine_refused: Vec<String>,
 }
 
-/// The lines naming the rows with no JPL reference of one test type (`propagation` or
-/// `ephemeris`), one per object, in object order. Empty when the run dropped none.
-pub fn no_reference_lines(rows: &[NoReferenceRow], test_type: &str) -> Vec<String> {
+/// The rows with no JPL reference over the run, every test type, by object in object order:
+/// (object, rows, the boundary dates their reasons name). Empty when the run dropped none.
+pub fn no_reference_by_object(rows: &[NoReferenceRow]) -> Vec<(String, usize, Vec<String>)> {
     let mut by_object: BTreeMap<&str, (usize, BTreeSet<String>)> = BTreeMap::new();
-    for r in rows.iter().filter(|r| r.test_type == test_type) {
+    for r in rows {
         let e = by_object.entry(r.object.as_str()).or_default();
         e.0 += 1;
         // The boundary's date, from the reason (`... before 2014-12-31 23:59:07 TDB`).
@@ -260,43 +250,109 @@ pub fn no_reference_lines(rows: &[NoReferenceRow], test_type: &str) -> Vec<Strin
     }
     by_object
         .into_iter()
-        .map(|(object, (n, dates))| {
-            format!(
-                "{object}: {n} {} no JPL reference (Horizons gives no ephemeris before {})",
-                if n == 1 { "row has" } else { "rows have" },
-                dates.into_iter().collect::<Vec<_>>().join(", ")
+        .map(|(object, (n, dates))| (object.to_string(), n, dates.into_iter().collect()))
+        .collect()
+}
+
+/// The rows the reference engine refused over the run, every test type and method, by object in
+/// object order: (object, rows by test type in the test type's order).
+pub fn engine_refused_by_object(rows: &[RefusedRow]) -> Vec<(String, Vec<(String, usize)>)> {
+    let mut by_object: BTreeMap<&str, BTreeMap<&str, usize>> = BTreeMap::new();
+    for r in rows {
+        *by_object
+            .entry(r.object.as_str())
+            .or_default()
+            .entry(r.test_type.as_str())
+            .or_default() += 1;
+    }
+    by_object
+        .into_iter()
+        .map(|(o, m)| {
+            (
+                o.to_string(),
+                m.into_iter().map(|(t, n)| (t.to_string(), n)).collect(),
             )
         })
         .collect()
 }
 
-/// The lines naming the rows empyrean's engine refused of one test type, one per object, in object
-/// order, each with the distinct reasons (at most three, then a count of the rest). Empty when the
-/// engine refused none.
-pub fn engine_refused_lines(rows: &[RefusedRow], test_type: &str) -> Vec<String> {
-    let mut by_object: BTreeMap<&str, (usize, BTreeSet<String>)> = BTreeMap::new();
-    for r in rows.iter().filter(|r| r.test_type == test_type) {
-        let e = by_object.entry(r.object.as_str()).or_default();
-        e.0 += 1;
-        e.1.insert(r.reason.clone());
+/// A message with every run of digits masked: two messages that differ only in their numbers
+/// share it. It builds the grouping key only; nothing printed is masked.
+fn mask_digits(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut in_run = false;
+    for c in msg.chars() {
+        if c.is_ascii_digit() {
+            if !in_run {
+                out.push('#');
+            }
+            in_run = true;
+        } else {
+            in_run = false;
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// One object's distinct engine messages, grouped by template: (the first message of the group
+/// in sort order, verbatim; how many more differ only in their numbers).
+pub fn refused_message_groups(rows: &[RefusedRow]) -> Vec<(String, Vec<(String, usize)>)> {
+    let mut by_object: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for r in rows {
+        by_object
+            .entry(r.object.as_str())
+            .or_default()
+            .insert(r.reason.as_str());
     }
     by_object
         .into_iter()
-        .map(|(object, (n, reasons))| {
-            let total = reasons.len();
-            let shown: Vec<String> = reasons.into_iter().take(3).collect();
-            let more = if total > shown.len() {
-                format!("; and {} more reason(s)", total - shown.len())
-            } else {
-                String::new()
-            };
-            format!(
-                "{object}: {n} {} refused by empyrean's engine ({}{more})",
-                if n == 1 { "row" } else { "rows" },
-                shown.join("; ")
-            )
+        .map(|(object, reasons)| {
+            let mut groups: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+            for m in reasons {
+                groups.entry(mask_digits(m)).or_default().push(m);
+            }
+            let mut out: Vec<(String, usize)> = groups
+                .into_values()
+                .map(|v| (v[0].to_string(), v.len() - 1))
+                .collect();
+            out.sort();
+            (object.to_string(), out)
         })
         .collect()
+}
+
+/// The anchor of the one Details block that holds the engine's messages.
+pub const REFUSED_ANCHOR: &str = "refused-messages";
+
+/// The Details block of the engine's refusals: each object's distinct messages, verbatim in a
+/// monospace quote, those that differ only in their numbers grouped under one example. Empty when
+/// the engine refused nothing.
+pub fn refused_messages_html(rows: &[RefusedRow]) -> String {
+    if rows.is_empty() {
+        return String::new();
+    }
+    let mut h = format!(
+        "<div class=\"grid-summary\" id=\"{REFUSED_ANCHOR}\">empyrean refused {} rows: the engine's messages, by object</div><div class=\"vq-refused\">",
+        rows.len()
+    );
+    for (object, groups) in refused_message_groups(rows) {
+        h.push_str(&format!("<div class=\"vq-refobj\"><b>{}</b>", esc(&object)));
+        for (msg, more) in groups {
+            h.push_str(&format!(
+                "<blockquote class=\"vq-msg\">{}</blockquote>",
+                esc(&msg)
+            ));
+            if more > 0 {
+                h.push_str(&format!(
+                    "<p class=\"vq-samenum\">and {more} more that differ only in their numbers</p>"
+                ));
+            }
+        }
+        h.push_str("</div>");
+    }
+    h.push_str("</div>");
+    h
 }
 
 /// Tools that propagate their own orbit fit instead of JPL's catalog state. find_orb's
@@ -304,6 +360,24 @@ pub fn engine_refused_lines(rows: &[RefusedRow], test_type: &str) -> Vec<String>
 /// so on the accuracy cards its rows are named and left out of the same-objects comparison.
 const OWN_FIT_TOOLS: [&str; 1] = ["findorb"];
 const OWN_FIT_WHY: &str = "propagates its own orbit fit, not JPL's state";
+
+/// Why a tool every one of whose rows is excluded is left out: the one reason when a single one
+/// covers every object it ran, else the reasons' leading kinds (the text before the first `: `),
+/// each once, joined by `, `.
+fn excluded_why<'a>(reasons: impl Iterator<Item = &'a String>) -> String {
+    let reasons: Vec<&String> = reasons.collect();
+    if let [one] = reasons.as_slice() {
+        return (*one).clone();
+    }
+    let mut kinds: Vec<&str> = Vec::new();
+    for r in reasons {
+        let kind = r.split(": ").next().unwrap_or(r);
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+    }
+    kinds.join(", ")
+}
 
 /// How the cells of one object and horizon are reduced over observers.
 #[derive(Debug, Clone, Copy)]
@@ -596,21 +670,12 @@ fn build_card(
         if pairs.is_empty() {
             // A tool every one of whose rows is excluded is named with the reasons.
             if t.cells.is_empty() && !t.excluded.is_empty() {
-                not_compared.push((
-                    t.label,
-                    format!(
-                        "not compared: {}",
-                        t.excluded.keys().cloned().collect::<Vec<_>>().join("; ")
-                    ),
-                ));
+                not_compared.push((t.label, excluded_why(t.excluded.keys())));
                 continue;
             }
             // A tool with cells but none shared with empyrean is named, never dropped.
             if !t.cells.is_empty() {
-                not_compared.push((
-                    t.label,
-                    "not compared: no objects shared with empyrean".to_string(),
-                ));
+                not_compared.push((t.label, "no objects shared with empyrean".to_string()));
             }
             continue;
         }
@@ -664,8 +729,6 @@ fn build_card(
         empyrean,
         tools: rows,
         not_compared,
-        no_reference: Vec::new(),
-        engine_refused: Vec::new(),
     }
 }
 
@@ -1075,6 +1138,9 @@ pub struct OdCard {
     pub accuracy: LflCard,
     pub fits: Vec<FitRow>,
     pub rms: LflCard,
+    /// The run's tools that report a reduced chi-square and no post-fit RMS, so are not on the
+    /// RMS axis (labels): read off the registry's fields, never listed by name.
+    pub chi2_only: Vec<String>,
 }
 
 const TOOL_KEYS: [(&str, &str); 7] = [
@@ -1540,6 +1606,15 @@ pub(super) fn od_card(
             })
             .collect(),
         rms,
+        chi2_only: panels
+            .panels
+            .iter()
+            .filter(|p| {
+                crate::tool_registry::tool(p.tool_slug)
+                    .is_some_and(|t| t.od_chi2.is_some() && t.od_rms.is_none())
+            })
+            .map(|p| p.tool_label.to_string())
+            .collect(),
     }
 }
 
@@ -1554,24 +1629,14 @@ pub struct LflCards {
     pub orbit_determination_timing: LflCard,
 }
 
-pub(super) fn build_cards(
-    results: &[ValidationResult],
-    od: &OdPanelSet<'_>,
-    no_reference: &[NoReferenceRow],
-    engine_refused: &[RefusedRow],
-) -> LflCards {
+pub(super) fn build_cards(results: &[ValidationResult], od: &OdPanelSet<'_>) -> LflCards {
     let pops = populations(results);
-    let named = |mut card: LflCard, test_type: &str| {
-        card.no_reference = no_reference_lines(no_reference, test_type);
-        card.engine_refused = engine_refused_lines(engine_refused, test_type);
-        card
-    };
     LflCards {
-        propagation: named(propagation_card(results, &pops), "propagation"),
-        ephemeris: named(ephemeris_card(results, &pops), "ephemeris"),
+        propagation: propagation_card(results, &pops),
+        ephemeris: ephemeris_card(results, &pops),
         orbit_determination: od_card(results, od, &pops),
-        propagation_timing: named(propagation_timing_card(results, &pops), "propagation"),
-        ephemeris_timing: named(ephemeris_timing_card(results, &pops), "ephemeris"),
+        propagation_timing: propagation_timing_card(results, &pops),
+        ephemeris_timing: ephemeris_timing_card(results, &pops),
         orbit_determination_timing: od_timing_card(results, &pops),
     }
 }
@@ -1887,25 +1952,6 @@ pub fn lfl_card_html(card: &LflCard) -> String {
     if card.tools.iter().any(|t| t.needed_help) {
         h.push_str(&help_legend_html());
     }
-    for (label, why) in &card.not_compared {
-        h.push_str(&format!(
-            "<p class=\"vq-null\">{}: {}; not compared</p>",
-            esc(label),
-            esc(why)
-        ));
-    }
-    for line in &card.no_reference {
-        h.push_str(&format!(
-            "<p class=\"vq-null\">{}; counted against no tool</p>",
-            esc(line)
-        ));
-    }
-    for line in &card.engine_refused {
-        h.push_str(&format!(
-            "<p class=\"vq-null\">{}; counted against empyrean's coverage, and no other tool's</p>",
-            esc(line)
-        ));
-    }
     h.push_str(&format!(
         "</div><footer>{KEY_HTML}<a href=\"#{}\">Details</a></footer></article>",
         esc(&card.anchor)
@@ -2000,7 +2046,6 @@ pub fn od_card_html(c: &OdCard) -> String {
         if c.rms.tools.iter().any(|t| t.needed_help) {
             h.push_str(&help_legend_html());
         }
-        h.push_str("<p class=\"vq-null\">tools that report a reduced chi-square only are not on this axis</p>");
     }
     h.push_str("</div></details>");
     h.push_str(&format!(
@@ -2049,18 +2094,6 @@ pub fn details_table_html(card: &LflCard) -> String {
         ));
     }
     h.push_str("</tbody></table></div>");
-    for line in &card.no_reference {
-        h.push_str(&format!(
-            "<div class=\"grid-summary\">{}; no tool was asked to run them and none counts them, so every tool's coverage is over the same rows</div>",
-            esc(line)
-        ));
-    }
-    for line in &card.engine_refused {
-        h.push_str(&format!(
-            "<div class=\"grid-summary\">{}; empyrean's own failure: no tool was asked to run these rows, and they count against empyrean's coverage only</div>",
-            esc(line)
-        ));
-    }
     h
 }
 
@@ -2108,6 +2141,12 @@ pub fn od_details_html(c: &OdCard) -> String {
     let mut rms = c.rms.clone();
     rms.anchor = "s08b-rms".to_string();
     h.push_str(&details_table_html(&rms));
+    if !c.chi2_only.is_empty() {
+        h.push_str(&format!(
+            "<div class=\"grid-summary\">not on the post-fit RMS axis, reduced chi-square only: {}</div>",
+            esc(&c.chi2_only.join(", "))
+        ));
+    }
     h.push_str(&format!(
         "<div class=\"grid-summary\">arcs fit · no fit · not attempted, of {} arcs ({} optical, {} with radar)</div><div class=\"grid-scroll\"><table class=\"agrid r1grid lfl\" data-lfl=\"s08b-arcs\"><tbody>",
         c.total_arcs,
@@ -2294,14 +2333,13 @@ mod tests {
     }
 
     /// Rows with no JPL reference are in no tool's numerator and no tool's denominator: the plan
-    /// holds none of them, so no tool has a row there and none shows a gap, and the card's counts
-    /// are the same with or without the list. The list is what names them. Mutation: count the
-    /// named rows in `total` or in a tool's `not_run` and the first block goes red.
+    /// holds none of them. The page names them once, in Known exceptions; a card prints nothing
+    /// of them. `no_reference_by_object` counts every row over the run, every test type.
+    /// Mutation: filter by one test type again and the count of the ephemeris row is lost.
     #[test]
-    fn rows_with_no_jpl_reference_count_against_no_tool_and_are_named() {
+    fn rows_with_no_jpl_reference_are_counted_over_the_run_and_never_on_a_card() {
         let rows = lfl_rows();
         let p = pops(&rows);
-        let none = propagation_card(&rows, &p);
         let named = vec![
             NoReferenceRow {
                 object: "A".into(),
@@ -2325,39 +2363,116 @@ mod tests {
                 reason: "no JPL reference: Horizons has no ephemeris for A before 2014-12-31 23:59:07 TT".into(),
             },
         ];
-        let mut with = propagation_card(&rows, &p);
-        with.no_reference = no_reference_lines(&named, "propagation");
-        // The same for every tool, and for empyrean: counts, cells, gaps.
-        assert_eq!(with.total, none.total);
-        for (a, b) in std::iter::once((&with.empyrean, &none.empyrean))
-            .chain(with.tools.iter().zip(none.tools.iter()))
-        {
-            assert_eq!((a.objects, a.cells), (b.objects, b.cells), "{}", a.slug);
-            assert_eq!(a.not_run, b.not_run, "{}", a.slug);
-        }
-        // Named, per object, for this card's test type only.
         assert_eq!(
-            with.no_reference,
-            ["A: 2 rows have no JPL reference (Horizons gives no ephemeris before 2014-12-31)"]
+            no_reference_by_object(&named),
+            [("A".to_string(), 3, vec!["2014-12-31".to_string()])]
         );
+        assert!(no_reference_by_object(&[]).is_empty());
+        // The card is the same whatever the run dropped, and prints no footnote.
+        let card = propagation_card(&rows, &p);
+        let html = lfl_card_html(&card);
+        assert!(!html.contains("no JPL reference"), "{html}");
+        assert!(!html.contains("vq-null"), "{html}");
+        assert!(!details_table_html(&card).contains("no JPL reference"));
+    }
+
+    /// The engine's refusals: counted by object and test type over the run, and the Details block
+    /// holds each distinct message once, those that differ only in their numbers under one
+    /// verbatim example. Mutation: group on the unmasked message and every number is its own group.
+    #[test]
+    fn the_engine_messages_are_grouped_by_template_and_quoted_verbatim() {
+        let refused = |object: &str, test_type: &str, dt: f64, reason: &str| RefusedRow {
+            object: object.into(),
+            test_type: test_type.into(),
+            propagation_uncertainty: "none".into(),
+            dt_days: dt,
+            observer: None,
+            force_model: "default".into(),
+            reason: reason.into(),
+        };
+        let rows = vec![
+            refused(
+                "103P",
+                "ephemeris",
+                1.0,
+                "empyrean FAIL (step size 1e-3 < 2e-9 at t=12)",
+            ),
+            refused(
+                "103P",
+                "ephemeris",
+                2.0,
+                "empyrean FAIL (step size 5e-3 < 7e-9 at t=40)",
+            ),
+            refused(
+                "103P",
+                "ephemeris",
+                3.0,
+                "empyrean FAIL (step size 5e-3 < 7e-9 at t=40)",
+            ),
+            refused("103P", "propagation", 3.0, "empyrean FAIL (other <b>)"),
+            refused(
+                "1I",
+                "ephemeris",
+                4.0,
+                "trajectory out of ephemeris coverage",
+            ),
+        ];
         assert_eq!(
-            no_reference_lines(&named, "ephemeris"),
-            ["A: 1 row has no JPL reference (Horizons gives no ephemeris before 2014-12-31)"]
+            engine_refused_by_object(&rows),
+            [
+                (
+                    "103P".to_string(),
+                    vec![("ephemeris".to_string(), 3), ("propagation".to_string(), 1)]
+                ),
+                ("1I".to_string(), vec![("ephemeris".to_string(), 1)]),
+            ]
         );
-        assert!(no_reference_lines(&[], "propagation").is_empty());
-        let html = lfl_card_html(&with);
+        let groups = refused_message_groups(&rows);
+        assert_eq!(groups[0].0, "103P");
+        // Three rows, two distinct step messages (one template) and one other: two groups.
+        assert_eq!(groups[0].1.len(), 2, "{groups:?}");
         assert!(
-            html.contains("A: 2 rows have no JPL reference (Horizons gives no ephemeris before 2014-12-31); counted against no tool"),
+            groups[0].1.contains(&(
+                "empyrean FAIL (step size 1e-3 < 2e-9 at t=12)".to_string(),
+                1
+            )),
+            "{groups:?}"
+        );
+        let html = refused_messages_html(&rows);
+        assert!(html.contains(&format!("id=\"{REFUSED_ANCHOR}\"")));
+        assert!(html.contains("empyrean refused 5 rows"));
+        assert_eq!(html.matches("<blockquote").count(), 3, "{html}");
+        assert_eq!(
+            html.matches("and 1 more that differ only in their numbers")
+                .count(),
+            1
+        );
+        // The message is shown as recorded (escaped for the page), the number-only variant once.
+        assert!(
+            html.contains("empyrean FAIL (step size 1e-3 &lt; 2e-9 at t=12)"),
             "{html}"
         );
-        let details = details_table_html(&with);
         assert!(
-            details.contains("A: 2 rows have no JPL reference"),
-            "{details}"
+            !html.contains("5e-3"),
+            "the second variant is counted, not repeated"
         );
-        assert!(
-            !lfl_card_html(&none).contains("no JPL reference"),
-            "no list, no line"
+        assert!(html.contains("trajectory out of ephemeris coverage"));
+        assert!(refused_messages_html(&[]).is_empty());
+    }
+
+    /// A reason is the one reason when a single one covers every object, else the leading kinds.
+    #[test]
+    fn a_not_compared_reason_is_the_one_reason_or_the_leading_kinds() {
+        let one = ["sky convention differs from Horizons astrometric: deflection".to_string()];
+        assert_eq!(excluded_why(one.iter()), one[0]);
+        let two = [
+            "force model not supported: DT".to_string(),
+            "force model not supported: Yarkovsky".to_string(),
+            "sky convention differs: x".to_string(),
+        ];
+        assert_eq!(
+            excluded_why(two.iter()),
+            "force model not supported, sky convention differs"
         );
     }
 
@@ -2422,7 +2537,11 @@ mod tests {
                 .1
                 .contains("its own orbit fit, not JPL's state")
         );
-        assert!(lfl_card_html(&card).contains("find_orb: propagates its own orbit fit"));
+        // The card prints no footnote; the Known exceptions chip names the tool.
+        let html = lfl_card_html(&card);
+        assert!(!html.contains("propagates its own orbit fit"), "{html}");
+        assert!(!html.contains("not compared"), "{html}");
+        assert!(!html.contains("vq-null"), "{html}");
     }
 
     /// Review E14: empyrean's cell was a mean over its rows and a tool's was the FIRST row, so two
@@ -2531,7 +2650,7 @@ mod tests {
         assert!(
             card.not_compared
                 .iter()
-                .any(|(l, w)| l.contains("GRSS") && w.contains("force model not supported: DT")),
+                .any(|(l, w)| l.contains("GRSS") && w == "force model not supported: DT"),
             "{:?}",
             card.not_compared
         );
@@ -2629,8 +2748,8 @@ mod tests {
         assert_eq!(card.empyrean.objects, 2, "empyrean covers two of them");
     }
 
-    /// C12: a tool with cells but none on an object empyrean ran is named "not compared: no
-    /// objects shared with empyrean", never dropped silently. Mutation: drop the `not_compared`
+    /// C12: a tool with cells but none on an object empyrean ran is named "no objects shared
+    /// with empyrean", never dropped silently. Mutation: drop the `not_compared`
     /// push in `build_card` and the tool vanishes without a word.
     #[test]
     fn a_tool_sharing_no_object_with_empyrean_is_named_not_dropped() {
@@ -2658,7 +2777,7 @@ mod tests {
         assert!(
             card.not_compared
                 .iter()
-                .any(|(_, why)| why == "not compared: no objects shared with empyrean"),
+                .any(|(_, why)| why == "no objects shared with empyrean"),
             "{:?}",
             card.not_compared
         );
@@ -2786,6 +2905,7 @@ mod tests {
                 fit("findorb", "find_orb"),
             ],
             rms,
+            chi2_only: Vec::new(),
         };
         let html = od_card_html(&c);
         assert_eq!(html.matches("vr-bar help").count(), 2, "{html}");
@@ -3004,10 +3124,17 @@ mod tests {
             accuracy: card.clone(),
             fits: Vec::new(),
             rms: card,
+            chi2_only: vec!["layup".into(), "adam-core (Rust)".into()],
         };
         let html = od_details_html(&od);
         assert!(html.contains("not run (4), no start: A, B, C, D"), "{html}");
         assert!(!html.contains("not attempted: no start"), "{html}");
+        // The tools that report a reduced chi-square only are named in Details, not on the card.
+        assert!(
+            html.contains("reduced chi-square only: layup, adam-core (Rust)"),
+            "{html}"
+        );
+        assert!(!od_card_html(&od).contains("reduced chi-square only"));
     }
 
     #[test]
