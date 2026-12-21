@@ -258,7 +258,8 @@ fit-acceptability verdict (`acceptability.fit_acceptable`), not convergence, and
 `orbit_determination_radar` arm (it writes the plan's radar row back empty, with its own note). For a listed
 runner ref the OD convergence matrix shows a core row with `od_converged = false` that carries a complete fit
 (`od_iterations`, `od_rms_combined_arcsec`) as a flagged fit (a fit, never a failure), and shows the core radar
-rows as not attempted with the runner's own text. For any other ref the flag is read as written, so a new pin
+rows as not attempted with the runner's own text. `ci-check` counts a flagged fit toward the convergence floor
+and prints the count (`n_flagged` in the summary) as a NOTE. For any other ref the flag is read as written, so a new pin
 ref renders as written until the owner adds it.
 
 The ref the report reads is Cargo.toml's `[package.metadata.empyrean-validation] reference-core-ref`, compiled in

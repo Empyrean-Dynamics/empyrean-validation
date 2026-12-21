@@ -940,11 +940,13 @@ pub fn od_timing_card(results: &[ValidationResult], pops: &BTreeMap<String, Stri
         CardSpec {
             anchor: "s-od-c",
             title: "Orbit determination timing",
-            subtitle: "wall time per fit",
+            subtitle: "wall time per attempt",
             unit: Unit::Ms,
-            cell_label: "fits, one per object",
+            cell_label: "attempts, one per object",
             empyrean_notes: vec![
                 "plain fit: the orbit-determination row with no uncertainty method, the same fit and time on every method row"
+                    .to_string(),
+                "every attempt is timed, a fit that did not converge included: it cost time too"
                     .to_string(),
             ],
             floor: None,
@@ -970,11 +972,13 @@ pub fn od_rms_card(results: &[ValidationResult], pops: &BTreeMap<String, String>
             let f = spec.od_rms?;
             // GRSS and kete write a post-fit RMS for a fit that ended without converging too: the
             // table counts only the fits the tool itself reports as converged, and lists the
-            // others under the reason the orbit-determination card gives. find_orb and OrbFit
-            // write an RMS only for a fit that produced a result, and are read as they are.
+            // others under the reason the orbit-determination card gives. find_orb writes an RMS
+            // for its placeholder orbit when it is under its coverage floor, which is not a fit;
+            // OrbFit writes an RMS only for a fit that produced a result, and is read as it is.
             let converged: Option<fn(&ValidationResult) -> bool> = match spec.slug {
-                "grss" => Some(|r| r.grss_converged == Some(true)),
-                "kete" => Some(|r| r.kete_od_converged == Some(true)),
+                "grss" => Some(|r| r.grss_is_a_fit()),
+                "kete" => Some(|r| r.kete_is_a_fit()),
+                "findorb" => Some(|r| r.findorb_is_a_fit()),
                 _ => None,
             };
             // A tool that wrote no RMS at all was not run on this data and has no row.
@@ -1089,6 +1093,14 @@ fn not_run_reason(tool: &str, object: &str, row: Option<&ValidationResult>) -> S
     let Some(r) = row else {
         return "no orbit-determination row".to_string();
     };
+    // layup's error is its reason, named by its exception: read before the comparison's note,
+    // which `category` would cut to the run's name.
+    if tool == "layup"
+        && r.layup_error.is_some()
+        && let Some(why) = layup_category(r)
+    {
+        return why;
+    }
     // A fit that was written and not compared says why on its own row.
     if let Some(f) = r.fit_vs_jpl.as_ref().and_then(|m| m.get(tool))
         && f.offset_km.is_none()
@@ -1115,15 +1127,25 @@ fn not_run_reason(tool: &str, object: &str, row: Option<&ValidationResult>) -> S
     {
         return crate::jpl_fit::grss_failure(r.grss_error_kind.as_deref(), e).category;
     }
+    // kete's exception keeps its message (`fit failed: ValueError: ...`), as GRSS's does.
+    if tool == "kete"
+        && let Some(e) = &r.kete_od_error
+    {
+        return crate::jpl_fit::kete_failure_category(e);
+    }
+    // layup's own reason: the error it wrote, else its flag by name and meaning, the same text
+    // the convergence grid gives. The meaning is the reason, so it is kept whole.
+    if tool == "layup"
+        && let Some(why) = layup_category(r)
+    {
+        return why;
+    }
     let own = match tool {
-        "findorb" => r.findorb_error.clone(),
+        "findorb" => r.findorb_no_fit_reason(),
         "orbfit" => r.orbfit_error.clone(),
         // A fit that ran and ended without converging says so on the row's flag.
         "grss" => (r.grss_converged == Some(false)).then(|| "did not converge".to_string()),
-        "kete" => r.kete_od_error.clone().or_else(|| {
-            (r.kete_od_converged == Some(false)).then(|| "did not converge".to_string())
-        }),
-        "layup" => r.layup_error.clone(),
+        "kete" => (r.kete_od_converged == Some(false)).then(|| "did not converge".to_string()),
         _ => None,
     };
     if let Some(e) = own.or_else(|| r.unsupported_by(tool).map(str::to_string)) {
@@ -1132,12 +1154,29 @@ fn not_run_reason(tool: &str, object: &str, row: Option<&ValidationResult>) -> S
     "no converged fit written".to_string()
 }
 
+/// layup's reason for an arc with no scored fit, as a category: its error (the exception line
+/// of a failed orbitfit run, with the run's name) or its flag, name and meaning. `None` when the
+/// row records neither, or its flag says a fit of the whole arc.
+fn layup_category(r: &ValidationResult) -> Option<String> {
+    // The same exception text the grid's hover gives, so the two never differ.
+    if let Some(shown) = r.layup_error_shown() {
+        return Some(crate::jpl_fit::shorten_at_word(&shown, 160));
+    }
+    if r.layup_flag.is_some() && !r.layup_chi2_is_a_fit() {
+        return Some(crate::jpl_fit::shorten_at_word(
+            &super::layup_flag_text(r),
+            160,
+        ));
+    }
+    None
+}
+
 /// The category of a reason: up to the first colon or bracket, so reasons that
-/// differ only in their numbers group together.
+/// differ only in their numbers group together; shortened only at a word boundary.
 fn category(reason: &str) -> String {
     let line = reason.lines().next().unwrap_or("");
     let cut = line.find([':', '(']).unwrap_or(line.len());
-    line[..cut].trim().chars().take(70).collect()
+    crate::jpl_fit::shorten_at_word(line[..cut].trim(), 70)
 }
 
 pub(super) fn od_card(
@@ -2883,7 +2922,7 @@ mod tests {
         let tool = |slug: &str| card.tools.iter().find(|t| t.slug == slug).unwrap();
         assert_eq!(tool("grss").objects, 2, "A and C converged");
         assert_eq!(tool("kete").objects, 3, "A, C and D converged");
-        // find_orb and OrbFit write an RMS only for a fit that produced one: read as they are.
+        // find_orb (rows with no coverage record) and OrbFit are read as they are.
         assert_eq!(tool("findorb").objects, 4);
         assert_eq!(tool("orbfit").objects, 4);
         let why = |slug: &str| {
@@ -2905,6 +2944,31 @@ mod tests {
             vec![("did not converge".to_string(), vec!["B".to_string()])]
         );
         assert!(why("findorb").is_empty() && why("orbfit").is_empty());
+    }
+
+    /// find_orb's post-fit RMS row counts only the fits over its coverage floor and lists the
+    /// placeholder-orbit results by name under one reason. Mutation: drop the `findorb`
+    /// gate in `od_rms_card` and the two under-floor objects are cells again.
+    #[test]
+    fn the_rms_table_does_not_count_a_find_orb_placeholder_orbit_as_a_fit() {
+        let mut rows = Vec::new();
+        for (obj, used, rejected) in [("A", 100, 3), ("B", 2, 881), ("C", 90, 0), ("D", 10, 90)] {
+            let mut e = row("rust", "orbit_determination", obj, "NEO", 0.0, None);
+            e.od_rms_combined_arcsec = Some(0.5);
+            let mut c = row("core", "orbit_determination", obj, "NEO", 0.0, None);
+            c.findorb_rms_residual = Some(0.012);
+            c.findorb_n_obs_used = Some(used);
+            c.findorb_n_obs_rejected = Some(rejected);
+            rows.extend([e, c]);
+        }
+        let card = od_rms_card(&rows, &pops(&rows));
+        let fo = card.tools.iter().find(|t| t.slug == "findorb").unwrap();
+        assert_eq!(fo.objects, 2, "A and C are fits; B and D are placeholders");
+        assert_eq!(fo.not_run_why.len(), 1, "one reason groups both objects");
+        let g = &fo.not_run_why[0];
+        // The whole category, short enough that `category` never cuts it.
+        assert_eq!(g.population, "placeholder orbit");
+        assert_eq!(g.objects, vec!["B".to_string(), "D".to_string()]);
     }
 
     /// GRSS arcs with no start list as `no start: A, B, ...`, the way OrbFit's do, never as
@@ -3037,5 +3101,123 @@ mod tests {
         assert_eq!(Unit::Sigma.fmt(12.9069), "12.9\u{3c3}");
         assert_eq!(sig3(999.6), "1000");
         assert_eq!(sig3(0.0), "0");
+    }
+
+    /// layup's arc with no fit is named by its flag, name and meaning (the text the grid gives),
+    /// or by the exception line of its error; the generic fallback is only for a row that records
+    /// neither. Mutation: drop the `layup` branch before `own` and all three asserts see "no
+    /// converged fit written".
+    #[test]
+    fn a_layup_arc_with_no_fit_is_named_by_its_flag_or_its_error() {
+        let mut r = row("core", "orbit_determination", "X", "NEO", 0.0, None);
+        assert_eq!(
+            not_run_reason("layup", "X", Some(&r)),
+            "no converged fit written"
+        );
+        r.layup_flag = Some(4);
+        r.layup_flag_name = Some("FLAG_BUILDUP_FAILED".to_string());
+        r.layup_flag_meaning =
+            Some("primary interval converged; the incremental build-up did not".to_string());
+        assert_eq!(
+            not_run_reason("layup", "X", Some(&r)),
+            "layup flag 4, FLAG_BUILDUP_FAILED: primary interval converged; the incremental \
+             build-up did not"
+        );
+        r.layup_error = Some(
+            "orbitfit exit 1:   File \"x.py\", line 633 | raise ValueError(\"At least\") | \
+             ValueError: At least one object has more rows than the max allowed."
+                .to_string(),
+        );
+        assert_eq!(
+            not_run_reason("layup", "X", Some(&r)),
+            "orbitfit exit 1: ValueError: At least one object has more rows than the max allowed."
+        );
+        // The merge stores the comparison's refusal on the row; the exception is still named.
+        // Mutation: move the layup-error branch below the `fit_vs_jpl` note and this reads
+        // "orbitfit exit 1".
+        // The note `tool_fit` refuses an errored layup row with (proved in jpl_fit's tests).
+        let note = r.layup_error_shown().unwrap();
+        r.fit_vs_jpl = Some(
+            [(
+                "layup".to_string(),
+                crate::schema::FitVsJpl {
+                    epoch_mjd_tdb: 60_000.0,
+                    fit_epoch_mjd_tdb: 60_000.0,
+                    offset_km: None,
+                    k: 6,
+                    sigma_jpl: None,
+                    sigma_combined: None,
+                    position_only: false,
+                    treatment: String::new(),
+                    empyrean_offset_km: None,
+                    jpl_nongrav: false,
+                    note: Some(note),
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        assert_eq!(
+            not_run_reason("layup", "X", Some(&r)),
+            "orbitfit exit 1: ValueError: At least one object has more rows than the max allowed."
+        );
+    }
+
+    /// kete's exception keeps its message in the card's category, and no category ends mid-word.
+    /// Mutation: restore the first-colon cut and the kete category is "ValueError".
+    #[test]
+    fn a_kete_failure_keeps_its_message_and_no_category_ends_mid_word() {
+        let mut r = row("core", "orbit_determination", "2014 AA", "NEO", 0.0, None);
+        r.kete_od_error = Some(
+            "ValueError: The observations do not constrain the fit parameters [\"p\", \"f\"]; \
+             fix them or add observations."
+                .to_string(),
+        );
+        let c = not_run_reason("kete", "2014 AA", Some(&r));
+        assert!(
+            c.starts_with("fit failed: ValueError: The observations do not constrain the"),
+            "{c}"
+        );
+        // A long reason with no colon is cut at a word and ends with an ellipsis.
+        let long = "the quick brown fox jumps over the lazy dog and keeps on running past the \
+                    river bank until nightfall";
+        let cat = category(long);
+        assert!(cat.ends_with('\u{2026}'), "{cat}");
+        let kept = cat.trim_end_matches('\u{2026}');
+        assert!(
+            long.starts_with(kept) && long[kept.len()..].starts_with(' '),
+            "{cat}"
+        );
+    }
+
+    /// The timing card counts attempts, and says so: a find_orb arc with no fit still carries its
+    /// time, and the label, subtitle and the disclosure all say attempts (find_orb 49 against 45
+    /// fits, layup 43 against 19 on run 7). Mutation: restore "fits, one per object" and the
+    /// label assert fails.
+    #[test]
+    fn the_timing_card_says_attempts_and_keeps_the_time_of_a_failed_one() {
+        let mut rows = Vec::new();
+        for (obj, ms, failed) in [("A", 10.0, false), ("B", 30.0, true)] {
+            let mut e = row("rust", "orbit_determination", obj, "NEO", 0.0, None);
+            e.emp_time_ms = Some(5.0);
+            let mut c = row("core", "orbit_determination", obj, "NEO", 0.0, None);
+            c.findorb_time_ms = Some(ms);
+            if failed {
+                c.findorb_error = Some("find_orb produced no solution".to_string());
+            }
+            rows.extend([e, c]);
+        }
+        let card = od_timing_card(&rows, &pops(&rows));
+        assert_eq!(card.cell_label, "attempts, one per object");
+        assert_eq!(card.subtitle, "wall time per attempt");
+        let fo = card.tools.iter().find(|t| t.slug == "findorb").unwrap();
+        assert_eq!(fo.cells, 2, "the failed attempt's time is a cell too");
+        assert!(
+            card.empyrean_notes
+                .iter()
+                .any(|n| n.contains("fit that did not converge included")),
+            "{:?}",
+            card.empyrean_notes
+        );
     }
 }

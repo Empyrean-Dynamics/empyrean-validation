@@ -4238,6 +4238,15 @@ fn report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
         );
         all.extend(rows);
     }
+    // find_orb's propagations and ephemerides of its placeholder orbits are not a fit's: clear
+    // them once, here, so no grid, card or client table reads them.
+    let n_withheld =
+        empyrean_validation::schema::withhold_findorb_placeholder_propagations(&mut all);
+    if n_withheld > 0 {
+        eprintln!(
+            "{n_withheld} find_orb propagation and ephemeris rows of placeholder orbits are not compared"
+        );
+    }
     // Every card reads the reference channel's rows; without them the report would render cards
     // with no tools. Refuse by name.
     if !all.iter().any(|r| r.channel == "core") {
@@ -5381,6 +5390,7 @@ fn floor_outcome(ch: &serde_json::Value, channel: &str, f: &RowFloor, strict: bo
     }
     let mut out = Vec::new();
     let excused = apply_floor_exceptions(entry, channel, tt, &mut out);
+    let mut notes = excused.notes;
     // `n_rows` predates nothing — it was added with the scoped floors. Treat a
     // summary that lacks it as a hard error rather than skipping the check: a
     // stale summary silently passing a floor is the defect, not the fix.
@@ -5411,6 +5421,16 @@ fn floor_outcome(ch: &serde_json::Value, channel: &str, f: &RowFloor, strict: bo
     // explains the convergence shortage and reporting both says the same thing
     // twice — worse, it would claim the pass ran when it may not have.
     if rows_ok {
+        // A flagged fit (the core runner's acceptance verdict on a listed ref) counts as a fit,
+        // and is named here so a run of flagged fits never passes unseen.
+        if let Some(k) = entry["n_flagged"].as_u64().filter(|&k| k > 0) {
+            notes.push(format!(
+                "ci-check: {channel}: NOTE {k} of the {} converged {tt} fits are flagged: the \
+                 engine's acceptance check did not pass them; they count as fits (CONTRACT.md, \
+                 core runner refs)",
+                entry["n_converged"].as_u64().unwrap_or(0)
+            ));
+        }
         match entry["n_converged"].as_u64() {
             Some(n) if n + excused.count >= floor => {}
             Some(n) => out.push(format!(
@@ -5438,7 +5458,7 @@ fn floor_outcome(ch: &serde_json::Value, channel: &str, f: &RowFloor, strict: bo
     }
     GateOutcome {
         failures: out,
-        notes: excused.notes,
+        notes,
     }
 }
 
@@ -6345,6 +6365,38 @@ mod tests {
         let mut rows: Vec<(&str, bool, &str)> = FIVE.to_vec();
         rows.push(("Apophis", apophis.0, apophis.1));
         rust_radar(&rows)
+    }
+
+    /// Flagged core fits count toward the convergence floor and are named in a NOTE; a channel
+    /// with none prints no NOTE. Mutation: drop the NOTE and the first assert on notes fails.
+    #[test]
+    fn flagged_core_fits_pass_the_floor_and_are_named() {
+        let core = |flagged: u64| {
+            serde_json::json!({
+                "channel": "core",
+                "by_test_type": {
+                    "orbit_determination": {
+                        "n_rows": 354, "n_converged": 200, "n_flagged": flagged,
+                        "n_compared": 354, "fit_rows": [],
+                    }
+                },
+            })
+        };
+        let floors = parse_min_rows(&strict(&["core:orbit_determination=50"])).expect("parses");
+        let path = std::path::Path::new("results/validation_summary.json");
+        let o = ci_check_outcome(&[core(40)], &[], &floors, path);
+        assert!(o.failures.is_empty(), "{:?}", o.failures);
+        assert_eq!(
+            o.notes,
+            vec![
+                "ci-check: core: NOTE 40 of the 200 converged orbit_determination fits are \
+                 flagged: the engine's acceptance check did not pass them; they count as fits \
+                 (CONTRACT.md, core runner refs)"
+                    .to_string()
+            ]
+        );
+        let o = ci_check_outcome(&[core(0)], &[], &floors, path);
+        assert!(o.failures.is_empty() && o.notes.is_empty(), "{:?}", o.notes);
     }
 
     /// The Apophis fit unconverged on the rc1 engine is excused by name: the

@@ -667,10 +667,17 @@ fn known_exceptions(
         if failed.is_empty() {
             continue;
         }
+        // Named by layup's own flag; an arc with no flag is named by the reason layup gave
+        // (its error), whole.
         let mut by_flag: BTreeMap<&str, usize> = BTreeMap::new();
         for c in &failed {
             *by_flag
-                .entry(c.flag.as_deref().unwrap_or("no flag recorded"))
+                .entry(
+                    c.flag
+                        .as_deref()
+                        .or(c.reason.as_deref())
+                        .unwrap_or("no flag or error recorded"),
+                )
                 .or_default() += 1;
         }
         chips.push(ExceptionChip {
@@ -1548,7 +1555,10 @@ mod tests {
     ) -> String {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("report.html");
-        generate_report(rows, cmps, &out, None, None, &[], &[], archive_timestamp).unwrap();
+        // As the `report` command loads them: a placeholder orbit's find_orb offsets cleared.
+        let mut rows = rows.to_vec();
+        crate::schema::withhold_findorb_placeholder_propagations(&mut rows);
+        generate_report(&rows, cmps, &out, None, None, &[], &[], archive_timestamp).unwrap();
         std::fs::read_to_string(&out).unwrap()
     }
 
@@ -2680,7 +2690,7 @@ mod tests {
         let mut r = ValidationResult::empty();
         r.notes = format!("could not read {real}");
         r.object = "X".to_string();
-        let ds = project_dataset_json(&[r]).unwrap();
+        let ds = project_dataset_json(&[r], false).unwrap();
         assert!(!ds.contains("/home/runner"), "{ds}");
         assert!(ds.contains("could not read …/empyrean-validation/runners/"));
     }
@@ -2702,5 +2712,31 @@ mod tests {
             );
         }
         assert!(html.contains("no fixture at …/fixtures/psv/Vesta.psv"));
+    }
+
+    /// A layup arc with no flag is named by the error layup wrote, whole, never by "no flag
+    /// recorded". Mutation: restore `unwrap_or("no flag recorded")` and the detail names no error.
+    #[test]
+    fn a_layup_arc_with_an_error_and_no_flag_is_named_by_its_error() {
+        let (mut rows, cmps) = fixture();
+        for r in rows.iter_mut().filter(|r| {
+            r.channel == "core" && r.test_type == "orbit_determination" && r.object == "Eros"
+        }) {
+            r.layup_flag = None;
+            r.layup_flag_name = None;
+            r.layup_error = Some("orbitfit exit 1: ValueError: too many rows".to_string());
+        }
+        let d = summary_for(&rows, &cmps);
+        let layup = d
+            .exceptions
+            .iter()
+            .find(|c| c.kind == ExceptionKind::LayupNotConverged)
+            .unwrap();
+        let detail = layup.detail.join(" | ");
+        assert!(
+            detail.contains("orbitfit exit 1: ValueError: too many rows 1")
+                && !detail.contains("no flag recorded"),
+            "{detail}"
+        );
     }
 }

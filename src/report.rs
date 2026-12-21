@@ -709,6 +709,9 @@ struct TestTypeRollup {
     /// Non-OD test types leave it equal to `n_rows`, they carry no
     /// convergence concept.
     n_converged: usize,
+    /// Of `n_converged`, the core fits the runner flagged ([`core_flagged_fit`]): counted as
+    /// fits, and named by `ci-check` so a run of flagged fits never passes unseen.
+    n_flagged: usize,
     n_compared: usize,
     n_bit_identical: usize,
     /// Of this test type's compared pairs, how many were an identical refusal
@@ -817,6 +820,10 @@ fn od_delivery(r: &ValidationResult) -> Delivery {
     }
     // Core channel: no delivery fields, so read the convergence flag. `None`
     // means the row has no fit (propagation / ephemeris).
+    // A core row the runner flagged delivers its fit: the verdict is not a refusal.
+    if core_flagged_fit(r, core_gate()) {
+        return Delivery::Delivered;
+    }
     match r.od_converged {
         Some(true) => Delivery::Delivered,
         Some(false) => Delivery::NotDelivered,
@@ -993,6 +1000,47 @@ fn core_runner_records_acceptance_verdict(reference_ref: &str) -> bool {
     CORE_ACCEPTANCE_VERDICT_REFS.contains(&reference_ref)
 }
 
+/// Whether the core runner this report is built from records the acceptance verdict in
+/// `od_converged`: [`core_runner_records_acceptance_verdict`] on the compiled-in ref. The gate
+/// every reader of the core channel's convergence reads, the client-side tables included.
+fn core_gate() -> bool {
+    core_runner_records_acceptance_verdict(REFERENCE_CORE_REF)
+}
+
+/// A core row the runner flagged: its `od_converged` is the engine's acceptance verdict (false)
+/// on a core version that records the verdict there, and the row delivers a position, so the fit
+/// is complete and counts as a fit. The ONE rule behind the grid's flag, the client-side outcome
+/// table, the delivery tallies and every count of core fits.
+fn core_flagged_fit(r: &ValidationResult, core_records_verdict: bool) -> bool {
+    core_records_verdict
+        && r.channel == "core"
+        && r.od_converged == Some(false)
+        && r.emp_pos_au.is_some()
+}
+
+/// Whether a core OD row is a fit: converged, or flagged by the acceptance verdict.
+fn core_od_is_fit(r: &ValidationResult, core_records_verdict: bool) -> bool {
+    r.od_converged == Some(true) || core_flagged_fit(r, core_records_verdict)
+}
+
+/// The reason a core OD row the engine refused reads "not delivered": on a core version that
+/// records the acceptance verdict in `od_converged`, an OD row with `od_converged` false and no
+/// delivered position is a refusal (the uncertainty methods the engine declines on a fit), not a
+/// fit that failed to converge. The reason is the runner's own appended text, or says the runner
+/// recorded none. `None` for every other row. The ONE rule behind the client-side outcome table
+/// (via the dataset sidecar) and the delivery tallies ([`od_delivery`] reads the same rows as
+/// not delivered).
+fn core_not_delivered_reason(r: &ValidationResult, core_records_verdict: bool) -> Option<String> {
+    (core_records_verdict
+        && r.channel == "core"
+        && r.test_type.starts_with("orbit_determination")
+        && r.od_converged == Some(false)
+        && r.emp_pos_au.is_none())
+    .then(|| {
+        runner_appended_text(r).unwrap_or_else(|| "the core runner recorded no reason".to_string())
+    })
+}
+
 /// The text a runner appended to a row's `notes` after the object's catalog
 /// note: its outcome, if any. Every row's `notes` begins with the catalog's
 /// description of the object, which is never a reason. The catalog note is
@@ -1133,13 +1181,18 @@ fn rollup_channels(results: &[ValidationResult]) -> Vec<ChannelRollup> {
         // converged so their rollup reads n_converged == n_rows and a
         // floor on them behaves exactly as before.
         let mut by_tt_converged: BTreeMap<String, usize> = BTreeMap::new();
+        let mut by_tt_flagged: BTreeMap<String, usize> = BTreeMap::new();
         let mut by_tt_fit_rows: BTreeMap<String, Vec<FitRow>> = BTreeMap::new();
 
         let mut channel_keys: HashSet<RowKey> = HashSet::new();
         for r in rows {
             *by_tt_rows.entry(r.test_type.clone()).or_default() += 1;
-            if r.od_converged.unwrap_or(true) {
+            let flagged = core_flagged_fit(r, core_gate());
+            if r.od_converged.unwrap_or(true) || flagged {
                 *by_tt_converged.entry(r.test_type.clone()).or_default() += 1;
+            }
+            if flagged {
+                *by_tt_flagged.entry(r.test_type.clone()).or_default() += 1;
             }
             if FLOOR_EXCEPTIONS
                 .iter()
@@ -1399,6 +1452,7 @@ fn rollup_channels(results: &[ValidationResult]) -> Vec<ChannelRollup> {
                 TestTypeRollup {
                     n_rows: by_tt_rows.get(tt).copied().unwrap_or(0),
                     n_converged: by_tt_converged.get(tt).copied().unwrap_or(0),
+                    n_flagged: by_tt_flagged.get(tt).copied().unwrap_or(0),
                     n_compared: n_compared_tt,
                     n_bit_identical,
                     n_refused_identically: by_tt_refused_identically.get(tt).copied().unwrap_or(0),
@@ -1624,6 +1678,7 @@ fn write_summary(
                         serde_json::json!({
                             "n_rows": x.n_rows,
                             "n_converged": x.n_converged,
+                            "n_flagged": x.n_flagged,
                             "n_compared": x.n_compared,
                             "n_bit_identical": x.n_bit_identical,
                             "n_refused_identically": x.n_refused_identically,
@@ -1902,8 +1957,7 @@ fn od_tool_present(key: &str, results: &[ValidationResult]) -> bool {
     results.iter().any(|r| r.unsupported_by(key).is_some())
         || results.iter().any(|r| match key {
             "findorb" => {
-                r.findorb_rms_residual.is_some()
-                    || r.findorb_n_obs_used.is_some()
+                r.findorb_attempted()
                     || r.findorb_vs_horizons_km.is_some()
                     || r.findorb_d_ra_arcsec.is_some()
                     || r.findorb_time_ms.is_some()
@@ -2192,6 +2246,10 @@ struct GridMarks<'a> {
     model_gap: &'a BTreeSet<&'a str>,
     /// Impactor objects: their forward horizons do not exist (arc ends).
     impactors: &'a BTreeSet<&'a str>,
+    /// `(object, dt) -> reason` for the cells of find_orb's placeholder orbits, whose values
+    /// are withheld ([`crate::schema::withhold_findorb_placeholder_propagations`]): the
+    /// panels that have find_orb on a side hatch them as not compared and give the reason.
+    findorb_withheld: &'a HashMap<(String, i64), String>,
 }
 
 /// Median of a slice of finite values (upper median for even counts, matching
@@ -2517,6 +2575,9 @@ struct GridTable<'a> {
     /// `(object, dt) -> reason` for the cells the panel's external tool named
     /// unsupported (from [`unsupported_cells`]); the hatched cell carries it.
     unsupported: Option<&'a HashMap<(String, i64), String>>,
+    /// `(object, dt) -> reason` for cells whose value is withheld (see
+    /// [`GridMarks::findorb_withheld`]); `None` on a panel that has no such cells.
+    withheld: Option<&'a HashMap<(String, i64), String>>,
 }
 
 /// Every external tool's named unsupported cells on one test type:
@@ -2606,6 +2667,16 @@ fn render_grid_table(t: &GridTable, block_order: &[(&str, Vec<&str>)]) -> String
                     continue;
                 }
                 let v = t.vals.get(&(obj.to_string(), dt)).copied();
+                if v.is_none()
+                    && let Some(why) = t.withheld.and_then(|m| m.get(&(obj.to_string(), dt)))
+                {
+                    let t0 = if dt == 0 { " gt0" } else { "" };
+                    h.push_str(&format!(
+                        "<td class=\"gc hatch gu{t0}\" title=\"{HATCH_NOT_COMPARED}: {}\"></td>",
+                        attr_escape(why)
+                    ));
+                    continue;
+                }
                 if let Some(x) = v
                     && x.is_finite()
                 {
@@ -2801,6 +2872,8 @@ fn render_agreement_grid(
                 } else {
                     tool_slug
                 }),
+                withheld: (tool_slug == "findorb" || ref_slug == "findorb")
+                    .then_some(marks.findorb_withheld),
             },
             &block_order,
         ));
@@ -3286,14 +3359,27 @@ fn render_prop_like_grid(
     tools: Vec<GridTool>,
 ) -> String {
     let (objects, dts, model_gap, impactors) = prop_like_axes(results);
-    let marks = GridMarks {
-        model_gap: &model_gap,
-        impactors: &impactors,
-    };
     let test_type = if axis == GridAxis::EphMas {
         "ephemeris"
     } else {
         "propagation"
+    };
+    // find_orb's placeholder orbits: every (object, dt) cell of their objects is withheld.
+    let placeholders = crate::schema::findorb_placeholder_objects(results);
+    let findorb_withheld: HashMap<(String, i64), String> = results
+        .iter()
+        .filter(|r| r.channel == "core" && r.test_type == test_type)
+        .filter_map(|r| {
+            Some((
+                (r.object.clone(), r.dt_days as i64),
+                placeholders.get(&r.object)?.clone(),
+            ))
+        })
+        .collect();
+    let marks = GridMarks {
+        model_gap: &model_gap,
+        impactors: &impactors,
+        findorb_withheld: &findorb_withheld,
     };
     let unsupported = unsupported_cells(results, test_type);
     render_agreement_grid(id, axis, &objects, &dts, &tools, &marks, &unsupported)
@@ -3358,7 +3444,7 @@ fn od_sigma_bin(s: f64) -> u8 {
 /// shape carries the convergence state; the fill carries the closeness to the
 /// selected reference. `nocov_title` is the hover for the converged-but-no-fill
 /// case, which differs by tool (empyrean's sidecar simply carries no record;
-/// find_orb publishes no covariance at all).
+/// no closeness metric against JPL in this run).
 fn od_state_cell(
     converged: Option<bool>,
     sigma: Option<f64>,
@@ -3429,7 +3515,7 @@ struct OdArcCell {
     /// `layup_flag_name`), for a fit that did not converge.
     flag: Option<String>,
     /// The fit fell under find_orb's observation-coverage floor
-    /// ([`findorb_under_coverage_floor`]): a placeholder orbit, not a fit.
+    /// ([`ValidationResult::findorb_under_coverage_floor`]): a placeholder orbit, not a fit.
     under_coverage_floor: bool,
 }
 
@@ -3539,26 +3625,6 @@ fn od_counts_text(c: OdCounts) -> String {
     t
 }
 
-/// One external tool's fit per object, read from the reference channel's rows
-/// (`rows_by_obj`: the optical rows, or the radar rows) under the tool's own
-/// convergence rule. A row the tool was handed is one it fit or failed to; an
-/// object whose attempted rows disagree is returned by name in the second
-/// element and left out of the map, never picked between.
-/// The first clause of a tool's reason: one short sentence for a hover.
-fn short_reason(reason: &str) -> String {
-    let mut t = reason
-        .split("; ")
-        .next()
-        .unwrap_or(reason)
-        .trim()
-        .to_string();
-    // A cut inside a parenthesis closes it.
-    if t.matches('(').count() > t.matches(')').count() {
-        t.push(')');
-    }
-    t
-}
-
 /// What `external_od_arcs` read: the fits, the objects whose rows disagree, and
 /// the tool's own reason for each object it has no fit for.
 struct ExternalArcs<'a> {
@@ -3567,6 +3633,11 @@ struct ExternalArcs<'a> {
     absent: HashMap<&'a str, String>,
 }
 
+/// One external tool's fit per object, read from the reference channel's rows
+/// (`rows_by_obj`: the optical rows, or the radar rows) under the tool's own
+/// convergence rule. A row the tool was handed is one it fit or failed to; an
+/// object whose attempted rows disagree is returned by name in `conflicts` and
+/// left out of the map, never picked between. A tool's reason is shown whole.
 fn external_od_arcs<'a>(
     spec: &crate::tool_registry::ToolSpec,
     rows_by_obj: &BTreeMap<&'a str, Vec<&'a ValidationResult>>,
@@ -3589,7 +3660,7 @@ fn external_od_arcs<'a>(
                 match fitter_convergence_cell(spec.slug, spec.label, Some(r)) {
                     ConvergenceCell::NotAttempted { reason }
                     | ConvergenceCell::Unsupported { reason } => {
-                        absent.insert(obj, short_reason(&reason));
+                        absent.insert(obj, reason.trim().to_string());
                     }
                     _ => {}
                 }
@@ -3603,7 +3674,7 @@ fn external_od_arcs<'a>(
         let (converged, reason) = match fitter_convergence_cell(spec.slug, spec.label, Some(r)) {
             c if c.is_fit() => (Some(true), None),
             ConvergenceCell::NotConverged { reason } => {
-                (Some(false), reason.map(|t| short_reason(&t)))
+                (Some(false), reason.map(|t| t.trim().to_string()))
             }
             _ => (Some(false), None),
         };
@@ -3619,7 +3690,7 @@ fn external_od_arcs<'a>(
                 flag: (spec.slug == "layup" && converged == Some(false))
                     .then(|| r.layup_flag_name.clone())
                     .flatten(),
-                under_coverage_floor: spec.slug == "findorb" && findorb_under_coverage_floor(r),
+                under_coverage_floor: spec.slug == "findorb" && r.findorb_under_coverage_floor(),
             },
         );
     }
@@ -3627,6 +3698,48 @@ fn external_od_arcs<'a>(
         arcs,
         conflicts,
         absent,
+    }
+}
+
+/// A diagnostic value for the hover of a no-fit arc: three significant figures,
+/// scientific notation from 1e6 up (a last iterate can be astronomically large).
+fn no_fit_value_text(x: f64) -> String {
+    if x.abs() >= 1e6 {
+        format!("{x:.2e}")
+    } else if x == 0.0 {
+        "0".to_string()
+    } else {
+        let decimals = (2 - x.abs().log10().floor() as i32).max(0) as usize;
+        format!("{x:.decimals$}")
+    }
+}
+
+/// One diagnostic cell (`χ²ᵣ` or `σ_eq`) of an arcs table. The cell shows a value only for
+/// an arc the row marks fit. A no-fit arc that still carries a value (the last iterate of a
+/// fit that did not converge) shows "—" with the value in the hover; a no-fit arc without
+/// one stays a plain "—". `fixed` is the value as a fit shows it.
+fn od_diag_cell(
+    c: &OdArcCell,
+    value: Option<f64>,
+    name: &str,
+    fixed: impl Fn(f64) -> String,
+    extra_attr: &str,
+) -> String {
+    let finite = value.filter(|v| v.is_finite());
+    match (c.converged, finite) {
+        (Some(false), Some(v)) => {
+            let why = if c.under_coverage_floor {
+                "placeholder-orbit fallback below the coverage floor"
+            } else {
+                "did not converge"
+            };
+            format!(
+                "<td class=\"od-d\" title=\"no fit: {why}; last-iterate {name} {}\">—</td>",
+                no_fit_value_text(v)
+            )
+        }
+        (_, Some(v)) => format!("<td class=\"od-d\"{extra_attr}>{}</td>", fixed(v)),
+        (_, None) => format!("<td class=\"od-d\"{extra_attr}>—</td>"),
     }
 }
 
@@ -3768,9 +3881,9 @@ fn od_panel_table(
                         "<td class=\"oc hatch\" title=\"{state_title}\"><span class=\"ocg\">{glyph}</span></td>"
                     ));
                     let nobs = c.n_obs.map(|n| n.to_string()).unwrap_or_else(|| "—".into());
-                    let chi2 = fmt_num(c.chi2);
+                    let chi2 = od_diag_cell(c, c.chi2, "χ²ᵣ", |v| fmt_num(Some(v)), "");
                     h.push_str(&format!(
-                        "<td class=\"od-d\">{nobs}</td><td class=\"od-d\">{chi2}</td><td class=\"od-d hatch\" title=\"{sigma_title}\"></td></tr>"
+                        "<td class=\"od-d\">{nobs}</td>{chi2}<td class=\"od-d hatch\" title=\"{sigma_title}\"></td></tr>"
                     ));
                 }
                 Some(c) => {
@@ -3782,21 +3895,17 @@ fn od_panel_table(
                         c.reason.as_deref(),
                     ));
                     let nobs = c.n_obs.map(|n| n.to_string()).unwrap_or_else(|| "—".into());
-                    let chi2 = fmt_num(c.chi2);
+                    let chi2 = od_diag_cell(c, c.chi2, "χ²ᵣ", |v| fmt_num(Some(v)), "");
                     // S8 item 1: one null token (—) for "no σ_eq"; when a record
                     // exists but the metric is undefined, the reason rides the hover.
-                    let (seq, seq_attr) = match (c.sigma, c.has_record) {
-                        (Some(s), _) => (format!("{s:.2}"), String::new()),
-                        (None, true) => (
-                            "—".to_string(),
+                    let seq_attr = match (c.sigma, c.has_record) {
+                        (None, true) => {
                             " title=\"σ_eq not determined, Σ_ref not positive-definite at the common epoch\""
-                                .to_string(),
-                        ),
-                        (None, false) => ("—".to_string(), String::new()),
+                        }
+                        _ => "",
                     };
-                    h.push_str(&format!(
-                        "<td class=\"od-d\">{nobs}</td><td class=\"od-d\">{chi2}</td><td class=\"od-d\"{seq_attr}>{seq}</td></tr>"
-                    ));
+                    let seq = od_diag_cell(c, c.sigma, "σ_eq", |v| format!("{v:.2}"), seq_attr);
+                    h.push_str(&format!("<td class=\"od-d\">{nobs}</td>{chi2}{seq}</tr>"));
                 }
                 None => {
                     // This tool ran no optical fit for this object.
@@ -3824,9 +3933,9 @@ fn od_panel_table(
                             c.reason.as_deref(),
                         ));
                         let rnobs = c.n_obs.map(|n| n.to_string()).unwrap_or_else(|| "—".into());
-                        let rchi2 = fmt_num(c.chi2);
+                        let rchi2 = od_diag_cell(c, c.chi2, "χ²ᵣ", |v| fmt_num(Some(v)), "");
                         h.push_str(&format!(
-                            "<td class=\"od-d\">{rnobs}</td><td class=\"od-d\">{rchi2}</td><td class=\"od-d hatch\" title=\"the radar comparison record is not generated yet\"></td></tr>"
+                            "<td class=\"od-d\">{rnobs}</td>{rchi2}<td class=\"od-d hatch\" title=\"the radar comparison record is not generated yet\"></td></tr>"
                         ));
                     }
                     None => {
@@ -4160,8 +4269,8 @@ fn od_panel_set<'a>(
     // that tool's own convergence rule (`fitter_convergence_cell`, the rule the
     // Part 2 matrix uses), for the optical arc and the radar arc alike, so a tool
     // is neither charged for an arc it was never handed nor credited with a fit
-    // it did not make. find_orb publishes no covariance and carries no closeness
-    // fill; the other tools' closeness note is the same, per tool.
+    // it did not make. No external tool carries a closeness fill; the closeness note
+    // is the same, per tool.
     for spec in od_fit_tools(results) {
         let ExternalArcs {
             arcs: optical,
@@ -4179,23 +4288,15 @@ fn od_panel_set<'a>(
                 .map(|o| format!("{o} (+ radar)")),
         );
         let counts = od_panel_counts(&optical, &radar, &block_order, &radar_objs);
-        let no_cov = if spec.slug == "findorb" {
-            "find_orb publishes no covariance, so no closeness metric in this run".to_string()
-        } else {
-            format!(
-                "{} publishes no closeness metric against JPL in this run",
-                spec.label
-            )
-        };
+        let no_cov = format!(
+            "{} publishes no closeness metric against JPL in this run",
+            spec.label
+        );
         let summary = format!("{} · {no_cov}", od_counts_text(counts));
-        let nocov_title = if spec.slug == "findorb" {
-            "find_orb converged · publishes no covariance in this run".to_string()
-        } else {
-            format!(
-                "{} converged · no closeness metric against JPL in this run",
-                spec.label
-            )
-        };
+        let nocov_title = format!(
+            "{} converged · no closeness metric against JPL in this run",
+            spec.label
+        );
         panels.push(OdPanel {
             tool_slug: spec.slug,
             tool_label: spec.label,
@@ -4879,6 +4980,9 @@ const METHOD_LABELS = {
     auto: 'auto cascade', sigma_point: 'sigma-point', monte_carlo: 'Monte Carlo',
     gaussian_mixture: 'Gaussian mixture',
 };
+// Whether the core runner this report is built from records the acceptance verdict in
+// `od_converged` (the server's `core_gate`); injected, never listed here.
+const CORE_RECORDS_VERDICT = CORE_RECORDS_VERDICT_JSON;
 function mEsc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 function mMethodOf(tag) {
     if (!tag || !tag.endsWith('_detection_on')) return null;
@@ -5039,7 +5143,25 @@ function renderMethodOutcome() {
         if (s != null) return mEsc(s);
         if (OD.includes(r.test_type)) {
             if (r.od_converged === true) return 'fit converged';
-            if (r.od_converged === false) return '<span style="color:#e8a040">did not converge</span>';
+            if (r.od_converged === false) {
+                // A core row the engine refused: the reason is computed on the server
+                // (`core_not_delivered_reason`) and rides in the sidecar.
+                if (r.core_not_delivered_reason != null) {
+                    return '<span style="color:#e8a040" title="' + mEsc(r.core_not_delivered_reason) + '">not delivered</span><br/><span class="fc-sub">' + mEsc(r.core_not_delivered_reason) + '</span>';
+                }
+                // The core runner of a listed ref records the engine's acceptance verdict here in
+                // place of convergence: a row that delivers its position is a fit the check
+                // flagged (the one rule `core_flagged_fit` states on the server).
+                if (r.channel === 'core' && CORE_RECORDS_VERDICT && r.emp_pos_au != null) {
+                    const held = [];
+                    if (r.od_iterations != null) held.push(r.od_iterations + ' iterations');
+                    if (r.od_rms_combined_arcsec != null) held.push('RMS ' + r.od_rms_combined_arcsec.toFixed(3) + '\u2033');
+                    if (r.od_reduced_chi2 != null) held.push('reduced \u03c7\u00b2 ' + r.od_reduced_chi2.toFixed(2));
+                    const tip = 'fit, flagged' + (held.length ? ': ' + held.join(', ') : '') + ". The engine's acceptance check did not pass this fit; the core runner records that verdict in place of convergence and gives no reason.";
+                    return '<span title="' + mEsc(tip) + '">&#9873; fit, flagged</span>';
+                }
+                return '<span style="color:#e8a040">did not converge</span>';
+            }
             return (r.emp_pos_au != null) ? 'fit delivered' : notProduced(r);
         }
         return notProduced(r);
@@ -5068,6 +5190,15 @@ function renderMethodOutcome() {
 renderMethodMatrix();
 renderMethodOutcome();
 "##;
+
+/// The client-side method renderers with the core runner's gate injected: whether its
+/// `od_converged` is the engine's acceptance verdict ([`core_gate`]).
+fn method_render_js(core_records_verdict: bool) -> String {
+    METHOD_RENDER_JS.replace(
+        "CORE_RECORDS_VERDICT_JSON",
+        &core_records_verdict.to_string(),
+    )
+}
 
 fn build_method_matrix_html(_results: &[ValidationResult]) -> String {
     // Client-rendered from the fetched sidecar rows (`renderMethodMatrix` in the
@@ -5194,8 +5325,8 @@ enum ConvergenceCell {
     /// fit. `same_fit_in` names the engine bindings whose cell is converged and
     /// carries the same fit, bit for bit.
     Flagged {
-        iterations: u32,
-        rms_arcsec: f64,
+        iterations: Option<u32>,
+        rms_arcsec: Option<f64>,
         reduced_chi2: Option<f64>,
         same_fit_in: Vec<String>,
     },
@@ -5263,14 +5394,10 @@ fn empyrean_convergence_cell(
             iterations: r.od_iterations,
         },
         Some(false) => {
-            if channel == "core"
-                && core_records_verdict
-                && let (Some(iterations), Some(rms_arcsec)) =
-                    (r.od_iterations, r.od_rms_combined_arcsec)
-            {
+            if channel == "core" && core_flagged_fit(r, core_records_verdict) {
                 return ConvergenceCell::Flagged {
-                    iterations,
-                    rms_arcsec,
+                    iterations: r.od_iterations,
+                    rms_arcsec: r.od_rms_combined_arcsec,
                     reduced_chi2: r.od_reduced_chi2,
                     same_fit_in: Vec::new(),
                 };
@@ -5335,39 +5462,63 @@ fn join_names(names: &[String]) -> String {
 // Each external fitter reads its own folded fields off the reference-channel
 // row, the same fields the Part 2 panels read. None fold an iteration count.
 
-/// find_orb used under half of the observations it was given (the 50% coverage
-/// floor): its placeholder-orbit fallback, not a fit. The one rule the
-/// convergence cell and the known-exceptions strip both read.
-fn findorb_under_coverage_floor(r: &ValidationResult) -> bool {
-    match (r.findorb_n_obs_used, r.findorb_n_obs_rejected) {
-        (Some(used), Some(rejected)) => {
-            let total = used + rejected;
-            total > 0 && f64::from(used) / f64::from(total) < 0.5
-        }
-        _ => false,
+/// Whether `r` is the optical+radar arc of an object (the plan's radar OD row).
+fn is_radar_arc(r: &ValidationResult) -> bool {
+    r.test_type == test_types::ORBIT_DETERMINATION_RADAR
+}
+
+/// Why a tool has no fit on an optical+radar arc, when its runner is never handed one: read
+/// off the runners (find_orb and GRSS each run a second, radar pass over `fixtures/psv-radar/`;
+/// every other tool's runner replays the plan's optical orbit-determination rows only). `None`
+/// for a tool that is handed the arc, or for an optical arc. The one place the fact lives.
+fn radar_arc_not_handed(key: &str, r: &ValidationResult) -> Option<&'static str> {
+    if !is_radar_arc(r) {
+        return None;
+    }
+    match key {
+        "layup" => Some(
+            "layup's runner fits optical arcs only (radar-augmented arcs are out of its scope), \
+             so it was never handed the optical+radar arc",
+        ),
+        "adam-core" => Some(
+            "adam-core's runner fits optical arcs only (it skips the optical+radar arc by name), \
+             so it was never handed this arc",
+        ),
+        "adam-core-rust" => Some(
+            "adam-core's Rust-API runner fits the plan's optical orbit-determination rows only, \
+             so it was never handed the optical+radar arc",
+        ),
+        "orbfit" => Some(
+            "OrbFit's runner fits the plan's optical orbit-determination rows only, so it was \
+             never handed the optical+radar arc",
+        ),
+        "kete" => Some(
+            "kete's runner does not replay the optical+radar arc: it writes the row back with no \
+             fit",
+        ),
+        _ => None,
     }
 }
 
 fn findorb_convergence_cell(r: &ValidationResult) -> ConvergenceCell {
-    if r.findorb_rms_residual.is_none() && r.findorb_n_obs_used.is_none() {
-        return ConvergenceCell::NotAttempted {
-            reason: "no find_orb fit folded onto this arc; the merge carries find_orb's fit \
-                     fields but not a failure marker, so a fit that produced no solution is \
-                     indistinguishable here from an object find_orb was never given, reported \
-                     as not attempted rather than charged as a failure"
-                .to_string(),
+    // find_orb's own error, or its placeholder orbit under the coverage floor: it ran on
+    // the arc and has no fit, for the reason it gave (the one rule, on `ValidationResult`).
+    if let Some(reason) = r.findorb_no_fit_reason() {
+        return ConvergenceCell::NotConverged {
+            reason: Some(reason),
         };
     }
-    if let (Some(used), Some(rejected)) = (r.findorb_n_obs_used, r.findorb_n_obs_rejected)
-        && findorb_under_coverage_floor(r)
-    {
-        let total = used + rejected;
-        return ConvergenceCell::NotConverged {
-            reason: Some(format!(
-                "find_orb used {used}/{total} observations ({:.1}%), below the 50% coverage \
-                 floor, its placeholder-orbit fallback rather than a fit",
-                100.0 * f64::from(used) / f64::from(total)
-            )),
+    if !r.findorb_attempted() {
+        return ConvergenceCell::NotAttempted {
+            reason: if is_radar_arc(r) {
+                "find_orb is handed optical+radar arcs (its radar pass), but the merged input \
+                 carries no find_orb fit and no find_orb error for this one"
+                    .to_string()
+            } else {
+                "no find_orb fit folded onto this arc and no find_orb error either, the \
+                 object was not in the set find_orb was run over"
+                    .to_string()
+            },
         };
     }
     ConvergenceCell::Converged { iterations: None }
@@ -5378,16 +5529,27 @@ fn findorb_convergence_cell(r: &ValidationResult) -> ConvergenceCell {
 fn layup_flag_text(r: &ValidationResult) -> String {
     match (r.layup_flag, &r.layup_flag_name, &r.layup_flag_meaning) {
         (Some(f), Some(name), Some(meaning)) => format!("layup flag {f}, {name}: {meaning}"),
-        (Some(f), _, _) => format!(
-            "layup flag {f} (the row carries no name or meaning for it; re-run the layup runner)"
-        ),
+        (Some(f), _, _) => format!("layup flag {f} (the row carries no name or meaning for it)"),
         (None, _, _) => "layup's orbitfit returned flag \u{2260} 0 (the row carries no flag \
-                         value; re-run the layup runner)"
+                         value)"
             .to_string(),
     }
 }
 
+/// layup's own reason for an arc with no fit: the error it wrote when it wrote one (its
+/// exception, as [`ValidationResult::layup_error_shown`] gives it), else its flag. Never cut
+/// by the report.
+fn layup_no_fit_reason(r: &ValidationResult) -> String {
+    r.layup_error_shown().unwrap_or_else(|| layup_flag_text(r))
+}
+
 fn layup_convergence_cell(r: &ValidationResult) -> ConvergenceCell {
+    // An error layup wrote is the reason: the row holds no flag and no χ² of a fit.
+    if r.layup_error.is_some() {
+        return ConvergenceCell::NotConverged {
+            reason: Some(layup_no_fit_reason(r)),
+        };
+    }
     match r.layup_converged {
         Some(true) => ConvergenceCell::Converged { iterations: None },
         Some(false) => {
@@ -5396,10 +5558,12 @@ fn layup_convergence_cell(r: &ValidationResult) -> ConvergenceCell {
                     Some(c) => format!("; a fit of the whole arc, reduced \u{3c7}\u{b2} {c:.4}"),
                     None => "; a fit of the whole arc".to_string(),
                 }
-            } else {
+            } else if r.layup_chi2.is_some() || r.layup_reduced_chi2.is_some() {
                 "; no fit of the arc, so no \u{3c7}\u{b2} is shown (the one the row holds is a failed \
                  candidate's)"
                     .to_string()
+            } else {
+                "; no fit of the arc".to_string()
             };
             ConvergenceCell::NotConverged {
                 reason: Some(format!("{}{tail}", layup_flag_text(r))),
@@ -5420,9 +5584,14 @@ fn layup_convergence_cell(r: &ValidationResult) -> ConvergenceCell {
                 }
             } else {
                 ConvergenceCell::NotAttempted {
-                    reason: "no layup record for this object in the merged input, outside the \
+                    reason: radar_arc_not_handed("layup", r).map_or_else(
+                        || {
+                            "no layup record for this object in the merged input, outside the \
                              fixture set layup was run over"
-                        .to_string(),
+                                .to_string()
+                        },
+                        str::to_string,
+                    ),
                 }
             }
         }
@@ -5454,9 +5623,14 @@ fn adam_core_convergence_cell(key: &str, label: &str, r: &ValidationResult) -> C
                 }
             } else {
                 ConvergenceCell::NotAttempted {
-                    reason: format!(
-                        "no {label} record for this object in the merged input, outside \
-                         the fixture set {label} was run over"
+                    reason: radar_arc_not_handed(key, r).map_or_else(
+                        || {
+                            format!(
+                                "no {label} record for this object in the merged input, \
+                                 outside the fixture set {label} was run over"
+                            )
+                        },
+                        str::to_string,
                     ),
                 }
             }
@@ -5479,9 +5653,14 @@ fn orbfit_convergence_cell(r: &ValidationResult) -> ConvergenceCell {
         return ConvergenceCell::Converged { iterations: None };
     }
     ConvergenceCell::NotAttempted {
-        reason: "no OrbFit fit folded onto this arc and no OrbFit error either, the object was \
-                 not in the set OrbFit was run over"
-            .to_string(),
+        reason: radar_arc_not_handed("orbfit", r).map_or_else(
+            || {
+                "no OrbFit fit folded onto this arc and no OrbFit error either, the object \
+                 was not in the set OrbFit was run over"
+                    .to_string()
+            },
+            str::to_string,
+        ),
     }
 }
 
@@ -5489,20 +5668,28 @@ fn orbfit_convergence_cell(r: &ValidationResult) -> ConvergenceCell {
 /// stopped it (kete refuses a fit whose observations do not constrain the
 /// parameters, and names why).
 fn kete_convergence_cell(r: &ValidationResult) -> ConvergenceCell {
+    // The one rule, `kete_is_a_fit` (converged, no error), the one `jpl_fit::tool_fit` reads: an
+    // error beside a converged flag is not a fit and the error is the reason.
     if let Some(e) = &r.kete_od_error {
         return ConvergenceCell::NotConverged {
             reason: Some(e.clone()),
         };
     }
     match r.kete_od_converged {
+        // (no error here: `kete_is_a_fit` is converged and no error)
         Some(true) => ConvergenceCell::Converged { iterations: None },
         Some(false) => ConvergenceCell::NotConverged {
             reason: Some("kete's orbit fit did not converge".to_string()),
         },
         None => ConvergenceCell::NotAttempted {
-            reason: "no kete fit folded onto this arc and no kete error either, the object was \
-                     not in the set kete was run over"
-                .to_string(),
+            reason: radar_arc_not_handed("kete", r).map_or_else(
+                || {
+                    "no kete fit folded onto this arc and no kete error either, the object \
+                     was not in the set kete was run over"
+                        .to_string()
+                },
+                str::to_string,
+            ),
         },
     }
 }
@@ -5521,18 +5708,33 @@ fn grss_convergence_cell(r: &ValidationResult) -> ConvergenceCell {
             ConvergenceCell::NotAttempted { reason: f.reason }
         };
     }
+    // The one rule, `grss_is_a_fit` (converged, no error), the one `jpl_fit::tool_fit` reads: a
+    // row with an RMS and no convergence flag is a record, not a fit.
     match r.grss_converged {
         Some(false) => ConvergenceCell::NotConverged {
             reason: Some("GRSS's least-squares fit did not converge".to_string()),
         },
+        // (no error here: `grss_is_a_fit` is converged and no error)
         Some(true) => ConvergenceCell::Converged { iterations: None },
         None if r.grss_rms_arcsec.is_some() || r.grss_n_obs_used.is_some() => {
-            ConvergenceCell::Converged { iterations: None }
+            ConvergenceCell::NotConverged {
+                reason: Some(
+                    "GRSS wrote a record for this arc but no convergence flag, so it is not \
+                     read as a fit"
+                        .to_string(),
+                ),
+            }
         }
         None => ConvergenceCell::NotAttempted {
-            reason: "no GRSS fit folded onto this arc and no GRSS error either, the object was \
-                     not in the set GRSS was run over"
-                .to_string(),
+            reason: if is_radar_arc(r) {
+                "GRSS is handed optical+radar arcs (its radar pass), but the merged input \
+                 carries no GRSS fit and no GRSS error for this one"
+                    .to_string()
+            } else {
+                "no GRSS fit folded onto this arc and no GRSS error either, the object was \
+                 not in the set GRSS was run over"
+                    .to_string()
+            },
         },
     }
 }
@@ -5663,11 +5865,22 @@ fn build_convergence_matrix_html_for(results: &[ValidationResult], reference_ref
             reduced_chi2,
             same_fit_in,
         } => {
-            let mut title =
-                format!("fit, flagged: {iterations} iterations, RMS {rms_arcsec:.3}\u{2033}");
-            if let Some(c) = reduced_chi2 {
-                title.push_str(&format!(", reduced \u{3c7}\u{b2} {c:.2}"));
+            // What the row holds, in the one form: iterations, RMS, reduced chi-square.
+            let mut held: Vec<String> = Vec::new();
+            if let Some(n) = iterations {
+                held.push(format!("{n} iterations"));
             }
+            if let Some(rms) = rms_arcsec {
+                held.push(format!("RMS {rms:.3}\u{2033}"));
+            }
+            if let Some(c) = reduced_chi2 {
+                held.push(format!("reduced \u{3c7}\u{b2} {c:.2}"));
+            }
+            let mut title = if held.is_empty() {
+                "fit, flagged".to_string()
+            } else {
+                format!("fit, flagged: {}", held.join(", "))
+            };
             title.push_str(
                 ". The engine's acceptance check did not pass this fit; the core runner records \
                  that verdict in place of convergence and gives no reason.",
@@ -5684,8 +5897,9 @@ fn build_convergence_matrix_html_for(results: &[ValidationResult], reference_ref
                 )),
             }
             h.push_str(&format!(
-                "<td class=\"fc\" title=\"{}\"><span class=\"ff\">&#9873;</span> {iterations}</td>",
-                attr_escape(&title)
+                "<td class=\"fc\" title=\"{}\"><span class=\"ff\">&#9873;</span>{}</td>",
+                attr_escape(&title),
+                iterations.map(|n| format!(" {n}")).unwrap_or_default()
             ));
         }
         ConvergenceCell::Converged { iterations } => match iterations {
@@ -6158,24 +6372,17 @@ fn build_part2_sections(
         }
     };
 
-    // OD convergence + closeness (empyrean) and find_orb convergence.
-    let od_conv = results
-        .iter()
-        .filter(|r| {
-            r.channel == "rust"
-                && (r.test_type == "orbit_determination"
-                    || r.test_type == "orbit_determination_radar")
-                && r.od_converged == Some(true)
-        })
-        .count();
-    let od_att = results
-        .iter()
-        .filter(|r| {
-            r.channel == "rust"
-                && (r.test_type == "orbit_determination"
-                    || r.test_type == "orbit_determination_radar")
-        })
-        .count();
+    // OD convergence (empyrean) and find_orb convergence, in arcs: the very counts the arcs
+    // blocks state (`od_panel_set`), one arc per object and arc, never a row per
+    // uncertainty method.
+    let od_set = od_panel_set(results, orbit_comparisons);
+    let arcs_fit = |slug: &str| -> String {
+        match od_set.panels.iter().find(|p| p.tool_slug == slug) {
+            Some(p) => format!("{}/{}", p.counts.fit, p.counts.total()),
+            None => "—".to_string(),
+        }
+    };
+    let od_conv_text = arcs_fit("empyrean");
     let mut sig: Vec<f64> = orbit_comparisons
         .iter()
         .filter(|c| c.common_epoch_source == "sbdb" && c.sigma_equiv_combined.is_finite())
@@ -6192,14 +6399,7 @@ fn build_part2_sections(
     } else {
         "n/a".to_string()
     };
-    let fo_conv = results
-        .iter()
-        .filter(|r| {
-            r.channel == "core"
-                && r.test_type == "orbit_determination"
-                && r.findorb_rms_residual.is_some()
-        })
-        .count();
+    let fo_conv_text = arcs_fit("findorb");
 
     let km = GridAxis::PropKm;
     let mas = GridAxis::EphMas;
@@ -6319,8 +6519,8 @@ fn build_part2_sections(
     );
     let readout_od = format!(
         "<div class=\"grid-summary\">{}</div><div class=\"grid-scroll\"><table class=\"agrid r1grid\"><thead><tr><th class=\"gobj\">tool</th><th>orbit determination vs JPL</th></tr></thead><tbody>\
-         <tr class=\"gsub\"><td class=\"gtool\">empyrean <span class=\"r1ref\">(under test)</span></td><td class=\"r1c\">{od_conv}/{od_att}<br/><span class=\"cn-n\">{} {med_sig_s}</span></td></tr>\
-         <tr class=\"gsub\"><td class=\"gtool\">find_orb</td><td class=\"r1c\">{fo_conv}<br/><span class=\"cn-n\">{}: {HATCH_NO_RECORD}</span></td></tr>\
+         <tr class=\"gsub\"><td class=\"gtool\">empyrean <span class=\"r1ref\">(under test)</span></td><td class=\"r1c\" title=\"arcs fit of arcs, one per object and arc\">{od_conv_text}<br/><span class=\"cn-n\">{} {med_sig_s}</span></td></tr>\
+         <tr class=\"gsub\"><td class=\"gtool\">find_orb</td><td class=\"r1c\" title=\"arcs fit of arcs, one per object and arc\">{fo_conv_text}<br/><span class=\"cn-n\">{}: {HATCH_NO_RECORD}</span></td></tr>\
          </tbody></table></div>",
         uhdr("σ_eq"),
         uhdr("σ_eq"),
@@ -6389,19 +6589,27 @@ fn build_part2_sections(
         // De-duplication (S3 item 6): §1.3A owns the per-object empyrean σ_eq vs
         // JPL, so this cross-fitter view keeps only what §1.3A lacks, the
         // external fitters' own convergence, and links to §1.3A. find_orb
-        // publishes no covariance, so it carries only its convergence.
+        // carries no closeness metric here, so it carries only its convergence.
         let mut fo_od: HashMap<&str, &ValidationResult> = HashMap::new();
         for r in results {
-            if r.test_type == "orbit_determination"
-                && r.channel == "core"
-                && (r.findorb_rms_residual.is_some() || r.findorb_n_obs_used.is_some())
+            if r.test_type == "orbit_determination" && r.channel == "core" && r.findorb_attempted()
             {
                 fo_od.insert(r.object.as_str(), r);
             }
         }
+        // The convergence grid's own cell for find_orb, so the two views never disagree: a
+        // placeholder orbit under the coverage floor ran and is no fit, never "not attempted".
         let fo_cell = |obj: &str| -> String {
-            match fo_od.get(obj).map(|r| r.findorb_rms_residual.is_some()) {
-                Some(true) => "<td class=\"r1c\" title=\"converged · find_orb publishes no covariance, so no σ_eq\">—</td>".to_string(),
+            match fo_od.get(obj).map(|r| findorb_convergence_cell(r)) {
+                Some(ConvergenceCell::Converged { .. }) => "<td class=\"r1c\" title=\"converged · no closeness metric against JPL in this run\">—</td>".to_string(),
+                Some(ConvergenceCell::NotConverged { reason }) => format!(
+                    "<td class=\"r1c\" title=\"no fit{}\">✕</td>",
+                    reason.map(|w| format!(": {}", attr_escape(&w))).unwrap_or_default()
+                ),
+                Some(ConvergenceCell::NotAttempted { reason }) => format!(
+                    "<td class=\"r1c hatch\" title=\"{HATCH_NOT_ATTEMPTED}: {}\"></td>",
+                    attr_escape(&reason)
+                ),
                 _ => format!("<td class=\"r1c hatch\" title=\"{HATCH_NOT_ATTEMPTED}\"></td>"),
             }
         };
@@ -6410,7 +6618,7 @@ fn build_part2_sections(
             "<details class=\"more-tables\"><summary class=\"more-sum\">per object</summary>",
         );
         h.push_str("<div class=\"panel-title\" title=\"By object and fitter, the external fitters' own convergence; empyrean's per-object σ_eq to JPL lives in §1.3A\">By object and fitter <a class=\"xref\" href=\"#s08b\" title=\"empyrean's per-object σ_eq to JPL\">§1.3A</a></div>");
-        h.push_str("<div class=\"grid-scroll\"><table class=\"agrid r3grid\"><thead><tr title=\"Each external fitter's own convergence on the SBDB arc; empyrean's per-object σ_eq to JPL lives in §1.3A. find_orb publishes no covariance, so its cell shows only whether it fit the arc.\"><th class=\"gobj\">object</th><th>find_orb</th></tr></thead><tbody>");
+        h.push_str("<div class=\"grid-scroll\"><table class=\"agrid r3grid\"><thead><tr title=\"Each external fitter's own convergence on the SBDB arc; empyrean's per-object σ_eq to JPL lives in §1.3A.\"><th class=\"gobj\">object</th><th>find_orb</th></tr></thead><tbody>");
         for (pop, objs) in &blocks {
             h.push_str(&format!(
                 "<tr class=\"gpophdr\"><td class=\"gpopname\" colspan=\"2\">{} ({})</td></tr>",
@@ -6505,23 +6713,24 @@ fn build_part2_sections(
                     .push(c.sigma_equiv_combined);
             }
         }
-        let mut fo_pop: HashMap<&str, (usize, usize)> = HashMap::new();
-        for r in results {
-            if r.test_type == "orbit_determination"
-                && r.channel == "core"
-                && (r.findorb_rms_residual.is_some() || r.findorb_n_obs_used.is_some())
-                && let Some(pop) = obj2pop.get(r.object.as_str())
-            {
-                let e = fo_pop.entry(*pop).or_insert((0, 0));
-                e.1 += 1;
-                if r.findorb_rms_residual.is_some() {
-                    e.0 += 1;
-                }
-            }
-        }
+        // find_orb's arcs per population, the same arcs and the same rule as the arcs blocks.
+        let fo_pop: HashMap<&str, OdCounts> =
+            match od_set.panels.iter().find(|p| p.tool_slug == "findorb") {
+                Some(p) => od_set
+                    .block_order
+                    .iter()
+                    .map(|(pop, objs)| {
+                        (
+                            *pop,
+                            od_group_counts(&p.optical, &p.radar, objs, &od_set.radar_objs),
+                        )
+                    })
+                    .collect(),
+                None => HashMap::new(),
+            };
         let mut h = String::new();
         h.push_str(&format!(
-            "<div class=\"grid-scroll\"><table class=\"agrid odgrid\"><thead><tr title=\"empyrean: median σ-equivalent distance to JPL over a population's objects (radar-solution objects excluded); find_orb: fits converged of attempted. Numbers, never a rank.\"><th class=\"gobj\">population</th><th class=\"od-d\">empyrean {}</th><th class=\"od-d\">find_orb conv.</th></tr></thead><tbody>",
+            "<div class=\"grid-scroll\"><table class=\"agrid odgrid\"><thead><tr title=\"empyrean: median σ-equivalent distance to JPL over a population's objects (radar-solution objects excluded); find_orb: arcs fit of the population's arcs. Numbers, never a rank.\"><th class=\"gobj\">population</th><th class=\"od-d\">empyrean {}</th><th class=\"od-d\">find_orb conv.</th></tr></thead><tbody>",
             uhdr("σ_eq")
         ));
         for &pop in &pops {
@@ -6533,8 +6742,8 @@ fn build_part2_sections(
                 Some(s) => format!("<td class=\"od-d\">{s}</td>"),
                 None => "<td class=\"od-d hatch\" title=\"no finite σ_eq for this population in this run, not measured\">not measured</td>".to_string(),
             };
-            let fo_c = match fo_pop.get(pop) {
-                Some((c, a)) => format!("<td class=\"od-d\">{c}/{a}</td>"),
+            let fo_c = match fo_pop.get(pop).filter(|c| c.fit + c.not_converged > 0) {
+                Some(c) => format!("<td class=\"od-d\">{}/{}</td>", c.fit, c.total()),
                 None => format!("<td class=\"od-d hatch\" title=\"{HATCH_NOT_ATTEMPTED}\"></td>"),
             };
             h.push_str(&format!(
@@ -6590,9 +6799,9 @@ fn build_part2_sections(
     );
 
     // ── Method folds (one per section; the former §2.1 disclosure, by axis) ──
-    let method_prop = "<div class=\"disclosures\"><details><summary>Method</summary><div class=\"disc-body\">Each tool states its own numbers against JPL on the one decade ladder. Propagation cells: median and p90 offset from Horizons (km). A tool that cannot hold a term of an object's JPL force model is excluded from that object's cells and named in its coverage line; a tool whose sky convention is not Horizons' astrometric one leaves the sky cards and says why. Timing: p50 wall clock at its own boundary, integrate-only (ASSIST), whole-call (tool under test), per-fit (find_orb), read down a row; the table at the top is the card's, median and p90 on the cells both ran; the capped (loud-FAIL) rows count in the n column, never substituted. find_orb is fit-then-propagate; OrbFit and layup have no propagation rows and stay hatched. In the cost tables, compare arms only within a boundary and read each population column down.</div></details></div>";
+    let method_prop = "<div class=\"disclosures\"><details><summary>Method</summary><div class=\"disc-body\">Each tool states its own numbers against JPL on the one decade ladder. Propagation cells: median and p90 offset from Horizons (km). A tool that cannot hold a term of an object's JPL force model is excluded from that object's cells and named in its coverage line; a tool whose sky convention is not Horizons' astrometric one leaves the sky cards and says why. Timing: p50 wall clock at its own boundary, integrate-only (ASSIST), whole-call (tool under test), per-attempt (find_orb), read down a row; the table at the top is the card's, median and p90 on the cells both ran; the capped (loud-FAIL) rows count in the n column, never substituted. find_orb is fit-then-propagate; OrbFit and layup have no propagation rows and stay hatched. In the cost tables, compare arms only within a boundary and read each population column down.</div></details></div>";
     let method_eph = "<div class=\"disclosures\"><details><summary>Method</summary><div class=\"disc-body\">Ephemeris cells: median and p90 sky separation from JPL Horizons (mas), averaged over the observing sites. Timing: p50 wall clock at the whole-call boundary; the empyrean column names its channel when the rust channel carries no wall clock for an arm in this run. In the cost table, read each population column down.</div></details></div>";
-    let method_od = "<div class=\"disclosures\"><details><summary>Method</summary><div class=\"disc-body\">OD cell: fits converged of attempted and median &sigma;-equivalent distance to JPL; empyrean's per-object &sigma;_eq lives in &sect;1.3A. find_orb publishes no covariance, so it shows only whether it fit the arc. Objects whose JPL solution used radar are out of the &sigma;_eq statistic, counted, never dropped. The cost table is per-fit wall clock; read each population column down.</div></details></div>";
+    let method_od = "<div class=\"disclosures\"><details><summary>Method</summary><div class=\"disc-body\">OD cell: arcs fit of the arcs the run lists, and median &sigma;-equivalent distance to JPL; empyrean's per-object &sigma;_eq lives in &sect;1.3A. find_orb carries no closeness metric against JPL in this table, so it shows only whether it fit the arc. Objects whose JPL solution used radar are out of the &sigma;_eq statistic, counted, never dropped. The cost table is per-attempt wall clock, a fit that did not converge included; read each population column down.</div></details></div>";
 
     format!(
         "{}{}{}",
@@ -6720,7 +6929,7 @@ fn build_part2_timing_t2_axis(
                 ),
             ],
             "t2-od-time",
-            "median ms · by population",
+            "median ms per attempt · by population",
         ),
         _ => (
             vec![
@@ -6857,7 +7066,7 @@ fn build_timing_grid_axis(
                 "orbit_determination",
                 &g3,
                 false,
-                "Each cell is that tool's median per-fit wall clock for an object on the ms ladder. Read down a column.",
+                "Each cell is that tool's median per-attempt wall clock for an object (a fit that did not converge costs time too) on the ms ladder. Read down a column.",
             )
         }
         _ => {
@@ -7202,7 +7411,10 @@ const BOUND_B: (char, &str) = (
     'B',
     "whole call: construction, integration, event detection and dense output",
 );
-const BOUND_C: (char, &str) = ('C', "per fit: one full orbit-determination fit");
+const BOUND_C: (char, &str) = (
+    'C',
+    "per attempt: one full orbit-determination fit attempt, converged or not",
+);
 
 /// The visible label a substituted empyrean ephemeris column carries, so the
 /// core-for-rust fall-back is never silent.
@@ -7895,9 +8107,11 @@ fn build_cost_heatmap_panels(
     let pairs = timing_pairs(results, test_type);
     let unsupported = unsupported_cells(results, test_type);
     let (objects, dts, model_gap, impactors) = prop_like_axes(results);
+    let no_withheld = HashMap::new();
     let marks = GridMarks {
         model_gap: &model_gap,
         impactors: &impactors,
+        findorb_withheld: &no_withheld,
     };
     let order_vals = if test_type == "ephemeris" {
         emp_eph_agreement_vals(results)
@@ -7956,6 +8170,8 @@ fn build_cost_heatmap_panels(
                                 trailing: GridTrailing::Median,
                                 footers: false,
                                 unsupported: unsupported.get(members[mi]),
+                                // Time spent is real: a placeholder orbit's time stays.
+                                withheld: None,
                             },
                             &block_order,
                         ));
@@ -8214,7 +8430,7 @@ fn build_part2_timing_t1(results: &[ValidationResult]) -> String {
         None,
         ext("ephemeris", &|r| r.jorbit_time_ms),
     ));
-    h.push_str(&group("orbit determination · per fit", BOUND_C));
+    h.push_str(&group("orbit determination · per attempt", BOUND_C));
     {
         let (s, core) = emp("orbit_determination", None);
         h.push_str(&row(
@@ -11030,6 +11246,16 @@ pub fn generate_report_corrected(
     errata: Option<&str>,
     dropped: &crate::schema::DroppedRows,
 ) -> Result<(), String> {
+    // find_orb's propagations of a placeholder orbit are not a fit's. The caller clears them
+    // (`withhold_findorb_placeholder_propagations`); a caller that skipped it is refused here,
+    // never rendered.
+    let left = crate::schema::findorb_placeholder_offsets_left(results);
+    if left > 0 {
+        return Err(format!(
+            "{left} propagation or ephemeris rows carry find_orb offsets of a placeholder orbit; \
+             call schema::withhold_findorb_placeholder_propagations before generating the report"
+        ));
+    }
     let no_reference: &[crate::schema::NoReferenceRow] = &dropped.no_reference;
     let core_results: Vec<&ValidationResult> =
         results.iter().filter(|r| r.channel == "core").collect();
@@ -11132,7 +11358,7 @@ pub fn generate_report_corrected(
     // [`dataset_row_fields`]). It does not ride inside the page; it is written to
     // a sibling file the page fetches and verifies at boot. The full rows are the
     // run's `validation.json` and `channels/*.json`, not this file.
-    let results_json = project_dataset_json(results)?;
+    let results_json = project_dataset_json(results, core_gate())?;
     // Embed the orbit-comparison sidecar (Mahalanobis distances etc.)
     // for the "Fitted orbit + covariance vs references" panel.
     let orbit_comparisons_json = serde_json::to_string(&orbit_comparisons).unwrap_or_default();
@@ -11443,13 +11669,13 @@ pub fn generate_report_corrected(
         let n_od_rust = od_results.iter().filter(|r| r.channel == "core").count();
         let n_od_conv = od_results
             .iter()
-            .filter(|r| r.channel == "core" && r.od_converged.unwrap_or(false))
+            .filter(|r| r.channel == "core" && core_od_is_fit(r, core_gate()))
             .count();
         let n_od_fo = od_results
             .iter()
             .filter(|r| {
                 r.channel == "core"
-                    && (r.findorb_rms_residual.is_some()
+                    && (r.findorb_is_a_fit()
                         || r.orbfit_rms_arcsec.is_some()
                         || r.layup_reduced_chi2_shown().is_some()
                         || r.adam_core_reduced_chi2.is_some()
@@ -13954,7 +14180,7 @@ loadPredict();
     let html = html.replace("CHANNEL_COLORS_JSON", &channel_colors_json);
     let html = html.replace("ORBIT_COMPARISONS_JSON", &orbit_comparisons_json);
     let html = html.replace("DISAGREEMENT_JSON", &disagreement_json);
-    let html = html.replace("METHOD_RENDER_JS", METHOD_RENDER_JS);
+    let html = html.replace("METHOD_RENDER_JS", &method_render_js(core_gate()));
     let html = html.replace("RADAR_EXCLUDED_JSON", &radar_excluded_json);
     // Last: the summary layer carries tool names and error text, which no
     // placeholder above may rewrite.
@@ -14172,6 +14398,7 @@ const DATASET_FIELDS_BEYOND_REGISTRY: &[&str] = &[
     "observer",
     "od_chi2",
     "od_converged",
+    "od_iterations",
     "orbit_delivered",
     "orbit_status",
     "population",
@@ -14181,6 +14408,10 @@ const DATASET_FIELDS_BEYOND_REGISTRY: &[&str] = &[
     "resolved_method",
     "test_type",
 ];
+
+/// Keys the sidecar projection computes on the server and adds to a row (they are not row
+/// fields, so they are not in [`dataset_row_fields`]).
+const DATASET_DERIVED_KEYS: &[&str] = &["core_not_delivered_reason"];
 
 /// The row fields the dataset sidecar carries: every field the page reads.
 pub fn dataset_row_fields() -> Vec<&'static str> {
@@ -14195,7 +14426,13 @@ pub fn dataset_row_fields() -> Vec<&'static str> {
 /// holding only the keys of [`dataset_row_fields`]. A key a row does not carry is
 /// absent (the schema skips unset fields), and the page reads absent and null the
 /// same way, so nothing it distinguishes is lost.
-fn project_dataset_json(results: &[ValidationResult]) -> Result<String, String> {
+///
+/// A derived key rides with the row: `core_not_delivered_reason` ([`core_not_delivered_reason`]),
+/// present only on a core row the engine refused.
+fn project_dataset_json(
+    results: &[ValidationResult],
+    core_records_verdict: bool,
+) -> Result<String, String> {
     let keep: HashSet<&str> = dataset_row_fields().into_iter().collect();
     let mut out = String::new();
     out.push('[');
@@ -14221,6 +14458,13 @@ fn project_dataset_json(results: &[ValidationResult]) -> Result<String, String> 
                 other => (k, other),
             })
             .collect();
+        let mut kept = kept;
+        if let Some(why) = core_not_delivered_reason(r, core_records_verdict) {
+            kept.insert(
+                DATASET_DERIVED_KEYS[0].to_string(),
+                serde_json::Value::String(shorten_runner_path(&why).into_owned()),
+            );
+        }
         out.push_str(&serde_json::to_string(&kept).map_err(|e| format!("serialize row {i}: {e}"))?);
     }
     out.push(']');
@@ -15434,6 +15678,44 @@ mod tests {
         assert_eq!(py_r.n_unreferenced, 0);
     }
 
+    /// A flagged core fit counts toward `n_converged` and is counted in `n_flagged`; a refused
+    /// method (no position) counts in neither. The summary JSON carries both. Mutation: drop the
+    /// `by_tt_flagged` increment and `n_flagged` reads 0.
+    #[test]
+    fn a_flagged_core_fit_counts_as_converged_and_is_counted_as_flagged() {
+        assert!(core_gate(), "the build's runner ref is a listed one");
+        let od = |object: &str, converged: bool, position: bool| {
+            let mut r = conv_od_row(object, "core", "orbit_determination");
+            r.od_converged = Some(converged);
+            r.emp_pos_au = position.then_some([1.0, 0.0, 0.0]);
+            r
+        };
+        let results = vec![
+            od("A", true, true),
+            od("B", false, true),
+            od("C", false, false),
+        ];
+        let rollups = rollup_channels(&results);
+        let tt = &rollup_for(&rollups, "core").by_test_type["orbit_determination"];
+        assert_eq!((tt.n_rows, tt.n_converged, tt.n_flagged), (3, 2, 1));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("summary.json");
+        write_summary(&rollups, &results, &[], &Default::default(), &path).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let core = v["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["channel"] == "core")
+            .unwrap();
+        assert_eq!(core["by_test_type"]["orbit_determination"]["n_flagged"], 1);
+        assert_eq!(
+            core["by_test_type"]["orbit_determination"]["n_converged"],
+            2
+        );
+    }
+
     // (e5) The summary JSON carries the count, the named rows, and for the axis
     // a floor exception covers (rust radar) the fits with their engine stamp.
     #[test]
@@ -15813,7 +16095,7 @@ mod tests {
         let html = std::fs::read_to_string(&out).unwrap();
 
         // (1) the sibling dataset holds the verbatim serialization.
-        let expected = project_dataset_json(&rows).unwrap();
+        let expected = project_dataset_json(&rows, core_gate()).unwrap();
         let data_path = dir.path().join("report.data.json");
         let data_bytes = std::fs::read(&data_path).unwrap();
         assert_eq!(
@@ -17254,9 +17536,11 @@ mod tests {
         vals.insert(("2020 CD3".to_string(), 0), 0.5);
         let model_gap: BTreeSet<&str> = BTreeSet::new();
         let impactors: BTreeSet<&str> = ["2020 CD3"].into_iter().collect();
+        let no_withheld = HashMap::new();
         let marks = GridMarks {
             model_gap: &model_gap,
             impactors: &impactors,
+            findorb_withheld: &no_withheld,
         };
         for (id, axis) in [("h1-prop", GridAxis::PropKm), ("h2-eph", GridAxis::EphMas)] {
             let tool = GridTool {
@@ -17596,7 +17880,7 @@ mod tests {
         // p50 (20 ms), never the pooled p50 (which would be 400 ms).
         let t1 = build_part2_timing_t1(&rows);
         let od_at = t1
-            .find("orbit determination · per fit")
+            .find("orbit determination · per attempt")
             .expect("T1 OD boundary group");
         let t1_od_row = timing_row_slice(&t1[od_at..], "empyrean");
         assert!(
@@ -17638,7 +17922,7 @@ mod tests {
         assert_eq!(emp_od_channel(&core_only), ("core", true));
         let t1c = build_part2_timing_t1(&core_only);
         let odc_at = t1c
-            .find("orbit determination · per fit")
+            .find("orbit determination · per attempt")
             .expect("T1 OD boundary group (core-only)");
         assert!(
             t1c[odc_at..].contains("core channel"),
@@ -19072,7 +19356,7 @@ mod tests {
         // The boundary names stay visible in the Part 2 timing group labels.
         assert!(
             html.contains("propagation · integrate only")
-                && html.contains("orbit determination · per fit"),
+                && html.contains("orbit determination · per attempt"),
             "the boundary names stay in the timing group labels"
         );
     }
@@ -22196,6 +22480,8 @@ mod tests {
         rust.od_iterations = Some(7);
         let mut core = method_row("Apophis", "core", "first_order", "orbit_determination");
         core.od_converged = Some(false);
+        // A refusal delivers no orbit (a row that did is a flagged fit on a listed ref).
+        core.emp_pos_au = None;
         core.notes = "singular normal matrix".to_string();
         // find_orb folds onto the reference (core) row; low coverage reads as
         // its placeholder fallback, not a fit — an external-tool column with
@@ -23244,7 +23530,7 @@ console.log('ok');
         // find_orb: 3 optical + Apophis radar fit; Bennu radar did not; Ceres never.
         assert_eq!(
             head("findorb/jpl"),
-            "4 of 6 arcs fit \u{b7} 1 no fit \u{b7} 1 not attempted \u{b7} find_orb publishes no covariance, so no closeness metric in this run"
+            "4 of 6 arcs fit \u{b7} 1 no fit \u{b7} 1 not attempted \u{b7} find_orb publishes no closeness metric against JPL in this run"
         );
         // adam-core: no radar arc, so two arcs not attempted, none failed.
         assert_eq!(
@@ -23486,7 +23772,9 @@ console.log('ok');
         assert_eq!(parsed.len(), rows.len(), "same rows, same order");
         for (p, r) in parsed.iter().zip(&rows) {
             assert!(
-                p.keys().all(|k| listed.contains(k.as_str())),
+                p.keys()
+                    .all(|k| listed.contains(k.as_str())
+                        || DATASET_DERIVED_KEYS.contains(&k.as_str())),
                 "a key outside the list"
             );
             assert_eq!(p["object"], r.object);
@@ -23607,7 +23895,8 @@ console.log('ok');
         let fo = od_panel(&panels, "findorb/jpl");
         let t = state_title(&od_arc_row(fo, "Bennu", "+ radar"));
         assert!(
-            t.starts_with("no fit: find_orb used 10/40 observations"),
+            t.starts_with("no fit: placeholder orbit: find_orb used 10/40 observations (25.0%)")
+                && t.ends_with("placeholder-orbit fallback rather than a fit"),
             "{t}"
         );
         let t = state_title(&od_arc_row(fo, "Ceres", "optical"));
@@ -23619,11 +23908,13 @@ console.log('ok');
         // layup: the flag by name and meaning.
         let lay = od_panel(&panels, "layup/jpl");
         let t = state_title(&od_arc_row(lay, "Bennu", "optical"));
-        assert!(
-            t.starts_with("no fit: layup flag 3, FLAG_NO_ROOT_CONVERGED: candidates were produced"),
-            "{t}"
+        // The reason is shown whole, never cut at its first clause.
+        assert_eq!(
+            t.replace("&#39;", "'"),
+            "no fit: layup flag 3, FLAG_NO_ROOT_CONVERGED: candidates were produced, none \
+             converged; no fit of the arc, so no \u{3c7}\u{b2} is shown (the one the row holds is \
+             a failed candidate's)"
         );
-        assert!(!t.contains("no fit of the arc"), "one short sentence: {t}");
     }
 
     #[test]
@@ -23686,6 +23977,125 @@ console.log('ok');
         assert!(
             state_title(&grss_row).contains("20 delay and 30 Doppler"),
             "{grss_row}"
+        );
+    }
+
+    /// The χ²ᵣ cell of an arcs table shows a value only for an arc the row marks fit. A no-fit
+    /// arc that carries a value shows "—" with the value and the reason in the hover, for every
+    /// tool; a fit keeps its value, a no-fit arc without one stays a plain "—". Run 7 showed
+    /// GRSS's last iterate, 3013496199082407362560.000, on a no-fit arc. Mutation: print
+    /// `fmt_num(c.chi2)` unconditionally again and the Bennu GRSS cell is the number.
+    #[test]
+    fn a_no_fit_arc_shows_a_dash_with_its_last_iterate_in_the_hover() {
+        let mut rows = od_counts_run();
+        for r in rows
+            .iter_mut()
+            .filter(|r| r.channel == "core" && r.test_type == "orbit_determination")
+        {
+            match r.object.as_str() {
+                "Bennu" => {
+                    r.grss_converged = Some(false);
+                    r.grss_error = Some("GRSS LSQ did not converge".into());
+                    r.grss_reduced_chi2 = Some(3.013_496_199_082_407e21);
+                }
+                "Didymos" => {
+                    r.grss_converged = Some(false);
+                    r.grss_error = Some("GRSS LSQ did not converge".into());
+                    r.grss_reduced_chi2 = None;
+                }
+                "Apophis" => r.grss_reduced_chi2 = Some(1.234_56),
+                _ => {}
+            }
+        }
+        let panels = od_counts_panels(&rows);
+        let grss = od_panel(&panels, "grss/jpl");
+        let bennu = od_arc_row(grss, "Bennu", "optical");
+        assert!(bennu.contains("oc fail"), "{bennu}");
+        assert!(
+            bennu.contains(
+                "<td class=\"od-d\" title=\"no fit: did not converge; last-iterate χ²ᵣ 3.01e21\">—</td>"
+            ),
+            "{bennu}"
+        );
+        assert!(!bennu.contains("3013496"), "{bennu}");
+        // A fit keeps its number; a no-fit arc with no value is a plain dash.
+        assert!(od_arc_row(grss, "Apophis", "optical").contains(">1.235<"));
+        let didymos = od_arc_row(grss, "Didymos", "optical");
+        assert!(
+            didymos.contains("oc fail") && !didymos.contains("last-iterate"),
+            "{didymos}"
+        );
+        // The value formatter: three significant figures, scientific from 1e6 up.
+        assert_eq!(no_fit_value_text(3.013e21), "3.01e21");
+        assert_eq!(no_fit_value_text(1_234_567.0), "1.23e6");
+        assert_eq!(no_fit_value_text(12.3456), "12.3");
+        assert_eq!(no_fit_value_text(0.5), "0.500");
+    }
+
+    /// One find_orb fit rule on the whole page: a result under find_orb's coverage floor is a
+    /// placeholder orbit, so the overview count, the per-object grid, and the population
+    /// convergence count all read it as no fit (run 7 counted 2008 TC3's 2 of 883 observations as
+    /// a fit in each), and "find_orb publishes no covariance" is gone: the page says what it says
+    /// of every other external tool. Mutation: make `findorb_no_fit_reason` ignore the coverage
+    /// floor and the overview count is 4/6, not 3/6.
+    #[test]
+    fn a_find_orb_placeholder_orbit_is_not_a_fit_anywhere_on_the_page() {
+        let mut rows = od_counts_run();
+        for r in rows
+            .iter_mut()
+            .filter(|r| r.channel == "core" && r.test_type == "orbit_determination")
+        {
+            if r.object == "Didymos" {
+                r.findorb_rms_residual = Some(0.012);
+                r.findorb_n_obs_used = Some(2);
+                r.findorb_n_obs_rejected = Some(881);
+            }
+        }
+        // The overview groups objects by the population their propagation rows name.
+        for o in ["Apophis", "Bennu", "Didymos", "Ceres"] {
+            let mut p = conv_od_row(o, "rust", "propagation");
+            p.dt_days = 10.0;
+            rows.push(p);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("report.html");
+        generate_report(&rows, &[], &out, None, None, &[], &[], None).unwrap();
+        let html = std::fs::read_to_string(&out).unwrap();
+        // Overview, in arcs (the arcs blocks' own counts): of 6 arcs, find_orb fit Apophis and
+        // Bennu (optical) and Apophis (radar); Didymos and Bennu's radar arc are placeholders.
+        assert!(
+            html.contains(
+                "<td class=\"r1c\" title=\"arcs fit of arcs, one per object and arc\">3/6<br/><span class=\"cn-n\">"
+            ),
+            "the overview's find_orb count must be 3/6 arcs"
+        );
+        assert!(!html.contains("\">4/6<br/><span class=\"cn-n\">"));
+        // By-object grid: Didymos's find_orb cell is a ran-but-no-fit ✕ with the
+        // placeholder reason, never "converged" and never "not attempted".
+        let at = html
+            .find("gobjname2\">Didymos</td><td class=\"r1c")
+            .unwrap_or_else(|| {
+                let k = html.find("By object and fitter").unwrap_or(0);
+                panic!("grid row; {}", &html[k..(k + 1500).min(html.len())])
+            });
+        let at = at + "gobjname2\"".len();
+        let row = &html[at..at + html[at..].find("</tr>").expect("row end")];
+        assert!(
+            row.starts_with(
+                ">Didymos</td><td class=\"r1c\" title=\"no fit: placeholder orbit: find_orb used 2/883"
+            ) && row.ends_with("\">✕</td>"),
+            "Didymos find_orb cell: {row}"
+        );
+        assert!(
+            html.contains("converged · no closeness metric against JPL in this run"),
+            "converged find_orb cells use the other tools' wording"
+        );
+        assert!(
+            !html.contains("find_orb publishes no covariance")
+                && !html.contains("publishes no covariance, so")
+                && !html.contains("converged \u{b7} publishes no covariance")
+                && !html.contains("publishes no covariance in this run"),
+            "the find_orb no-covariance statement is false and gone"
         );
     }
 
@@ -24043,6 +24453,8 @@ console.log('ok');
         // The rendered cell on A3: no catalog text in the hover.
         let mut core = method_row("C/2023 A3", "core", "first_order", "orbit_determination");
         core.od_converged = Some(false);
+        // A refusal delivers no orbit (a row that did is a flagged fit on a listed ref).
+        core.emp_pos_au = None;
         core.notes = a3.to_string();
         let html = build_convergence_matrix_html(&[core]);
         let t = title_of(&matrix_row_cells(&html, "C/2023 A3")[0]);
@@ -24054,8 +24466,8 @@ console.log('ok');
     #[test]
     fn a_flagged_fit_counts_as_a_fit() {
         let flagged = ConvergenceCell::Flagged {
-            iterations: 9,
-            rms_arcsec: 1.2,
+            iterations: Some(9),
+            rms_arcsec: Some(1.2),
             reduced_chi2: None,
             same_fit_in: Vec::new(),
         };
@@ -24111,5 +24523,480 @@ console.log('ok');
             title_of(grss),
             "not attempted: no start: no measured IOD scale"
         );
+    }
+
+    // ── One fit rule and the tool's own reason everywhere (item tests) ─────
+
+    /// Item 1. find_orb's own error is a ran-but-no-fit arc with its text as the reason in the
+    /// arcs block (count and cell), the convergence grid, the by-object table and the overview,
+    /// never "not attempted", and the page no longer claims the merge has no failure marker.
+    /// Mutation: drop `findorb_failure_reason` from `findorb_no_fit_reason` and the arc is "not
+    /// attempted" again.
+    #[test]
+    fn a_find_orb_error_is_a_ran_but_no_fit_arc_on_every_surface() {
+        let mut rows = od_counts_run();
+        let mut rust = conv_od_row("2024 BX1", "rust", "orbit_determination");
+        rust.od_converged = Some(true);
+        rust.n_obs_used = Some(30);
+        rows.push(rust);
+        let mut core = conv_od_row("2024 BX1", "core", "orbit_determination");
+        core.findorb_error = Some("find_orb produced no solution (see log above)".to_string());
+        rows.push(core);
+        for o in ["Apophis", "Bennu", "Didymos", "Ceres", "2024 BX1"] {
+            let mut p = conv_od_row(o, "rust", "propagation");
+            p.dt_days = 10.0;
+            rows.push(p);
+        }
+        // Arcs block: 4 fit, 2 no fit (Bennu's radar placeholder and the error), 1 not attempted.
+        let panels = od_counts_panels(&rows);
+        let fo = od_panel(&panels, "findorb/jpl");
+        assert_eq!(
+            summary_of(fo)
+                .split(" · ")
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" · "),
+            "4 of 7 arcs fit · 2 no fit · 1 not attempted"
+        );
+        let t = state_title(&od_arc_row(fo, "2024 BX1", "optical"));
+        assert_eq!(t, "no fit: find_orb produced no solution");
+        // The convergence grid says the same, and the old wording is gone.
+        let grid = build_convergence_matrix_html(&rows);
+        assert!(
+            grid.contains("no fit: find_orb produced no solution\""),
+            "grid"
+        );
+        assert!(!grid.contains("failure marker"));
+        // The whole page: the by-object table's cell and the overview's count.
+        let html = render_rows(&rows);
+        assert!(
+            html.contains("title=\"no fit: find_orb produced no solution\">✕</td>"),
+            "by-object table"
+        );
+        assert!(!html.contains("failure marker") && !html.contains("see log above"));
+        assert!(
+            html.contains("arcs fit of arcs, one per object and arc\">4/7<br/>"),
+            "overview"
+        );
+    }
+
+    /// Item 2. A placeholder orbit's propagation is not compared: in find_orb's pair grids its
+    /// object's cells are hatched with find_orb's reason and the numbers are gone, while another
+    /// object's cells are unchanged. Mutation: delete the `withheld` branch in
+    /// `render_grid_table` and the hatch carries no reason; drop the call to
+    /// `withhold_findorb_placeholder_propagations` and the numbers stay.
+    /// The generator refuses rows that still carry a placeholder orbit's find_orb offsets, so a
+    /// caller that skips `withhold_findorb_placeholder_propagations` cannot render them; after
+    /// the withholding it renders. Mutation: drop the guard in `generate_report_corrected` and
+    /// the first assert fails.
+    #[test]
+    fn the_generator_refuses_a_placeholder_orbits_offsets_left_in_place() {
+        let mut rows = pair_test_rows();
+        for r in rows.iter_mut().filter(|r| r.channel == "core") {
+            r.findorb_vs_horizons_km = Some(7.0);
+        }
+        let mut od = conv_od_row("Apophis", "core", "orbit_determination");
+        od.findorb_rms_residual = Some(0.012);
+        od.findorb_n_obs_used = Some(2);
+        od.findorb_n_obs_rejected = Some(881);
+        rows.push(od);
+        let dir = std::env::temp_dir().join(format!("ev-placeholder-guard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("report.html");
+        let err = generate_report(&rows, &[], &out, None, None, &[], &[], None)
+            .expect_err("placeholder offsets left in place must be refused");
+        assert!(err.contains("placeholder orbit"), "{err}");
+        assert!(!out.exists(), "nothing is written before the refusal");
+        assert!(crate::schema::withhold_findorb_placeholder_propagations(&mut rows) > 0);
+        generate_report(&rows, &[], &out, None, None, &[], &[], None).unwrap();
+        assert!(out.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn find_orbs_grids_do_not_compare_a_placeholder_orbits_propagation() {
+        let mut rows = pair_test_rows();
+        for r in rows.iter_mut().filter(|r| r.channel == "core") {
+            r.findorb_vs_horizons_km = Some(7.0);
+        }
+        let mut od = conv_od_row("Apophis", "core", "orbit_determination");
+        od.findorb_rms_residual = Some(0.012);
+        od.findorb_n_obs_used = Some(2);
+        od.findorb_n_obs_rejected = Some(881);
+        rows.push(od);
+        assert!(crate::schema::withhold_findorb_placeholder_propagations(&mut rows) > 0);
+        let html = build_prop_agreement_grid(&rows);
+        for (tool, refr) in [("findorb", "jpl"), ("empyrean", "findorb")] {
+            let panel = pair_panel_span(&html, "h1-prop", tool, refr);
+            let at = panel.find(">Apophis<").expect("Apophis row");
+            let end = at + panel[at..].find("</tr>").unwrap();
+            let row = &panel[at..end];
+            assert!(
+                row.contains(
+                    "title=\"not compared: placeholder orbit: find_orb used 2/883 observations"
+                ),
+                "{tool}/{refr}: {row}"
+            );
+            assert!(
+                !row.contains("class=\"gc gb"),
+                "{tool}/{refr} still has a value: {row}"
+            );
+            // The other object keeps its numbers.
+            let at = panel.find(">67P<").expect("67P row");
+            let end = at + panel[at..].find("</tr>").unwrap();
+            assert!(
+                panel[at..end].contains("class=\"gc gb"),
+                "{tool}/{refr}: 67P"
+            );
+        }
+        // Another tool's panel is not touched by the withheld cells.
+        let assist = pair_panel_span(&html, "h1-prop", "assist", "jpl");
+        let at = assist.find(">Apophis<").unwrap();
+        assert!(!assist[at..at + assist[at..].find("</tr>").unwrap()].contains("placeholder"));
+    }
+
+    /// Item 3 (contract). The page carries the gate as the server computes it, and the
+    /// client-side outcome table, run under node, reads a core row's `od_converged = false` by
+    /// the grid's rule: a delivered position on a listed ref is "fit, flagged" (with what the
+    /// row holds), anything else the flag as written. Mutation: drop the flagged branch from
+    /// `renderMethodOutcome` and the first assert fails; inject `false` and the second fails.
+    #[test]
+    fn the_client_outcome_table_reads_the_core_verdict_by_the_grids_rule() {
+        let html = render_rows(&pair_test_rows());
+        assert!(
+            html.contains(&format!("const CORE_RECORDS_VERDICT = {};", core_gate())),
+            "the page carries the server's gate"
+        );
+        assert!(!html.contains("CORE_RECORDS_VERDICT_JSON"));
+        // The server rule, every case.
+        let mk = |channel: &str, converged: Option<bool>, pos: bool| {
+            let mut r = method_row("A", channel, "first_order", "orbit_determination");
+            r.od_converged = converged;
+            if !pos {
+                r.emp_pos_au = None;
+            }
+            r
+        };
+        assert!(core_flagged_fit(&mk("core", Some(false), true), true));
+        assert!(!core_flagged_fit(&mk("core", Some(false), true), false));
+        assert!(!core_flagged_fit(&mk("core", Some(false), false), true));
+        assert!(!core_flagged_fit(&mk("core", Some(true), true), true));
+        assert!(!core_flagged_fit(&mk("python", Some(false), true), true));
+        assert!(core_od_is_fit(&mk("core", Some(true), false), false));
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "node is not on this CI runner image: the client table test cannot run"
+            );
+            eprintln!("node not found: skipping the client outcome-table test locally");
+            return;
+        }
+        let mut with_iter = mk("core", Some(false), true);
+        with_iter.object = "WithCounts".to_string();
+        with_iter.od_iterations = Some(9);
+        with_iter.od_rms_combined_arcsec = Some(1.209);
+        with_iter.od_reduced_chi2 = Some(1.09);
+        let mut bare = mk("core", Some(false), true);
+        bare.object = "NoCounts".to_string();
+        let mut refused = mk("core", Some(false), false);
+        refused.object = "Refused".to_string();
+        refused.notes = "uncertainty method SecondOrder has no honest implementation on determine_object (a whole sentence)"
+            .to_string();
+        let mut silent = mk("core", Some(false), false);
+        silent.object = "Silent".to_string();
+        silent.notes = String::new();
+        let mut python = mk("python", Some(false), true);
+        python.object = "Binding".to_string();
+        let mut ok = mk("core", Some(true), true);
+        ok.object = "Converged".to_string();
+        let list = [with_iter, bare, refused, silent, python, ok];
+        let run = |gate: bool| -> String {
+            // The rows the page fetches: the dataset projection under the gate.
+            let rows: serde_json::Value =
+                serde_json::from_str(&project_dataset_json(&list, gate).unwrap()).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let script = dir.path().join("outcome.js");
+            let js = format!(
+                "const METHOD_ORDER = ['none','first_order','second_order','auto','sigma_point','monte_carlo','gaussian_mixture'];\n\
+                 const results = {};\n\
+                 const store = {{}};\n\
+                 const document = {{ getElementById: (id) => (store[id] = store[id] || {{ innerHTML: '' }}) }};\n\
+                 {}\n\
+                 console.log(store['method-outcome-body'].innerHTML);\n",
+                rows,
+                method_render_js(gate)
+            );
+            std::fs::write(&script, js).unwrap();
+            let out = std::process::Command::new("node")
+                .arg(&script)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let cell = |out: &str, obj: &str| -> String {
+            let at = out
+                .find(&format!(">{obj}</td>"))
+                .unwrap_or_else(|| panic!("{obj}"));
+            out[at..at + out[at..].find("</tr>").unwrap()].to_string()
+        };
+        let on = run(true);
+        let full = cell(&on, "WithCounts");
+        assert!(
+            full.contains("fit, flagged") && full.contains(
+                "fit, flagged: 9 iterations, RMS 1.209\u{2033}, reduced \u{3c7}\u{b2} 1.09. The engine's acceptance check did not pass this fit; the core runner records that verdict in place of convergence and gives no reason."
+            ),
+            "{full}"
+        );
+        let bare_cell = cell(&on, "NoCounts");
+        assert!(
+            bare_cell.contains("title=\"fit, flagged. The engine's acceptance check"),
+            "{bare_cell}"
+        );
+        // A row the engine refused is "not delivered" with the runner's whole reason, and a
+        // row with no appended text says the runner recorded none.
+        let refused_cell = cell(&on, "Refused");
+        assert!(
+            refused_cell.contains("not delivered")
+                && !refused_cell.contains("did not converge")
+                && refused_cell.contains("title=\"uncertainty method SecondOrder has no honest implementation on determine_object (a whole sentence)\"")
+                && refused_cell.contains("<span class=\"fc-sub\">uncertainty method SecondOrder"),
+            "{refused_cell}"
+        );
+        let silent_cell = cell(&on, "Silent");
+        assert!(
+            silent_cell.contains("not delivered")
+                && silent_cell.contains("the core runner recorded no reason"),
+            "{silent_cell}"
+        );
+        assert!(cell(&on, "Binding").contains("did not converge"));
+        assert!(cell(&on, "Converged").contains("fit converged"));
+        // An unlisted ref reads the flag as written.
+        let off = run(false);
+        assert!(cell(&off, "WithCounts").contains("did not converge"));
+        assert!(cell(&off, "Refused").contains("did not converge"));
+        assert!(!off.contains("not delivered"));
+        assert!(!off.contains("fit, flagged"));
+    }
+
+    /// Item 3 (delivery tallies). A flagged core row delivers its fit on a listed ref; a core
+    /// refusal (no position) does not. Mutation: drop the `core_flagged_fit` arm in
+    /// `od_delivery` and the flagged row is "not delivered" again.
+    #[test]
+    fn a_flagged_core_row_delivers_its_fit_in_the_delivery_tallies() {
+        let mut flagged = method_row("A", "core", "first_order", "orbit_determination");
+        flagged.od_converged = Some(false);
+        assert_eq!(od_delivery(&flagged), Delivery::Delivered);
+        flagged.emp_pos_au = None;
+        assert_eq!(od_delivery(&flagged), Delivery::NotDelivered);
+        let mut other = method_row("A", "python", "first_order", "orbit_determination");
+        other.od_converged = Some(false);
+        assert_eq!(od_delivery(&other), Delivery::NotDelivered);
+    }
+
+    /// Item 4. The overview and the population counts are arcs, the very counts the arcs blocks
+    /// state, never rows across the uncertainty methods. Extra method rows must not move them.
+    /// Mutation: make `arcs_fit` return the not-fit count and both asserts fail.
+    #[test]
+    fn the_overview_and_population_counts_are_arcs_not_rows() {
+        let mut rows = od_counts_run();
+        // The method axis: the same arcs again, once per method row.
+        let tagged: Vec<ValidationResult> = rows
+            .iter()
+            .filter(|r| r.test_type == "orbit_determination")
+            .map(|r| {
+                let mut t = r.clone();
+                t.propagation_uncertainty = Some("first_order_detection_on".to_string());
+                t
+            })
+            .collect();
+        rows.extend(tagged);
+        for o in ["Apophis", "Bennu", "Didymos", "Ceres"] {
+            let mut p = conv_od_row(o, "rust", "propagation");
+            p.dt_days = 10.0;
+            if o == "Ceres" {
+                p.population = "MBA".to_string();
+            }
+            rows.push(p);
+        }
+        let html = render_rows(&rows);
+        // 6 arcs: empyrean fit 5, find_orb fit 3 (Bennu's radar arc is a placeholder, Didymos fit...).
+        assert!(
+            html.contains("arcs fit of arcs, one per object and arc\">5/6<br/>"),
+            "empyrean overview"
+        );
+        let panels = od_counts_panels(&rows);
+        let fo = summary_of(od_panel(&panels, "findorb/jpl"));
+        assert!(fo.starts_with("4 of 6 arcs fit"), "{fo}");
+        assert!(
+            html.contains("arcs fit of arcs, one per object and arc\">4/6<br/>"),
+            "find_orb overview matches its arcs block"
+        );
+        // Population cells: NEO has 3 optical + 2 radar arcs, find_orb fit 4 of them.
+        assert!(
+            html.contains("<td class=\"od-d\">4/5</td>"),
+            "NEO population"
+        );
+    }
+
+    /// Item 5. layup's reason is shown whole in the arcs hover, an `layup_error` is the reason
+    /// when present (no flag, no re-run advice, no claim of a χ² the row does not hold), and a
+    /// flag with no name says so without advice. Mutation: drop the `layup_error` early return
+    /// and the cell says "returned flag ≠ 0" again.
+    #[test]
+    fn a_layup_reason_is_whole_and_an_error_is_the_reason() {
+        let mut err = conv_od_row("Eros", "core", "orbit_determination");
+        err.layup_converged = Some(false);
+        err.layup_error = Some("orbitfit exit 1: ValueError: too many rows".to_string());
+        match layup_convergence_cell(&err) {
+            ConvergenceCell::NotConverged { reason } => {
+                assert_eq!(
+                    reason.as_deref(),
+                    Some("orbitfit exit 1: ValueError: too many rows")
+                );
+            }
+            _ => panic!("an error is a ran-but-no-fit arc"),
+        }
+        // A flag-4 arc with no chi-square on the row claims none.
+        let mut flag = conv_od_row("X", "core", "orbit_determination");
+        flag.layup_converged = Some(false);
+        flag.layup_flag = Some(4);
+        flag.layup_flag_name = Some("FLAG_BUILDUP_FAILED".to_string());
+        flag.layup_flag_meaning =
+            Some("primary interval converged; the incremental build-up did not".to_string());
+        let ConvergenceCell::NotConverged { reason: Some(why) } = layup_convergence_cell(&flag)
+        else {
+            panic!("a flag-4 arc is no fit");
+        };
+        assert_eq!(
+            why,
+            "layup flag 4, FLAG_BUILDUP_FAILED: primary interval converged; the incremental \
+             build-up did not; no fit of the arc"
+        );
+        flag.layup_flag_name = None;
+        flag.layup_flag_meaning = None;
+        let ConvergenceCell::NotConverged { reason: Some(why) } = layup_convergence_cell(&flag)
+        else {
+            panic!();
+        };
+        assert!(!why.contains("re-run"), "{why}");
+        flag.layup_flag = None;
+        let ConvergenceCell::NotConverged { reason: Some(why) } = layup_convergence_cell(&flag)
+        else {
+            panic!();
+        };
+        assert!(
+            !why.contains("re-run") && why.contains("no flag value"),
+            "{why}"
+        );
+        // The arcs hover: the whole reason, past its first "; ".
+        let mut rows = od_counts_run();
+        flag.layup_flag = Some(4);
+        flag.layup_flag_name = Some("FLAG_BUILDUP_FAILED".to_string());
+        flag.layup_flag_meaning =
+            Some("primary interval converged; the incremental build-up did not".to_string());
+        flag.object = "Bennu".to_string();
+        rows.retain(|r| {
+            !(r.channel == "core" && r.object == "Bennu" && r.test_type == "orbit_determination")
+        });
+        rows.push(flag);
+        let panels = od_counts_panels(&rows);
+        let t = state_title(&od_arc_row(
+            od_panel(&panels, "layup/jpl"),
+            "Bennu",
+            "optical",
+        ));
+        assert!(
+            t.contains("primary interval converged; the incremental build-up did not"),
+            "{t}"
+        );
+    }
+
+    /// Item 8. A tool whose runner is never handed the optical+radar arc says so on a radar arc;
+    /// find_orb and GRSS, which are handed it, do not claim they were not; an optical arc keeps
+    /// its old reason. Mutation: drop `radar_arc_not_handed` and the radar reasons fall back to
+    /// "the object was not in the set ... was run over".
+    #[test]
+    fn a_radar_arcs_not_attempted_reason_states_what_the_runner_was_handed() {
+        let radar = conv_od_row("Apophis", "core", "orbit_determination_radar");
+        let optical = conv_od_row("Apophis", "core", "orbit_determination");
+        let why = |c: ConvergenceCell| match c {
+            ConvergenceCell::NotAttempted { reason } => reason,
+            _ => panic!("expected not attempted"),
+        };
+        for (key, label, needle) in [
+            ("layup", "layup", "layup's runner fits optical arcs only"),
+            (
+                "adam-core",
+                "adam-core",
+                "adam-core's runner fits optical arcs only",
+            ),
+            (
+                "adam-core-rust",
+                "adam-core",
+                "Rust-API runner fits the plan's optical",
+            ),
+            (
+                "orbfit",
+                "OrbFit",
+                "OrbFit's runner fits the plan's optical",
+            ),
+            (
+                "kete",
+                "kete",
+                "kete's runner does not replay the optical+radar arc",
+            ),
+        ] {
+            let r = why(fitter_convergence_cell(key, label, Some(&radar)));
+            assert!(r.contains(needle), "{key}: {r}");
+            assert!(
+                !r.contains("outside the fixture set") && !r.contains("not in the set"),
+                "{r}"
+            );
+            let o = why(fitter_convergence_cell(key, label, Some(&optical)));
+            assert!(
+                o.contains("was run over"),
+                "an optical arc keeps its reason, {key}: {o}"
+            );
+        }
+        for (key, label) in [("findorb", "find_orb"), ("grss", "GRSS")] {
+            let r = why(fitter_convergence_cell(key, label, Some(&radar)));
+            assert!(
+                r.contains("is handed optical+radar arcs") && !r.contains("not in the set"),
+                "{key}: {r}"
+            );
+        }
+    }
+
+    /// Item 9. GRSS and kete decide "a fit" by the one rule the CLI scorer reads: GRSS with an
+    /// RMS and no convergence flag is a record that is not read as a fit; kete's error beside a
+    /// converged flag is no fit with the error as the reason. Mutation: restore the old GRSS arm
+    /// (`None if rms.is_some()` is converged) and the first assert fails.
+    #[test]
+    fn the_grss_and_kete_cells_share_the_scorers_rule() {
+        let mut g = conv_od_row("A", "core", "orbit_determination");
+        g.grss_rms_arcsec = Some(0.4);
+        assert!(!g.grss_is_a_fit());
+        assert!(matches!(
+            grss_convergence_cell(&g),
+            ConvergenceCell::NotConverged { .. }
+        ));
+        g.grss_converged = Some(true);
+        assert!(g.grss_is_a_fit() && grss_convergence_cell(&g).is_fit());
+        let mut k = conv_od_row("A", "core", "orbit_determination");
+        k.kete_od_converged = Some(true);
+        k.kete_od_error = Some("ValueError: x".to_string());
+        assert!(!k.kete_is_a_fit());
+        assert!(!kete_convergence_cell(&k).is_fit());
+        k.kete_od_error = None;
+        assert!(k.kete_is_a_fit() && kete_convergence_cell(&k).is_fit());
     }
 }

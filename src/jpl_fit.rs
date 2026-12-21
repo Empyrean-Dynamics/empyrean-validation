@@ -153,13 +153,55 @@ pub struct GrssFailure {
     pub attempted: bool,
 }
 
+/// `s`'s first line shortened to at most `max` characters at a word boundary, ending with `…`
+/// when it was shortened: a category or a hover never ends mid-word. A single word longer than
+/// `max` is kept whole.
+pub fn shorten_at_word(s: &str, max: usize) -> String {
+    let line = s.lines().next().unwrap_or("").trim();
+    if line.chars().count() <= max {
+        return line.to_string();
+    }
+    let kept: String = line.chars().take(max.saturating_sub(1)).collect();
+    // A cut that lands on a space is already between words.
+    let at_boundary = line
+        .chars()
+        .nth(kept.chars().count())
+        .is_some_and(char::is_whitespace);
+    let cut = if at_boundary {
+        kept.as_str()
+    } else {
+        match kept.rfind(char::is_whitespace) {
+            Some(i) => &kept[..i],
+            // One long word: keep it whole.
+            None => {
+                let first = line.split_whitespace().next().unwrap_or(line);
+                if first == line {
+                    return line.to_string();
+                }
+                first
+            }
+        }
+    };
+    format!("{}\u{2026}", cut.trim_end())
+}
+
+/// The category kete's failure is grouped under on the orbit-determination card: its exception,
+/// message kept (`fit failed: ValueError: The observations do not constrain the fit
+/// parameters ...`), never cut mid-word.
+pub fn kete_failure_category(error: &str) -> String {
+    shorten_at_word(
+        &format!("fit failed: {}", error.lines().next().unwrap_or("").trim()),
+        90,
+    )
+}
+
 /// Name a GRSS failure by its kind. Each kind has its own category (`no start`,
 /// `crashed: ...`, `timed out: ...`, `fit failed: <ExceptionType>: ...`, `did not converge`). An
 /// error with no kind (data from before the runner wrote it), or one the harness does not know,
 /// shows its own first line under that line, and is never relabelled `did not converge`.
 pub fn grss_failure(kind: Option<&str>, error: &str) -> GrssFailure {
     let line = error.lines().next().unwrap_or("").trim().to_string();
-    let take = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+    let take = |s: &str, n: usize| shorten_at_word(s, n);
     // What a category keeps of a message: up to the first comma or bracket.
     let head = |s: &str| take(s[..s.find([',', '(']).unwrap_or(s.len())].trim(), 70);
     match kind {
@@ -352,6 +394,11 @@ pub fn tool_fit(tool: &str, r: &ValidationResult, engine: &dyn crate::adapter::E
     let fit = |f: ToolFit| Outcome::Fit(Box::new(f));
     match tool {
         "findorb" => {
+            // find_orb's own error, or its placeholder orbit under the coverage floor, is
+            // not a fit: the one rule the report's cells and counts read.
+            if let Some(why) = r.findorb_no_fit_reason() {
+                return Outcome::Refused(why);
+            }
             let Some(state) = six(&r.findorb_state_vector) else {
                 return Outcome::Absent;
             };
@@ -456,10 +503,11 @@ pub fn tool_fit(tool: &str, r: &ValidationResult, engine: &dyn crate::adapter::E
             else {
                 return Outcome::Absent;
             };
+            // The same rule the convergence grid reads: converged and no error.
             if let Some(e) = &r.grss_error {
                 return Outcome::Refused(grss_failure(r.grss_error_kind.as_deref(), e).reason);
             }
-            if r.grss_converged != Some(true) {
+            if !r.grss_is_a_fit() {
                 return Outcome::Refused("did not converge".to_string());
             }
             let nongrav = match recorded_model(
@@ -521,6 +569,11 @@ pub fn tool_fit(tool: &str, r: &ValidationResult, engine: &dyn crate::adapter::E
             })
         }
         "layup" => {
+            // An error layup wrote is its reason for no fit, read before its state, as for
+            // find_orb and kete; the same text the grid and the card show.
+            if let Some(why) = r.layup_error_shown() {
+                return Outcome::Refused(why);
+            }
             let (Some(epoch), Some(state)) = (r.layup_epoch_mjd_tdb, six(&r.layup_state_bcart_eq))
             else {
                 return Outcome::Absent;
@@ -568,10 +621,15 @@ pub fn tool_fit(tool: &str, r: &ValidationResult, engine: &dyn crate::adapter::E
             })
         }
         "kete" => {
-            let Some(converged) = r.kete_od_converged else {
+            // The same rule the convergence grid reads: an error beside a converged flag is
+            // not a fit, and the error is the reason.
+            if let Some(e) = &r.kete_od_error {
+                return Outcome::Refused(e.clone());
+            }
+            let Some(_) = r.kete_od_converged else {
                 return Outcome::Absent;
             };
-            if !converged {
+            if !r.kete_is_a_fit() {
                 return Outcome::Refused("did not converge".to_string());
             }
             // The model kete's fit ended with, as its runner wrote it: the A1 to A3 the fit
@@ -1504,6 +1562,33 @@ mod tests {
         assert!(usable(&nan).unwrap_err().contains("non-finite"));
     }
 
+    /// find_orb under its 50% coverage floor wrote a placeholder orbit, not a fit: the tool's
+    /// fit is refused by name, and a fit at or over the floor is read as before. Mutation: drop
+    /// the floor check in the `findorb` arm and the 2-of-883 row becomes a fit.
+    #[test]
+    fn a_find_orb_result_under_its_coverage_floor_is_refused_not_compared() {
+        let placeholder = |used: u32, rejected: u32| {
+            row_with(|r| {
+                r.findorb_state_vector = Some([1.0, 2.0, 3.0, 0.1, 0.2, 0.3]);
+                r.findorb_epoch_jd_tt = Some(2_460_000.5);
+                r.findorb_n_obs_used = Some(used);
+                r.findorb_n_obs_rejected = Some(rejected);
+            })
+        };
+        match tool_fit("findorb", &placeholder(2, 881)) {
+            Outcome::Refused(why) => {
+                assert!(why.contains("placeholder-orbit fallback"), "{why}");
+                assert!(why.contains("2/883"), "{why}");
+            }
+            other => panic!("an under-floor find_orb result must be refused, got {other:?}"),
+        }
+        // Exactly at the floor is not under it: the row proceeds to the epoch conversion
+        // (a refusal there names the epoch, never the placeholder).
+        if let Outcome::Refused(why) = tool_fit("findorb", &placeholder(50, 50)) {
+            assert!(!why.contains("placeholder"), "{why}");
+        }
+    }
+
     #[test]
     fn a_refused_covariance_is_named_on_the_fit_not_dropped_silently() {
         let mut bad = spd();
@@ -1850,6 +1935,18 @@ mod tests {
         }
         match tool_fit("layup", &base(&[("A2", f64::NAN)])) {
             Outcome::Refused(why) => assert!(why.contains("not finite")),
+            other => panic!("{other:?}"),
+        }
+        // An error layup wrote is refused with the text the grid and card show, even on a row
+        // with no state. Mutation: move the error read below the state read and this row is
+        // Absent.
+        let errored = row_with(|r| {
+            r.layup_error = Some("orbitfit exit 1: ValueError: too many rows".to_string());
+        });
+        match tool_fit("layup", &errored) {
+            Outcome::Refused(why) => {
+                assert_eq!(why, "orbitfit exit 1: ValueError: too many rows");
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -2403,5 +2500,94 @@ mod tests {
             (rotated / expected - 1.0).abs() < 0.5,
             "var(i) = {rotated}, expected about {expected}"
         );
+    }
+
+    /// find_orb's own error is not a fit: the tool_fit refuses it with find_orb's text (less the
+    /// pointer to a log the page does not have), before it reads any state the row carries.
+    /// Mutation: drop `findorb_failure_reason` from `findorb_no_fit_reason` and the row, which
+    /// carries a state, is read as a fit (or an absence) instead of refused by name.
+    #[test]
+    fn a_find_orb_error_is_refused_with_its_own_text() {
+        let r = row_with(|r| {
+            r.findorb_state_vector = Some([1.0, 2.0, 3.0, 0.1, 0.2, 0.3]);
+            r.findorb_epoch_jd_tt = Some(2_460_000.5);
+            r.findorb_error = Some("find_orb produced no solution (see log above)".to_string());
+        });
+        match tool_fit("findorb", &r) {
+            Outcome::Refused(why) => assert_eq!(why, "find_orb produced no solution"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// GRSS and kete decide "a fit" by one rule in the grid and here: converged and no error.
+    /// kete's error beside a converged flag is refused with the error; GRSS with an RMS and no
+    /// flag is refused. Mutation: restore the old kete arm (`converged` alone) and the first
+    /// assert fails.
+    #[test]
+    fn grss_and_kete_are_fits_only_when_converged_with_no_error() {
+        let refused = |o: Outcome| match o {
+            Outcome::Refused(why) => why,
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        let kete = row_with(|r| {
+            r.kete_pos_au = Some([1.0, 2.0, 3.0]);
+            r.t_mjd_tdb = 61_000.0;
+            r.kete_od_converged = Some(true);
+            r.kete_od_error = Some("ValueError: no constraint".to_string());
+        });
+        assert_eq!(
+            refused(tool_fit("kete", &kete)),
+            "ValueError: no constraint",
+            "an error beside a converged flag is not a fit"
+        );
+        assert!(!kete.kete_is_a_fit());
+        let grss = row_with(|r| {
+            r.grss_epoch_mjd_tdb = Some(59_000.0);
+            r.grss_pos_au = Some([1.0, 2.0, 3.0]);
+            r.grss_vel_au_d = Some([0.1, 0.2, 0.3]);
+            r.grss_rms_arcsec = Some(0.4);
+        });
+        assert!(refused(tool_fit("grss", &grss)).contains("did not converge"));
+        assert!(!grss.grss_is_a_fit(), "an RMS with no flag is not a fit");
+    }
+
+    /// A reason shortened for a category never ends mid-word: it ends on a word and an ellipsis.
+    /// Mutation: take 70 characters again and the cut lands inside "parameters".
+    #[test]
+    fn a_shortened_reason_never_ends_mid_word() {
+        let long = "ValueError: The observations do not constrain the fit parameters and more words follow";
+        for max in 20..long.len() {
+            let t = shorten_at_word(long, max);
+            if t == long {
+                continue;
+            }
+            assert!(t.ends_with('\u{2026}'), "{t}");
+            let kept = t.trim_end_matches('\u{2026}');
+            assert!(
+                long.starts_with(kept) && long[kept.len()..].starts_with(char::is_whitespace),
+                "cut inside a word at {max}: {t}"
+            );
+            assert!(t.chars().count() <= max.max(12), "{t}");
+        }
+        assert_eq!(shorten_at_word("short", 70), "short");
+        // One long word is kept whole.
+        assert_eq!(
+            shorten_at_word("Supercalifragilistic", 8),
+            "Supercalifragilistic"
+        );
+    }
+
+    /// kete's failure keeps its exception and its message under the card's category, as GRSS's
+    /// does. Mutation: cut at the first colon again and the category is just "ValueError".
+    #[test]
+    fn kete_failure_category_keeps_the_message() {
+        let c = kete_failure_category(
+            "ValueError: The observations do not constrain the fit parameters [\"p\", \"f\"]; fix them",
+        );
+        assert!(
+            c.starts_with("fit failed: ValueError: The observations do not constrain the fit"),
+            "{c}"
+        );
+        assert!(c.ends_with('\u{2026}') || c.ends_with("them"), "{c}");
     }
 }

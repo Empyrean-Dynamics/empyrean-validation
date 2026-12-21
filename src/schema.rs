@@ -2372,7 +2372,218 @@ pub struct AdamCoreFields {
     pub converged: Option<bool>,
 }
 
+/// Each object whose find_orb result is a placeholder orbit (under the observation-coverage
+/// floor), with the one reason [`ValidationResult::findorb_placeholder_reason`] gives. Read off
+/// the object's optical orbit-determination row of the reference channel, the row that carries
+/// find_orb's observation counts; find_orb propagates that fit.
+#[must_use]
+pub fn findorb_placeholder_objects(
+    rows: &[ValidationResult],
+) -> std::collections::BTreeMap<String, String> {
+    rows.iter()
+        .filter(|r| r.channel == "core" && r.test_type == "orbit_determination")
+        .filter_map(|r| Some((r.object.clone(), r.findorb_placeholder_reason()?)))
+        .collect()
+}
+
+/// The layup runner keeps the last three lines of orbitfit's output, joined with " | ", and cuts
+/// the whole to this many characters (`runners/layup/run_layup.py`).
+pub const LAYUP_ERROR_CAP_CHARS: usize = 400;
+
+/// find_orb propagates and observes from its own fit. For an object whose fit is a placeholder
+/// orbit ([`findorb_placeholder_objects`]) those propagations and ephemerides are the
+/// placeholder's, not a fit's, so every reference-channel propagation and ephemeris row of the
+/// object has them cleared: no grid, card, count or client table reads them. Timing is kept (time
+/// spent is real). Returns the number of rows changed. Idempotent.
+pub fn withhold_findorb_placeholder_propagations(rows: &mut [ValidationResult]) -> usize {
+    let placeholders = findorb_placeholder_objects(rows);
+    let mut n = 0;
+    for r in rows.iter_mut() {
+        if !findorb_offsets_withheld_on(r, &placeholders) {
+            continue;
+        }
+        let had = r.has_findorb_propagation_offsets();
+        r.findorb_vs_horizons_km = None;
+        r.emp_vs_findorb_km = None;
+        r.findorb_separation_arcsec = None;
+        r.findorb_d_ra_arcsec = None;
+        r.findorb_d_dec_arcsec = None;
+        r.findorb_d_rho_km = None;
+        n += usize::from(had);
+    }
+    n
+}
+
+/// Whether `r` is a row whose find_orb offsets [`withhold_findorb_placeholder_propagations`]
+/// clears: a reference-channel propagation or ephemeris row of a placeholder object.
+fn findorb_offsets_withheld_on(
+    r: &ValidationResult,
+    placeholders: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    r.channel == "core"
+        && matches!(r.test_type.as_str(), "propagation" | "ephemeris")
+        && placeholders.contains_key(&r.object)
+}
+
+/// The rows that still carry find_orb offsets of a placeholder orbit: zero once
+/// [`withhold_findorb_placeholder_propagations`] has run. The report generator refuses rows
+/// where this is not zero, so no caller can render a placeholder's offsets by skipping it.
+#[must_use]
+pub fn findorb_placeholder_offsets_left(rows: &[ValidationResult]) -> usize {
+    let placeholders = findorb_placeholder_objects(rows);
+    rows.iter()
+        .filter(|r| findorb_offsets_withheld_on(r, &placeholders))
+        .filter(|r| r.has_findorb_propagation_offsets())
+        .count()
+}
+
 impl ValidationResult {
+    /// Whether the row carries any of find_orb's propagation or ephemeris offsets.
+    #[must_use]
+    pub fn has_findorb_propagation_offsets(&self) -> bool {
+        self.findorb_vs_horizons_km.is_some()
+            || self.emp_vs_findorb_km.is_some()
+            || self.findorb_separation_arcsec.is_some()
+            || self.findorb_d_ra_arcsec.is_some()
+            || self.findorb_d_dec_arcsec.is_some()
+            || self.findorb_d_rho_km.is_some()
+    }
+
+    /// find_orb used under half of the observations it was given (the 50% coverage
+    /// floor): its placeholder-orbit fallback, not a fit. The one rule every place
+    /// that counts, scores or shows a find_orb fit reads.
+    #[must_use]
+    pub fn findorb_under_coverage_floor(&self) -> bool {
+        self.findorb_coverage()
+            .is_some_and(|(used, total)| total > 0 && f64::from(used) / f64::from(total) < 0.5)
+    }
+
+    /// `(used, used + rejected)` observations find_orb recorded, when it recorded both.
+    #[must_use]
+    pub fn findorb_coverage(&self) -> Option<(u32, u32)> {
+        match (self.findorb_n_obs_used, self.findorb_n_obs_rejected) {
+            (Some(used), Some(rejected)) => Some((used, used + rejected)),
+            _ => None,
+        }
+    }
+
+    /// Why find_orb's result on this row is not a fit, when it is under the coverage
+    /// floor: the reason the convergence cell, the card and the RMS table all give. The
+    /// text before the colon is the category the card groups objects by.
+    #[must_use]
+    pub fn findorb_placeholder_reason(&self) -> Option<String> {
+        if !self.findorb_under_coverage_floor() {
+            return None;
+        }
+        let (used, total) = self.findorb_coverage()?;
+        Some(format!(
+            "placeholder orbit: find_orb used {used}/{total} observations ({:.1}%), below the \
+             50% coverage floor, so it returned its placeholder-orbit fallback rather than a fit",
+            100.0 * f64::from(used) / f64::from(total)
+        ))
+    }
+
+    /// find_orb's own error on this row, as the page shows it: the runner's text whole,
+    /// less the trailing pointer to a log the page does not carry. `Some` means find_orb
+    /// ran on the arc and produced no solution.
+    #[must_use]
+    pub fn findorb_failure_reason(&self) -> Option<String> {
+        let e = self.findorb_error.as_deref()?.trim();
+        let shown = e.strip_suffix("(see log above)").map_or(e, str::trim_end);
+        // An error that is nothing but the pointer keeps its text.
+        Some(if shown.is_empty() { e } else { shown }.to_string()).filter(|t| !t.is_empty())
+    }
+
+    /// Why find_orb's result on this row is not a fit, when it is not: its own error
+    /// (it ran and produced no solution) or the placeholder-orbit fallback under the
+    /// coverage floor. The one reason every cell, count and table gives.
+    #[must_use]
+    pub fn findorb_no_fit_reason(&self) -> Option<String> {
+        self.findorb_failure_reason()
+            .or_else(|| self.findorb_placeholder_reason())
+    }
+
+    /// Whether find_orb ran on this arc: it wrote a fit, an observation count or an
+    /// error. A row with none of the three was never handed to find_orb.
+    #[must_use]
+    pub fn findorb_attempted(&self) -> bool {
+        self.findorb_rms_residual.is_some()
+            || self.findorb_n_obs_used.is_some()
+            || self.findorb_error.is_some()
+    }
+
+    /// Whether find_orb's result on this row is a fit: it wrote a post-fit RMS, wrote
+    /// no error and was not under the coverage floor. The one rule every place that
+    /// counts, scores or shows a find_orb fit reads.
+    #[must_use]
+    pub fn findorb_is_a_fit(&self) -> bool {
+        self.findorb_rms_residual.is_some() && self.findorb_no_fit_reason().is_none()
+    }
+
+    /// layup's error as the page shows it, everywhere it is shown: the run's name
+    /// (`orbitfit exit 1`) and the exception its traceback ends on, never a traceback
+    /// frame. A `raise Name("message` piece reads `Name: message`. The text ends in "…"
+    /// where the runner cut it at [`LAYUP_ERROR_CAP_CHARS`].
+    #[must_use]
+    pub fn layup_error_shown(&self) -> Option<String> {
+        let e = self.layup_error.as_deref()?;
+        let line = e.lines().next().unwrap_or("").trim();
+        let cut = e.chars().count() >= LAYUP_ERROR_CAP_CHARS;
+        let shown = match line.rsplit_once(" | ") {
+            Some((head, last)) => {
+                let run = head.split(':').next().unwrap_or(head).trim();
+                let last = last.trim();
+                let exception = match last.strip_prefix("raise ") {
+                    Some(raised) => {
+                        // `raise X(...) from e` names its cause after the call; the message is
+                        // the call's argument.
+                        let raised = raised
+                            .rsplit_once(") from ")
+                            .map_or(raised, |(call, _)| call);
+                        match raised.split_once('(') {
+                            Some((name, msg)) => {
+                                // A string prefix (f"", r"", b"") is source, not message.
+                                let msg = msg
+                                    .strip_prefix(['f', 'r', 'b', 'F', 'R', 'B'])
+                                    .filter(|m| m.starts_with(['"', '\'']))
+                                    .unwrap_or(msg);
+                                format!(
+                                    "{}: {}",
+                                    name.trim(),
+                                    msg.trim_start_matches(['"', '\''])
+                                        .trim_end_matches([')', '"', '\''])
+                                )
+                            }
+                            None => raised.to_string(),
+                        }
+                    }
+                    None => last.to_string(),
+                };
+                format!("{run}: {exception}")
+            }
+            None => line.to_string(),
+        };
+        Some(if cut {
+            format!("{}\u{2026}", shown.trim_end())
+        } else {
+            shown
+        })
+    }
+
+    /// Whether GRSS's result on this row is a fit: it recorded convergence and no
+    /// error. A row with an RMS but no convergence flag is not read as a fit.
+    #[must_use]
+    pub fn grss_is_a_fit(&self) -> bool {
+        self.grss_error.is_none() && self.grss_converged == Some(true)
+    }
+
+    /// Whether kete's result on this row is a fit: it recorded convergence and no
+    /// error (an error beside a converged flag is not a fit).
+    #[must_use]
+    pub fn kete_is_a_fit(&self) -> bool {
+        self.kete_od_error.is_none() && self.kete_od_converged == Some(true)
+    }
+
     /// Whether layup's chi-square on this row is a fit of the whole arc. A row
     /// carrying layup's flag answers by [`LAYUP_WHOLE_ARC_FIT_FLAGS`]; a row from
     /// before the flag was recorded is a fit unless layup said it did not converge.
@@ -3734,5 +3945,170 @@ mod tests {
                 "{key} must not be a cleared plan key either"
             );
         }
+    }
+
+    /// find_orb's own error is a ran-but-no-fit arc with its text as the reason, the pointer
+    /// to a log the page does not carry dropped and nothing else cut; a row with an RMS and an
+    /// error is not a fit; a row with neither a fit, a count nor an error was never handed to it.
+    /// layup's error reads as its run and exception, never a traceback frame, and says where the
+    /// runner cut it. The shapes are run 7's: orbitfit's last three output lines joined with
+    /// " | " and cut at 400 characters. Mutations: show the first piece instead of the last, or
+    /// drop the "…", and an assert fails.
+    #[test]
+    fn a_layup_error_shows_its_exception_and_where_the_runner_cut_it() {
+        let mut r = ValidationResult::empty();
+        assert_eq!(r.layup_error_shown(), None);
+        let frame = format!(
+            "  File \"/home/runner/work/{}/layup/utilities/data_processing_utilities.py\", line 633, in create_chunks",
+            "x/".repeat(109)
+        );
+        let full = format!(
+            "orbitfit exit 1: {frame} |     raise ValueError(\"At least one object has more rows than the max allowed number of rows\")"
+        );
+        let stored: String = full.chars().take(LAYUP_ERROR_CAP_CHARS).collect();
+        // The runner's cut lands inside the message, as on run 7.
+        assert!(full.chars().count() > LAYUP_ERROR_CAP_CHARS);
+        assert!(
+            stored.contains("raise ValueError(\"At least one object has more rows")
+                && !stored.contains("number of rows"),
+            "{stored}"
+        );
+        r.layup_error = Some(stored);
+        let shown = r.layup_error_shown().unwrap();
+        assert!(
+            shown.starts_with("orbitfit exit 1: ValueError: At least one object has more rows"),
+            "{shown}"
+        );
+        assert!(shown.ends_with('\u{2026}'), "the runner cut it: {shown}");
+        assert!(
+            !shown.contains("File \"") && !shown.contains("/home/"),
+            "{shown}"
+        );
+        // An uncut error with an exception line keeps it whole, with no "…".
+        r.layup_error = Some(
+            "orbitfit exit 1:   File \"a.py\", line 729, in send |     raise ConnectionError(e) | \
+             requests.exceptions.ConnectionError: HTTPSConnectionPool(host='ssd.jpl.nasa.gov', port=443)"
+                .to_string(),
+        );
+        assert_eq!(
+            r.layup_error_shown().as_deref(),
+            Some(
+                "orbitfit exit 1: requests.exceptions.ConnectionError: \
+                 HTTPSConnectionPool(host='ssd.jpl.nasa.gov', port=443)"
+            )
+        );
+        // A string prefix and a `from` cause are source, not message.
+        r.layup_error = Some(
+            "orbitfit exit 1:   File \"a.py\", line 9, in f |     raise RuntimeError(f\"no rows for {name}\") from e"
+                .to_string(),
+        );
+        assert_eq!(
+            r.layup_error_shown().as_deref(),
+            Some("orbitfit exit 1: RuntimeError: no rows for {name}")
+        );
+        // An error with no traceback is shown as written.
+        r.layup_error = Some("orbitfit exit 1: ValueError: too many rows".to_string());
+        assert_eq!(
+            r.layup_error_shown().as_deref(),
+            Some("orbitfit exit 1: ValueError: too many rows")
+        );
+    }
+
+    /// Mutation: drop `findorb_failure_reason` from `findorb_no_fit_reason` and the first assert
+    /// fails.
+    #[test]
+    fn a_find_orb_error_is_no_fit_with_its_own_reason() {
+        let mut r = ValidationResult::empty();
+        assert!(!r.findorb_attempted() && !r.findorb_is_a_fit());
+        r.findorb_error = Some("find_orb produced no solution (see log above)".to_string());
+        assert_eq!(
+            r.findorb_no_fit_reason().as_deref(),
+            Some("find_orb produced no solution")
+        );
+        assert!(r.findorb_attempted() && !r.findorb_is_a_fit());
+        // An error beside an RMS is still no fit.
+        r.findorb_rms_residual = Some(0.4);
+        assert!(!r.findorb_is_a_fit());
+        // Text that is only the pointer is kept; text with the pointer mid-way is verbatim.
+        r.findorb_error = Some("(see log above)".to_string());
+        assert_eq!(
+            r.findorb_failure_reason().as_deref(),
+            Some("(see log above)")
+        );
+        r.findorb_error = Some("exit 2 (see log above) then more".to_string());
+        assert_eq!(
+            r.findorb_failure_reason().as_deref(),
+            Some("exit 2 (see log above) then more")
+        );
+        // No error, an RMS and coverage over the floor: a fit.
+        r.findorb_error = None;
+        r.findorb_n_obs_used = Some(90);
+        r.findorb_n_obs_rejected = Some(10);
+        assert!(r.findorb_is_a_fit());
+    }
+
+    /// find_orb's propagations and ephemerides of a placeholder orbit are cleared on every
+    /// reference-channel propagation and ephemeris row of that object, and only that object's;
+    /// its time is kept; a second pass changes nothing. Mutation: make the function a no-op and
+    /// the first assert fails.
+    #[test]
+    fn a_placeholder_orbits_propagations_are_withheld_and_nothing_else() {
+        let mk = |obj: &str, tt: &str, channel: &str| {
+            let mut r = ValidationResult::empty();
+            r.object = obj.to_string();
+            r.test_type = tt.to_string();
+            r.channel = channel.to_string();
+            r
+        };
+        let mut od = mk("2008 TC3", "orbit_determination", "core");
+        od.findorb_rms_residual = Some(0.012);
+        od.findorb_n_obs_used = Some(2);
+        od.findorb_n_obs_rejected = Some(881);
+        let mut ok = mk("Apophis", "orbit_determination", "core");
+        ok.findorb_rms_residual = Some(0.3);
+        ok.findorb_n_obs_used = Some(90);
+        ok.findorb_n_obs_rejected = Some(10);
+        let loaded = |obj: &str, tt: &str, channel: &str| {
+            let mut r = mk(obj, tt, channel);
+            r.findorb_vs_horizons_km = Some(3.5e8);
+            r.emp_vs_findorb_km = Some(1.0);
+            r.findorb_separation_arcsec = Some(2.0);
+            r.findorb_d_ra_arcsec = Some(1.0);
+            r.findorb_d_dec_arcsec = Some(1.0);
+            r.findorb_d_rho_km = Some(5.0);
+            r.findorb_time_ms = Some(12.0);
+            r
+        };
+        let mut rows = vec![
+            od,
+            ok,
+            loaded("2008 TC3", "propagation", "core"),
+            loaded("2008 TC3", "ephemeris", "core"),
+            loaded("2008 TC3", "propagation", "rust"),
+            loaded("Apophis", "propagation", "core"),
+        ];
+        // Before the withholding, the two placeholder rows are what the generator refuses.
+        assert_eq!(findorb_placeholder_offsets_left(&rows), 2);
+        assert_eq!(withhold_findorb_placeholder_propagations(&mut rows), 2);
+        assert_eq!(findorb_placeholder_offsets_left(&rows), 0);
+        for r in &rows[2..4] {
+            assert!(
+                r.findorb_vs_horizons_km.is_none()
+                    && r.emp_vs_findorb_km.is_none()
+                    && r.findorb_separation_arcsec.is_none()
+                    && r.findorb_d_ra_arcsec.is_none()
+                    && r.findorb_d_dec_arcsec.is_none()
+                    && r.findorb_d_rho_km.is_none(),
+                "{r:?}"
+            );
+            assert_eq!(r.findorb_time_ms, Some(12.0), "time spent is real");
+        }
+        // Another channel's row and another object's row are untouched.
+        assert!(rows[4].findorb_vs_horizons_km.is_some());
+        assert!(rows[5].findorb_vs_horizons_km.is_some());
+        assert_eq!(withhold_findorb_placeholder_propagations(&mut rows), 0);
+        let objs = findorb_placeholder_objects(&rows);
+        assert_eq!(objs.len(), 1);
+        assert!(objs["2008 TC3"].contains("2/883"));
     }
 }
