@@ -1107,7 +1107,7 @@ fn not_run_reason(tool: &str, object: &str, row: Option<&ValidationResult>) -> S
     {
         return "suite runner defect (fixture path), fixed for the next run".to_string();
     }
-    // GRSS's failure is named by the kind its runner wrote (`not attempted: no start`,
+    // GRSS's failure is named by the kind its runner wrote (`no start`,
     // `crashed: ...`, `timed out: ...`, `fit failed: <ExceptionType>: ...`, `did not converge`);
     // an error with no kind shows its own first line, never `did not converge`.
     if tool == "grss"
@@ -2802,7 +2802,7 @@ mod tests {
                 "no start: no measured IOD scale in the fixture",
                 None
             ),
-            "not attempted: no start"
+            "no start"
         );
         assert_eq!(
             reason(
@@ -2905,6 +2905,45 @@ mod tests {
             vec![("did not converge".to_string(), vec!["B".to_string()])]
         );
         assert!(why("findorb").is_empty() && why("orbfit").is_empty());
+    }
+
+    /// GRSS arcs with no start list as `no start: A, B, ...`, the way OrbFit's do, never as
+    /// `not attempted: no start: ...` (the grid cell adds `not attempted: ` once itself).
+    /// Mutation: put the prefix back into the GRSS no_start category and this fails.
+    #[test]
+    fn a_grss_no_start_list_line_reads_no_start_like_orbfits() {
+        let mut rows = Vec::new();
+        // E ran in both tools, so each tool has a row; A to D have no start.
+        for obj in ["A", "B", "C", "D", "E"] {
+            let mut e = row("rust", "orbit_determination", obj, "NEO", 0.0, None);
+            e.od_rms_combined_arcsec = Some(0.5);
+            let mut c = row("core", "orbit_determination", obj, "NEO", 0.0, None);
+            if obj == "E" {
+                c.grss_rms_arcsec = Some(0.6);
+                c.grss_converged = Some(true);
+                c.orbfit_rms_arcsec = Some(0.9);
+            } else {
+                c.grss_error = Some("no start: no measured IOD scale".into());
+                c.grss_error_kind = Some("no_start".to_string());
+                c.orbfit_error = Some("no start: no measured IOD scale".into());
+                c.orbfit_error_kind = Some("no_start".to_string());
+            }
+            rows.extend([e, c]);
+        }
+        let card = od_rms_card(&rows, &pops(&rows));
+        let od = OdCard {
+            anchor: "s08b".into(),
+            subtitle: "x".into(),
+            total_objects: 5,
+            total_arcs: 5,
+            radar_arcs: 0,
+            accuracy: card.clone(),
+            fits: Vec::new(),
+            rms: card,
+        };
+        let html = od_details_html(&od);
+        assert!(html.contains("not run (4), no start: A, B, C, D"), "{html}");
+        assert!(!html.contains("not attempted: no start"), "{html}");
     }
 
     #[test]

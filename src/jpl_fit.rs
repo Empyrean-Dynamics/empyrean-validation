@@ -153,7 +153,7 @@ pub struct GrssFailure {
     pub attempted: bool,
 }
 
-/// Name a GRSS failure by its kind. Each kind has its own category (`not attempted: no start`,
+/// Name a GRSS failure by its kind. Each kind has its own category (`no start`,
 /// `crashed: ...`, `timed out: ...`, `fit failed: <ExceptionType>: ...`, `did not converge`). An
 /// error with no kind (data from before the runner wrote it), or one the harness does not know,
 /// shows its own first line under that line, and is never relabelled `did not converge`.
@@ -165,15 +165,15 @@ pub fn grss_failure(kind: Option<&str>, error: &str) -> GrssFailure {
     match kind {
         Some("no_start") => GrssFailure {
             reason: format!(
-                "not attempted: no start: {}",
+                "no start: {}",
                 line.strip_prefix("no start: ").unwrap_or(&line)
             ),
-            category: "not attempted: no start".to_string(),
+            category: "no start".to_string(),
             attempted: false,
         },
         Some("no_input") => GrssFailure {
-            reason: format!("not attempted: no input: {line}"),
-            category: "not attempted: no input".to_string(),
+            reason: format!("no input: {line}"),
+            category: "no input".to_string(),
             attempted: false,
         },
         Some("crashed") => {
@@ -2014,10 +2014,10 @@ mod tests {
             Some("no_start"),
             "no start: no measured IOD scale in the od-start fixture",
         );
-        assert_eq!(ns.category, "not attempted: no start");
+        assert_eq!(ns.category, "no start");
         assert!(
-            ns.reason
-                .starts_with("not attempted: no start: no measured IOD scale")
+            ns.reason.starts_with("no start: no measured IOD scale"),
+            "the reason carries no `not attempted: ` prefix; the cell adds it once"
         );
         assert!(!ns.attempted);
         let cr = f(

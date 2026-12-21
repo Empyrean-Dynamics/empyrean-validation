@@ -250,6 +250,24 @@ Engineering review fixes (owner's rulings 2026-12-17, independent review at b903
   any other host, or an address directly, is not stopped. It keeps the validation jobs off JPL, NAIF and the MPC (the three sources of the
   inputs the suite pins); it does not prove a tool talks to nobody else. No egress firewall is built (owner's ruling).
 
+## Core runner refs whose `od_converged` is the acceptance verdict
+
+Owner's ruling of 2026-12-20. The core channel's `od_converged` is written by the `validate-core` runner, and
+at the runner ref `pin/v0.11.1-validate` (empyrean-core v0.11.1 plus runner-only changes) it holds the engine's
+fit-acceptability verdict (`acceptability.fit_acceptable`), not convergence, and the runner has no
+`orbit_determination_radar` arm (it writes the plan's radar row back empty, with its own note). For a listed
+runner ref the OD convergence matrix shows a core row with `od_converged = false` that carries a complete fit
+(`od_iterations`, `od_rms_combined_arcsec`) as a flagged fit (a fit, never a failure), and shows the core radar
+rows as not attempted with the runner's own text. For any other ref the flag is read as written, so a new pin
+ref renders as written until the owner adds it.
+
+The ref the report reads is Cargo.toml's `[package.metadata.empyrean-validation] reference-core-ref`, compiled in
+at build time by `build.rs` (a missing, empty or duplicated table or key fails the build). It is the same ref the
+workflow builds the core runner from (`.github/actions/engine-setup`), and `scripts/check-reference-core.sh`
+guarantees that ref differs from the distribution's core tag only in Cargo.toml and `src/bin/`. The list is one
+constant, `CORE_ACCEPTANCE_VERDICT_REFS` in `src/report.rs`; the gate is `core_runner_records_acceptance_verdict`.
+Changing the list needs the owner.
+
 ## Named skip-conditional tests
 
 `python-tests.yml` runs the tool-free suites with `-rs` and pipes the output through `scripts/check_skips.py`, which fails on any

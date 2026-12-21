@@ -11,6 +11,7 @@ include = [
     "src/**/*",
     "catalog.json",
     "Cargo.toml",
+    "build.rs",
     "docs/katex-header.html",
     # include_str!-ed into every generated report; the build fails without it.
     "assets/empyrean-tokens.css",

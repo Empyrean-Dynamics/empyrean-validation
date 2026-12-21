@@ -973,6 +973,43 @@ pub fn normalize_engine(source_version: &str) -> String {
         .join(" ")
 }
 
+/// The reference core runner refs whose `validate-core` writes the engine's
+/// fit-acceptability verdict into `od_converged` (in place of convergence) and
+/// has no `orbit_determination_radar` arm. The one place the list lives; the
+/// owner's ruling of 2026-12-20 is recorded in CONTRACT.md ("Core runner refs
+/// whose `od_converged` is the acceptance verdict"). Changing the list needs
+/// the owner.
+pub const CORE_ACCEPTANCE_VERDICT_REFS: &[&str] = &["pin/v0.11.1-validate"];
+
+/// The ref the core runner is built from: Cargo.toml's
+/// `[package.metadata.empyrean-validation] reference-core-ref`, compiled in by
+/// build.rs (the workflow builds `validate-core` from the same ref).
+pub const REFERENCE_CORE_REF: &str = env!("EMPYREAN_VALIDATION_REFERENCE_CORE_REF");
+
+/// Whether the core runner built from `reference_ref` records the acceptance
+/// verdict in `od_converged` (see [`CORE_ACCEPTANCE_VERDICT_REFS`]). A ref not
+/// listed is read as written.
+fn core_runner_records_acceptance_verdict(reference_ref: &str) -> bool {
+    CORE_ACCEPTANCE_VERDICT_REFS.contains(&reference_ref)
+}
+
+/// The text a runner appended to a row's `notes` after the object's catalog
+/// note: its outcome, if any. Every row's `notes` begins with the catalog's
+/// description of the object, which is never a reason. The catalog note is
+/// stripped as an exact prefix (it may itself contain `; `), then the `;`
+/// separator. `None` when nothing was appended.
+fn runner_appended_text(r: &ValidationResult) -> Option<String> {
+    let notes = r.notes.trim();
+    let catalog = crate::plan::catalog_note_of(&r.object).trim();
+    let rest = match notes.strip_prefix(catalog) {
+        Some(rest) if !catalog.is_empty() && (rest.is_empty() || rest.starts_with(';')) => {
+            rest.trim_start_matches(';').trim()
+        }
+        _ => notes,
+    };
+    (!rest.is_empty()).then(|| rest.to_string())
+}
+
 /// The uncertainty method a row ran under, named the way the report names it
 /// (reusing [`method_label`]): the human label for the row's
 /// `propagation_uncertainty` tag, or `—` when the row carries no method.
@@ -3542,10 +3579,8 @@ fn external_od_arcs<'a>(
             .iter()
             .copied()
             .filter(|r| {
-                matches!(
-                    fitter_convergence_cell(spec.slug, spec.label, Some(r)),
-                    ConvergenceCell::Converged { .. } | ConvergenceCell::NotConverged { .. }
-                )
+                let cell = fitter_convergence_cell(spec.slug, spec.label, Some(r));
+                cell.is_fit() || matches!(cell, ConvergenceCell::NotConverged { .. })
             })
             .collect();
         if attempted.is_empty() {
@@ -3566,7 +3601,7 @@ fn external_od_arcs<'a>(
             continue;
         };
         let (converged, reason) = match fitter_convergence_cell(spec.slug, spec.label, Some(r)) {
-            ConvergenceCell::Converged { .. } => (Some(true), None),
+            c if c.is_fit() => (Some(true), None),
             ConvergenceCell::NotConverged { reason } => {
                 (Some(false), reason.map(|t| short_reason(&t)))
             }
@@ -3880,7 +3915,7 @@ fn od_unique_row<'a>(
     let print = |r: &ValidationResult| -> String {
         let vals: Vec<Option<f64>> = spec.fields().iter().map(|f| (f.get)(r)).collect();
         let cell = match fitter_convergence_cell(spec.slug, spec.label, Some(r)) {
-            ConvergenceCell::Converged { .. } => 1,
+            ConvergenceCell::Converged { .. } | ConvergenceCell::Flagged { .. } => 1,
             ConvergenceCell::NotConverged { .. } => 2,
             ConvergenceCell::NotAttempted { .. } => 3,
             ConvergenceCell::Unsupported { .. } => 4,
@@ -4089,14 +4124,15 @@ fn od_panel_set<'a>(
         for r in failed_arcs {
             // Shortened before it is cut to 60 characters, so a runner path the cut
             // would split is still recognised.
-            let short: String = shorten_runner_path(r.notes.trim())
-                .chars()
-                .take(60)
-                .collect();
+            // The runner's own outcome text; the catalog's description of the
+            // object is never a reason.
+            let why = runner_appended_text(r)
+                .unwrap_or_else(|| "no reason recorded on the row".to_string());
+            let short: String = shorten_runner_path(&why).chars().take(60).collect();
             fails.push(format!(
                 "<tr><td class=\"od-fail-name\">{}</td><td>empyrean</td><td title=\"{}\">{}</td></tr>",
                 attr_escape(&r.object),
-                attr_escape(&r.notes),
+                attr_escape(&why),
                 attr_escape(&short)
             ));
         }
@@ -5152,6 +5188,17 @@ enum ConvergenceCell {
     NotConverged {
         reason: Option<String>,
     },
+    /// A fit the core runner flagged: a complete fit whose `od_converged` is
+    /// the engine's acceptance verdict (false), on a core version that records
+    /// the verdict there ([`CORE_ACCEPTANCE_VERDICT_REFS`]). It counts as a
+    /// fit. `same_fit_in` names the engine bindings whose cell is converged and
+    /// carries the same fit, bit for bit.
+    Flagged {
+        iterations: u32,
+        rms_arcsec: f64,
+        reduced_chi2: Option<f64>,
+        same_fit_in: Vec<String>,
+    },
     NotAttempted {
         reason: String,
     },
@@ -5161,6 +5208,15 @@ enum ConvergenceCell {
     Unsupported {
         reason: String,
     },
+}
+
+impl ConvergenceCell {
+    /// Whether the cell is a fit: a converged one, or one the core runner
+    /// flagged (a flagged fit is a complete fit). Every tally of cells reads
+    /// this.
+    fn is_fit(&self) -> bool {
+        matches!(self, Self::Converged { .. } | Self::Flagged { .. })
+    }
 }
 
 /// A column of the convergence matrix: an engine channel reading its own
@@ -5190,6 +5246,7 @@ fn empyrean_convergence_cell(
     channel: &str,
     row: Option<&ValidationResult>,
     radar: bool,
+    core_records_verdict: bool,
 ) -> ConvergenceCell {
     let Some(r) = row else {
         if radar && channel != "rust" {
@@ -5205,9 +5262,23 @@ fn empyrean_convergence_cell(
         Some(true) => ConvergenceCell::Converged {
             iterations: r.od_iterations,
         },
-        Some(false) => ConvergenceCell::NotConverged {
-            reason: (!r.notes.trim().is_empty()).then(|| r.notes.trim().to_string()),
-        },
+        Some(false) => {
+            if channel == "core"
+                && core_records_verdict
+                && let (Some(iterations), Some(rms_arcsec)) =
+                    (r.od_iterations, r.od_rms_combined_arcsec)
+            {
+                return ConvergenceCell::Flagged {
+                    iterations,
+                    rms_arcsec,
+                    reduced_chi2: r.od_reduced_chi2,
+                    same_fit_in: Vec::new(),
+                };
+            }
+            ConvergenceCell::NotConverged {
+                reason: runner_appended_text(r),
+            }
+        }
         // A binding that does not marshal `od_converged` still returns a
         // fitted orbit when the fit landed, read the outcome from the
         // output rather than blanking a cell that has one.
@@ -5216,11 +5287,48 @@ fn empyrean_convergence_cell(
                 iterations: r.od_iterations,
             }
         }
-        None => ConvergenceCell::NotConverged {
-            reason: Some(
-                "the row carries neither a convergence flag nor a fitted orbit".to_string(),
-            ),
-        },
+        None => {
+            let appended = runner_appended_text(r);
+            // The core runner of these versions has no radar arm: it wrote the
+            // plan's row back empty with its own say so. Not attempted.
+            if channel == "core"
+                && core_records_verdict
+                && radar
+                && let Some(why) = appended.clone()
+            {
+                return ConvergenceCell::NotAttempted { reason: why };
+            }
+            let neither = "the row carries neither a convergence flag nor a fitted orbit";
+            ConvergenceCell::NotConverged {
+                reason: Some(match appended {
+                    Some(why) => format!("{neither}; {why}"),
+                    None => neither.to_string(),
+                }),
+            }
+        }
+    }
+}
+
+/// Whether an engine binding's row carries the same fit as the core row: the
+/// fitted position equal bit for bit, and the iteration count equal when the
+/// binding carries one.
+fn same_fit_as(core: &ValidationResult, binding: &ValidationResult) -> bool {
+    let bits = |p: [f64; 3]| p.map(f64::to_bits);
+    match (core.emp_pos_au, binding.emp_pos_au) {
+        (Some(a), Some(b)) if bits(a) == bits(b) => {}
+        _ => return false,
+    }
+    binding
+        .od_iterations
+        .is_none_or(|n| core.od_iterations == Some(n))
+}
+
+/// "c", "c and cli", "c, cli and python".
+fn join_names(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
     }
 }
 
@@ -5463,6 +5571,11 @@ fn fitter_convergence_cell(
 }
 
 fn build_convergence_matrix_html(results: &[ValidationResult]) -> String {
+    build_convergence_matrix_html_for(results, REFERENCE_CORE_REF)
+}
+
+/// The matrix for a core runner built from `reference_ref`.
+fn build_convergence_matrix_html_for(results: &[ValidationResult], reference_ref: &str) -> String {
     const OPTICAL: &str = test_types::ORBIT_DETERMINATION;
     const RADAR: &str = test_types::ORBIT_DETERMINATION_RADAR;
     let channels = ["rust", "core", "c", "python", "cli"];
@@ -5541,7 +5654,40 @@ fn build_convergence_matrix_html(results: &[ValidationResult]) -> String {
         );
     }
 
+    let core_records_verdict = core_runner_records_acceptance_verdict(reference_ref);
+
     let render_cell = |h: &mut String, cell: ConvergenceCell| match cell {
+        ConvergenceCell::Flagged {
+            iterations,
+            rms_arcsec,
+            reduced_chi2,
+            same_fit_in,
+        } => {
+            let mut title =
+                format!("fit, flagged: {iterations} iterations, RMS {rms_arcsec:.3}\u{2033}");
+            if let Some(c) = reduced_chi2 {
+                title.push_str(&format!(", reduced \u{3c7}\u{b2} {c:.2}"));
+            }
+            title.push_str(
+                ". The engine's acceptance check did not pass this fit; the core runner records \
+                 that verdict in place of convergence and gives no reason.",
+            );
+            match same_fit_in.len() {
+                0 => {}
+                1 => title.push_str(&format!(
+                    " {} carries the same fit, shown as converged.",
+                    same_fit_in[0]
+                )),
+                _ => title.push_str(&format!(
+                    " {} carry the same fit, shown as converged.",
+                    join_names(&same_fit_in)
+                )),
+            }
+            h.push_str(&format!(
+                "<td class=\"fc\" title=\"{}\"><span class=\"ff\">&#9873;</span> {iterations}</td>",
+                attr_escape(&title)
+            ));
+        }
         ConvergenceCell::Converged { iterations } => match iterations {
             Some(n) => h.push_str(&format!(
                 "<td class=\"fc\" title=\"converged in {n} iterations\">&#10003; {n}</td>"
@@ -5575,7 +5721,23 @@ fn build_convergence_matrix_html(results: &[ValidationResult]) -> String {
     h.push_str(
         "<div class=\"panel-title\" title=\"Per object (and arc) × tool: converged, iterations (engine channels), status\">OD convergence matrix</div>",
     );
-    h.push_str("<div class=\"grid-scroll\"><table class=\"agrid fidgrid\"><thead><tr title=\"Every tool the plan fits with: a converged fit shows its iteration count where the tool folds one (engine channels); one that did not shows its status on hover; a tool never handed the arc reads not attempted.\"><th class=\"gobj\">object</th>");
+    let any_flagged = keys.iter().any(|(object, _, test_type, _)| {
+        core_records_verdict
+            && by_key
+                .get(&("core", object.as_str(), test_type.as_str()))
+                .is_some_and(|r| {
+                    matches!(
+                        empyrean_convergence_cell("core", Some(r), test_type == RADAR, true),
+                        ConvergenceCell::Flagged { .. }
+                    )
+                })
+    });
+    let head_title = if any_flagged {
+        "Every tool the plan fits with: a converged fit shows its iteration count where the tool folds one (engine channels); a fit the core runner flags shows a flag and its iteration count; one that did not fit shows its status on hover; a tool never handed the arc reads not attempted."
+    } else {
+        "Every tool the plan fits with: a converged fit shows its iteration count where the tool folds one (engine channels); one that did not shows its status on hover; a tool never handed the arc reads not attempted."
+    };
+    h.push_str(&format!("<div class=\"grid-scroll\"><table class=\"agrid fidgrid\"><thead><tr title=\"{head_title}\"><th class=\"gobj\">object</th>"));
     for col in &columns {
         let (color, label) = match col {
             OdColumn::Engine(c) => (channel_color(c), *c),
@@ -5592,13 +5754,14 @@ fn build_convergence_matrix_html(results: &[ValidationResult]) -> String {
             attr_escape(population),
             attr_escape(label)
         ));
-        for col in &columns {
-            let cell = match col {
+        let mut cells: Vec<ConvergenceCell> = columns
+            .iter()
+            .map(|col| match col {
                 OdColumn::Engine(c) => {
                     let row = by_key
                         .get(&(*c, object.as_str(), test_type.as_str()))
                         .copied();
-                    empyrean_convergence_cell(c, row, test_type == RADAR)
+                    empyrean_convergence_cell(c, row, test_type == RADAR, core_records_verdict)
                 }
                 OdColumn::Fitter { key, label, .. } => {
                     let row = by_key
@@ -5606,7 +5769,36 @@ fn build_convergence_matrix_html(results: &[ValidationResult]) -> String {
                         .copied();
                     fitter_convergence_cell(key, label, row)
                 }
-            };
+            })
+            .collect();
+        // A flagged core fit names the bindings that carry the same fit and
+        // render it converged: read off the bindings' own rows and cells.
+        if let Some(core_idx) = columns
+            .iter()
+            .position(|c| matches!(c, OdColumn::Engine("core")))
+            && matches!(cells[core_idx], ConvergenceCell::Flagged { .. })
+            && let Some(core_row) = by_key
+                .get(&("core", object.as_str(), test_type.as_str()))
+                .copied()
+        {
+            let names: Vec<String> = columns
+                .iter()
+                .zip(&cells)
+                .filter_map(|(col, cell)| match (col, cell) {
+                    (OdColumn::Engine(c), ConvergenceCell::Converged { .. }) if *c != "core" => {
+                        by_key
+                            .get(&(*c, object.as_str(), test_type.as_str()))
+                            .filter(|b| same_fit_as(core_row, b))
+                            .map(|_| (*c).to_string())
+                    }
+                    _ => None,
+                })
+                .collect();
+            if let ConvergenceCell::Flagged { same_fit_in, .. } = &mut cells[core_idx] {
+                *same_fit_in = names;
+            }
+        }
+        for cell in cells {
             render_cell(&mut h, cell);
         }
         h.push_str("</tr>");
@@ -5619,11 +5811,18 @@ fn build_convergence_matrix_html(results: &[ValidationResult]) -> String {
     // produced no OD rows has no column, and a radar-fixture object with no
     // radar arc has no (+ radar) row.
     let ncols = columns.len() + 1;
+    let flagged_key = if any_flagged {
+        "<span class=\"gk\"><span class=\"ff\">&#9873;</span> fit, flagged by the engine's acceptance check (hover for the fit)</span>"
+    } else {
+        ""
+    };
     h.push_str(&format!(
         "<tr class=\"gsub\"><td colspan=\"{ncols}\"><div class=\"grid-key\">\
          <span class=\"gk\"><span style=\"color:#3d9a6d\">&#10003;</span> converged</span>\
+         {flagged_key}\
          <span class=\"gk\"><span style=\"color:#d05080\">&#10007;</span> ran, no fit (hover for the reason)</span>\
          <span class=\"gk\"><span style=\"color:#8b9198\">&mdash;</span> not attempted (hover for who excluded it)</span>\
+         <span class=\"gk\"><span style=\"color:#8b9198\">&#8856;</span> unsupported by this tool</span>\
          </div></td></tr>"
     ));
     let mut present_channels: Vec<&str> = results
@@ -11723,6 +11922,8 @@ pub fn generate_report_corrected(
   .fidgrid td.fc {{ text-align: center; font-size: 12px; padding: 6px 8px; line-height: 1.4; }}
   .fidgrid td.fc .fc-sub {{ font-size: 11px; opacity: 0.8; }}
   .fidgrid td.fc .fc-obj {{ font-size: 11px; }}
+  .fidgrid .ff {{ color: var(--ed-warning-text); }}
+  :root.theme-light .fidgrid .ff {{ color: #8a4f00; }}
   .fidgrid td.fo {{ text-align: center; font-size: 11px; padding: 3px 2px; }}
   .st-exact {{ background: #1b2a38; color: #cfe0ee; }}
   .st-ulp {{ background: #2c5a7d; color: #eaf2f8; }}
@@ -23576,6 +23777,339 @@ console.log('ok');
         assert!(
             one.contains("MJD 60462.0 TDB") && !one.contains("per object"),
             "{one}"
+        );
+    }
+
+    // ── The flagged-fit state of the OD convergence matrix ─────────────────
+
+    const LISTED_REF: &str = "pin/v0.11.1-validate";
+    const RADAR_NOTE: &str = "core: not run; this runner has no orbit_determination_radar arm";
+
+    /// 96P's rows as run 6 carries them: the core runner's fit with
+    /// `od_converged = false` (its acceptance verdict), the bindings with the
+    /// same fit.
+    fn flagged_96p_rows() -> Vec<ValidationResult> {
+        let note = crate::plan::catalog_note_of("96P/Machholz");
+        assert!(!note.is_empty(), "96P is in the catalog");
+        let mk = |channel: &str, converged: Option<bool>| {
+            let mut r = method_row(
+                "96P/Machholz",
+                channel,
+                "first_order",
+                "orbit_determination",
+            );
+            r.notes = note.to_string();
+            r.emp_pos_au = Some([1.25, -0.5, 0.125]);
+            r.od_iterations = Some(9);
+            r.od_rms_combined_arcsec = Some(1.2090485434250027);
+            r.od_reduced_chi2 = Some(1.09);
+            r.od_converged = converged;
+            r
+        };
+        vec![
+            mk("core", Some(false)),
+            mk("c", None),
+            mk("cli", None),
+            mk("python", Some(true)),
+            mk("rust", Some(true)),
+        ]
+    }
+
+    /// The `<td>` cells of one object's row in the matrix, after the name cell,
+    /// in column order (core, c, cli, python, rust).
+    fn matrix_row_cells(html: &str, label: &str) -> Vec<String> {
+        let start = html
+            .find(&format!(">{label}</td>"))
+            .unwrap_or_else(|| panic!("no row for {label}"));
+        let row = &html[start..html[start..].find("</tr>").map(|e| start + e).unwrap()];
+        row.split("</td>")
+            .skip(1)
+            .filter(|c| c.contains("<td"))
+            .map(|c| c.to_string())
+            .collect()
+    }
+
+    fn title_of(cell: &str) -> String {
+        let t = cell.split("title=\"").nth(1).expect("a title");
+        t[..t.find('"').unwrap()]
+            .replace("&#39;", "'")
+            .replace("&quot;", "\"")
+            .replace("&amp;", "&")
+    }
+
+    const FLAGGED_96P_HOVER: &str = "fit, flagged: 9 iterations, RMS 1.209\u{2033}, reduced \u{3c7}\u{b2} 1.09. The engine's acceptance check did not pass this fit; the core runner records that verdict in place of convergence and gives no reason.";
+
+    /// A core fit with `od_converged = false` on a listed core version renders
+    /// the flag with its count and the mockup's hover, 96P's numbers exact.
+    /// Mutation: drop the flagged branch and the core cell is a no-fit cross.
+    #[test]
+    fn a_flagged_core_fit_on_a_listed_version_renders_the_flag_and_the_hover() {
+        let html = build_convergence_matrix_html_for(&flagged_96p_rows(), LISTED_REF);
+        let cells = matrix_row_cells(&html, "96P/Machholz");
+        assert!(
+            cells[0].ends_with("<span class=\"ff\">&#9873;</span> 9"),
+            "{}",
+            cells[0]
+        );
+        assert_eq!(
+            title_of(&cells[0]),
+            format!(
+                "{FLAGGED_96P_HOVER} c, cli, python and rust carry the same fit, shown as converged."
+            )
+        );
+        // The bindings stay converged, with the same count.
+        for c in &cells[1..] {
+            assert!(c.contains("&#10003; 9"), "{c}");
+        }
+        // The legend names the flag and the unsupported mark.
+        assert!(html.contains("fit, flagged by the engine's acceptance check (hover for the fit)"));
+        assert!(html.contains("&#8856;</span> unsupported by this tool"));
+        assert!(html.contains("a fit the core runner flags shows a flag and its iteration count"));
+    }
+
+    /// The bindings sentence names only the columns that render converged and
+    /// carry the same fit bit for bit. Mutation: compare positions with a
+    /// tolerance, or skip the converged check, and a case below fails.
+    #[test]
+    fn the_flagged_hover_names_only_the_bindings_that_carry_the_same_fit() {
+        let hover = |mutate: &dyn Fn(&mut Vec<ValidationResult>)| {
+            let mut rows = flagged_96p_rows();
+            mutate(&mut rows);
+            let html = build_convergence_matrix_html_for(&rows, LISTED_REF);
+            title_of(&matrix_row_cells(&html, "96P/Machholz")[0])
+        };
+        let ch = |rows: &mut Vec<ValidationResult>, c: &str| {
+            rows.iter().position(|r| r.channel == c).unwrap()
+        };
+        // One binding with a different position (one ulp) is left out.
+        let h = hover(&|rows| {
+            let i = ch(rows, "cli");
+            let mut p = rows[i].emp_pos_au.unwrap();
+            p[0] = f64::from_bits(p[0].to_bits() + 1);
+            rows[i].emp_pos_au = Some(p);
+        });
+        assert!(
+            h.ends_with(" c, python and rust carry the same fit, shown as converged."),
+            "{h}"
+        );
+        // A binding with another iteration count is left out.
+        let h = hover(&|rows| {
+            let i = ch(rows, "c");
+            rows[i].od_iterations = Some(10);
+        });
+        assert!(
+            h.ends_with(" cli, python and rust carry the same fit, shown as converged."),
+            "{h}"
+        );
+        // A binding that does not render converged is left out.
+        let h = hover(&|rows| {
+            let i = ch(rows, "python");
+            rows[i].od_converged = Some(false);
+            rows[i].od_iterations = None;
+            rows[i].od_rms_combined_arcsec = None;
+        });
+        assert!(
+            h.ends_with(" c, cli and rust carry the same fit, shown as converged."),
+            "{h}"
+        );
+        // One name.
+        let h = hover(&|rows| {
+            for c in ["c", "cli", "python"] {
+                let i = ch(rows, c);
+                rows[i].emp_pos_au = Some([9.0, 9.0, 9.0]);
+            }
+        });
+        assert!(
+            h.ends_with(" rust carries the same fit, shown as converged."),
+            "{h}"
+        );
+        // None: the sentence is dropped, the hover stays.
+        let h = hover(&|rows| {
+            for c in ["c", "cli", "python", "rust"] {
+                let i = ch(rows, c);
+                rows[i].emp_pos_au = Some([9.0, 9.0, 9.0]);
+            }
+        });
+        assert_eq!(h, FLAGGED_96P_HOVER);
+        // No reduced chi-square: that clause is dropped, not the hover.
+        let h = hover(&|rows| {
+            let i = ch(rows, "core");
+            rows[i].od_reduced_chi2 = None;
+        });
+        assert!(
+            h.starts_with(
+                "fit, flagged: 9 iterations, RMS 1.209\u{2033}. The engine's acceptance check"
+            ),
+            "{h}"
+        );
+    }
+
+    /// An unlisted runner ref keeps the flag as written: a no-fit cross with
+    /// only the runner-appended reason, no flag in the legend. Mutation: list
+    /// every ref and these fail.
+    #[test]
+    fn an_unlisted_runner_ref_renders_the_flag_as_written() {
+        for reference in ["pin/v0.11.1-validate-2", "v0.11.1", "", "main"] {
+            let html = build_convergence_matrix_html_for(&flagged_96p_rows(), reference);
+            let core = &matrix_row_cells(&html, "96P/Machholz")[0];
+            assert!(
+                core.contains("&#10007;") && !core.contains("&#9873;"),
+                "{reference:?}: {core}"
+            );
+            assert_eq!(
+                title_of(core),
+                "ran, no fit (no reason recorded on the row)"
+            );
+            assert!(
+                !html.contains("fit, flagged by the engine"),
+                "{reference:?}"
+            );
+            assert!(!html.contains("shows a flag and its iteration count"));
+            // The unsupported line is always there.
+            assert!(html.contains("unsupported by this tool</span>"));
+        }
+        // Text the runner appended is the reason; the catalog note never is.
+        let mut rows = flagged_96p_rows();
+        rows[0].notes = format!("{}; core FAIL: fit refused", rows[0].notes);
+        let html = build_convergence_matrix_html_for(&rows, "v0.11.1");
+        let core = &matrix_row_cells(&html, "96P/Machholz")[0];
+        assert_eq!(title_of(core), "no fit: core FAIL: fit refused");
+    }
+
+    fn radar_core_rows() -> Vec<ValidationResult> {
+        let mut rust = method_row(
+            "Apophis",
+            "rust",
+            "first_order",
+            "orbit_determination_radar",
+        );
+        rust.od_converged = Some(true);
+        let mut core = method_row(
+            "Apophis",
+            "core",
+            "first_order",
+            "orbit_determination_radar",
+        );
+        core.emp_pos_au = None;
+        core.notes = format!("{}; {RADAR_NOTE}", crate::plan::catalog_note_of("Apophis"));
+        vec![core, rust]
+    }
+
+    /// The core radar row on a listed version is not attempted, with the
+    /// runner's own text; on another version it is a no-fit cross whose reason
+    /// is not the catalog note. Mutation: key the radar branch on nothing and
+    /// the unlisted half fails.
+    #[test]
+    fn core_radar_is_not_attempted_on_a_listed_version_only() {
+        let html = build_convergence_matrix_html_for(&radar_core_rows(), LISTED_REF);
+        let core = &matrix_row_cells(&html, "Apophis (+ radar)")[0];
+        assert!(core.contains("&mdash;"), "{core}");
+        assert_eq!(title_of(core), format!("not attempted: {RADAR_NOTE}"));
+        let html = build_convergence_matrix_html_for(&radar_core_rows(), "pin/v0.11.1-validate-2");
+        let core = &matrix_row_cells(&html, "Apophis (+ radar)")[0];
+        assert!(core.contains("&#10007;"), "{core}");
+        let t = title_of(core);
+        assert!(t.contains(RADAR_NOTE), "{t}");
+        assert!(
+            !t.contains(crate::plan::catalog_note_of("Apophis")),
+            "the catalog note is never a reason: {t}"
+        );
+    }
+
+    /// The catalog note is stripped as an exact prefix, also when it contains
+    /// the separator (C/2023 A3's does). Mutation: split on `; ` and the A3
+    /// case returns half the catalog note.
+    #[test]
+    fn the_runner_text_is_what_follows_the_exact_catalog_note() {
+        let a3 = crate::plan::catalog_note_of("C/2023 A3");
+        assert!(a3.contains("; "), "A3's catalog note carries the separator");
+        let mut r = ValidationResult::empty();
+        r.object = "C/2023 A3".to_string();
+        r.notes = format!("{a3}; core FAIL: x; y");
+        assert_eq!(runner_appended_text(&r).as_deref(), Some("core FAIL: x; y"));
+        r.notes = a3.to_string();
+        assert_eq!(runner_appended_text(&r), None, "nothing appended");
+        r.notes = format!("  {a3}  ");
+        assert_eq!(runner_appended_text(&r), None);
+        // Notes that do not begin with the catalog note are the runner's whole.
+        r.notes = "singular normal matrix".to_string();
+        assert_eq!(
+            runner_appended_text(&r).as_deref(),
+            Some("singular normal matrix")
+        );
+        // A catalog note that is only a prefix of a word is not stripped.
+        r.notes = format!("{a3}x");
+        assert_eq!(runner_appended_text(&r), Some(format!("{a3}x")));
+        // The rendered cell on A3: no catalog text in the hover.
+        let mut core = method_row("C/2023 A3", "core", "first_order", "orbit_determination");
+        core.od_converged = Some(false);
+        core.notes = a3.to_string();
+        let html = build_convergence_matrix_html(&[core]);
+        let t = title_of(&matrix_row_cells(&html, "C/2023 A3")[0]);
+        assert_eq!(t, "ran, no fit (no reason recorded on the row)");
+    }
+
+    /// A flagged fit counts as a fit; a no-fit cross does not. Mutation: drop
+    /// `Flagged` from `is_fit` and this fails.
+    #[test]
+    fn a_flagged_fit_counts_as_a_fit() {
+        let flagged = ConvergenceCell::Flagged {
+            iterations: 9,
+            rms_arcsec: 1.2,
+            reduced_chi2: None,
+            same_fit_in: Vec::new(),
+        };
+        assert!(flagged.is_fit());
+        assert!(ConvergenceCell::Converged { iterations: None }.is_fit());
+        assert!(!ConvergenceCell::NotConverged { reason: None }.is_fit());
+        assert!(
+            !ConvergenceCell::NotAttempted {
+                reason: String::new()
+            }
+            .is_fit()
+        );
+    }
+
+    /// The gate lists runner refs exactly, and the ref the report compiles in
+    /// is the one Cargo.toml names. Mutation: change the manifest's ref, or
+    /// make the gate a prefix match, and this fails.
+    #[test]
+    fn the_gate_lists_runner_refs_and_the_compiled_ref_is_the_manifest_ref() {
+        assert!(core_runner_records_acceptance_verdict(
+            "pin/v0.11.1-validate"
+        ));
+        for other in ["pin/v0.11.1-validate-2", "v0.11.1", "pin/v0.11.1", ""] {
+            assert!(!core_runner_records_acceptance_verdict(other), "{other}");
+        }
+        let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+            .expect("Cargo.toml");
+        let table = manifest
+            .split("[package.metadata.empyrean-validation]")
+            .nth(1)
+            .expect("the metadata table");
+        let line = table
+            .lines()
+            .find(|l| l.trim_start().starts_with("reference-core-ref"))
+            .expect("the key");
+        let named = line.split('"').nth(1).expect("a quoted ref");
+        assert!(!named.is_empty());
+        assert_eq!(REFERENCE_CORE_REF, named);
+    }
+
+    /// GRSS's no-start cell hovers with one `not attempted: ` prefix. Mutation:
+    /// put the prefix back in the no_start reason and the hover doubles it.
+    #[test]
+    fn a_grss_no_start_hover_has_one_not_attempted_prefix() {
+        let mut core = method_row("Hygiea", "core", "first_order", "orbit_determination");
+        core.od_converged = Some(true);
+        core.grss_error = Some("no start: no measured IOD scale".to_string());
+        core.grss_error_kind = Some("no_start".to_string());
+        let html = build_convergence_matrix_html(&[core]);
+        let cells = matrix_row_cells(&html, "Hygiea");
+        let grss = cells.last().unwrap();
+        assert_eq!(
+            title_of(grss),
+            "not attempted: no start: no measured IOD scale"
         );
     }
 }

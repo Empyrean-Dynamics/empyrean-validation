@@ -957,11 +957,17 @@ fn plan_exclusion(row: &serde_json::Map<String, serde_json::Value>) -> Option<Pl
 fn catalog_note_for(row: &serde_json::Map<String, serde_json::Value>) -> &'static str {
     row.get("object")
         .and_then(|o| o.as_str())
-        .and_then(|name| {
-            crate::catalog::filter_by_name(&[name])
-                .first()
-                .map(|o| o.notes)
-        })
+        .map(catalog_note_of)
+        .unwrap_or("")
+}
+
+/// The catalog's own note for an object by name (empty when the catalog does
+/// not hold it). Every result row's `notes` begins with this text; a runner
+/// appends its outcome after it.
+pub(crate) fn catalog_note_of(object: &str) -> &'static str {
+    crate::catalog::filter_by_name(&[object])
+        .first()
+        .map(|o| o.notes)
         .unwrap_or("")
 }
 
