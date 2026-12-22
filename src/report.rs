@@ -2250,6 +2250,10 @@ struct GridMarks<'a> {
     /// are withheld ([`crate::schema::withhold_findorb_placeholder_propagations`]): the
     /// panels that have find_orb on a side hatch them as not compared and give the reason.
     findorb_withheld: &'a HashMap<(String, i64), String>,
+    /// `(object, dt) -> reason` for the cells JPL Horizons has no ephemeris for (before its
+    /// boundary): run by no tool, hatched with the reason on hover. Empty on a panel that has
+    /// none.
+    no_reference: &'a HashMap<(String, i64), String>,
 }
 
 /// Median of a slice of finite values (upper median for even counts, matching
@@ -2668,6 +2672,16 @@ fn render_grid_table(t: &GridTable, block_order: &[(&str, Vec<&str>)]) -> String
                 }
                 let v = t.vals.get(&(obj.to_string(), dt)).copied();
                 if v.is_none()
+                    && let Some(why) = t.marks.no_reference.get(&(obj.to_string(), dt))
+                {
+                    let t0 = if dt == 0 { " gt0" } else { "" };
+                    h.push_str(&format!(
+                        "<td class=\"gc hatch{t0}\" title=\"{}\"></td>",
+                        attr_escape(why)
+                    ));
+                    continue;
+                }
+                if v.is_none()
                     && let Some(why) = t.withheld.and_then(|m| m.get(&(obj.to_string(), dt)))
                 {
                     let t0 = if dt == 0 { " gt0" } else { "" };
@@ -3075,6 +3089,9 @@ const EMP_SECTION1_ARM: &str = "first_order_detection_on";
 /// read this one arm, so they cannot disagree.
 const EMP_ACCURACY_ARM: &str = "none_detection_on";
 
+/// How the Details timing matrix names the detection-off arm beside the production one.
+const TIMING_ARM_LABEL: &str = "detection off";
+
 /// Owner vocabulary rule (lang/design/validation-report-redesign.md, 2026-10-17):
 /// the page names a derivative order the way a user thinks of it, never the way
 /// the engine implements it. This one function owns the arm-id → method-label
@@ -3155,12 +3172,38 @@ fn emp_eph_agreement_vals(results: &[ValidationResult]) -> HashMap<(String, i64)
         .collect()
 }
 
+/// `(object, dt) -> "no JPL reference before <date>"` for the rows of `test_type` the reference
+/// dropped: the hover of the hatched cell, never the bare "not compared".
+fn no_reference_cells(
+    rows: &[crate::schema::NoReferenceRow],
+    test_type: &str,
+) -> HashMap<(String, i64), String> {
+    rows.iter()
+        .filter(|r| r.test_type == test_type)
+        .map(|r| {
+            let date = r
+                .reason
+                .split_once(" before ")
+                .and_then(|(_, t)| t.split_whitespace().next())
+                .unwrap_or("its span's start");
+            (
+                (r.object.clone(), r.dt_days as i64),
+                format!("no JPL reference before {date}"),
+            )
+        })
+        .collect()
+}
+
 /// Build the propagation vs-JPL agreement grid (H1).
-fn build_prop_agreement_grid(results: &[ValidationResult]) -> String {
+fn build_prop_agreement_grid(
+    results: &[ValidationResult],
+    no_reference: &[crate::schema::NoReferenceRow],
+) -> String {
     render_prop_like_grid(
         "h1-prop",
         GridAxis::PropKm,
         results,
+        no_reference,
         prop_grid_tools(results),
     )
 }
@@ -3241,8 +3284,17 @@ fn prop_grid_tools(results: &[ValidationResult]) -> Vec<GridTool> {
 /// per-site separation), or empyrean vs an external (the norm of their signed
 /// dRA·cosδ / dDec offsets vs Horizons, differenced per site). ASSIST persists
 /// no sky-plane offset, so it forms no ephemeris pair.
-fn build_eph_agreement_grid(results: &[ValidationResult]) -> String {
-    render_prop_like_grid("h2-eph", GridAxis::EphMas, results, eph_grid_tools(results))
+fn build_eph_agreement_grid(
+    results: &[ValidationResult],
+    no_reference: &[crate::schema::NoReferenceRow],
+) -> String {
+    render_prop_like_grid(
+        "h2-eph",
+        GridAxis::EphMas,
+        results,
+        no_reference,
+        eph_grid_tools(results),
+    )
 }
 
 /// Every pair the ephemeris agreement grid renders (see [`prop_grid_tools`]).
@@ -3356,6 +3408,7 @@ fn render_prop_like_grid(
     id: &str,
     axis: GridAxis,
     results: &[ValidationResult],
+    no_reference: &[crate::schema::NoReferenceRow],
     tools: Vec<GridTool>,
 ) -> String {
     let (objects, dts, model_gap, impactors) = prop_like_axes(results);
@@ -3364,6 +3417,7 @@ fn render_prop_like_grid(
     } else {
         "propagation"
     };
+    let no_reference_cells = no_reference_cells(no_reference, test_type);
     // find_orb's placeholder orbits: every (object, dt) cell of their objects is withheld.
     let placeholders = crate::schema::findorb_placeholder_objects(results);
     let findorb_withheld: HashMap<(String, i64), String> = results
@@ -3380,6 +3434,7 @@ fn render_prop_like_grid(
         model_gap: &model_gap,
         impactors: &impactors,
         findorb_withheld: &findorb_withheld,
+        no_reference: &no_reference_cells,
     };
     let unsupported = unsupported_cells(results, test_type);
     render_agreement_grid(id, axis, &objects, &dts, &tools, &marks, &unsupported)
@@ -3625,6 +3680,48 @@ fn od_counts_text(c: OdCounts) -> String {
     t
 }
 
+/// [`od_counts_text`] with `note` in parentheses after the no-fit count (the arcs the note names).
+fn od_counts_text_noted(c: OdCounts, note: Option<&str>) -> String {
+    let mut t = format!("{} of {} arcs fit", c.fit, c.total());
+    if c.not_converged > 0 {
+        t.push_str(&format!(" · {} no fit", c.not_converged));
+        if let Some(n) = note {
+            t.push_str(&format!(" ({n})"));
+        }
+    }
+    if c.not_attempted > 0 {
+        t.push_str(&format!(" · {} not attempted", c.not_attempted));
+    }
+    t
+}
+
+/// The tally of a tool's no-fit arcs by the tool's own flag (or, with no flag, the reason it gave,
+/// whole): `18 no root, 6 build-up`, the most frequent first. `None` when no arc ended without a fit.
+fn no_fit_tally<'c>(cells: impl Iterator<Item = &'c OdArcCell>) -> Option<String> {
+    let mut by_flag: BTreeMap<&str, usize> = BTreeMap::new();
+    for c in cells.filter(|c| c.converged == Some(false)) {
+        *by_flag
+            .entry(
+                c.flag
+                    .as_deref()
+                    .or(c.reason.as_deref())
+                    .unwrap_or("no flag or error recorded"),
+            )
+            .or_default() += 1;
+    }
+    if by_flag.is_empty() {
+        return None;
+    }
+    let mut v: Vec<(&str, usize)> = by_flag.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    Some(
+        v.iter()
+            .map(|(f, n)| format!("{n} {f}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
 /// What `external_od_arcs` read: the fits, the objects whose rows disagree, and
 /// the tool's own reason for each object it has no fit for.
 struct ExternalArcs<'a> {
@@ -3678,13 +3775,26 @@ fn external_od_arcs<'a>(
             }
             _ => (Some(false), None),
         };
+        // A fit of fewer than three observations determines no orbit: its answer varies from run
+        // to run. The no-fit cell's hover says so, read off the observations the row recorded.
+        let n_obs = spec.od_nobs.and_then(|f| (f.get)(r)).map(|v| v as u32);
+        let reason = match (
+            converged,
+            n_obs.filter(|n| *n < summary::MIN_OBS_FOR_A_REPEATABLE_FIT),
+        ) {
+            (Some(false), Some(n)) => Some(match reason {
+                Some(why) => format!("{why}; {n}-observation fits vary run to run"),
+                None => format!("{n}-observation fits vary run to run"),
+            }),
+            _ => reason,
+        };
         arcs.insert(
             obj,
             OdArcCell {
                 converged,
                 sigma: None,
                 has_record: false,
-                n_obs: spec.od_nobs.and_then(|f| (f.get)(r)).map(|v| v as u32),
+                n_obs,
                 chi2: spec.chi2(r),
                 reason,
                 flag: (spec.slug == "layup" && converged == Some(false))
@@ -4176,6 +4286,26 @@ fn od_panel_set<'a>(
             );
         }
 
+        // The fits `ci-check` excuses by name: the cell's hover says so, and the headline names
+        // them beside the no-fit count.
+        let mut excused: Vec<String> = Vec::new();
+        for (e, verdict) in floor_exception_verdicts(results) {
+            if verdict != FloorExceptionVerdict::Excused {
+                continue;
+            }
+            let radar_test = e.test_type == crate::schema::test_types::ORBIT_DETERMINATION_RADAR;
+            let arcs = if radar_test { &mut radar } else { &mut optical };
+            if let Some(c) = arcs.get_mut(e.object) {
+                c.reason = Some(format!("excused on {EMPYREAN_VERSION}: {}", e.reason));
+                excused.push(if radar_test {
+                    format!("{} + radar", e.object)
+                } else {
+                    e.object.to_string()
+                });
+            }
+        }
+        let excused_note = (!excused.is_empty())
+            .then(|| format!("{}, excused on {EMPYREAN_VERSION}", excused.join(", ")));
         // Summary: the arc counts are the same for every panel (every arc row the
         // panel lists), then empyrean's own closeness statistics.
         let counts = od_panel_counts(&optical, &radar, &block_order, &radar_objs);
@@ -4209,7 +4339,7 @@ fn od_panel_set<'a>(
         // name each number, and the radar-exclusion facts, ride the hover.
         let summary = format!(
             "{} · σ_eq {:.2} · n {}/{} · 99.73% bound {} · {n_radar_excl_objs} radar excluded",
-            od_counts_text(counts),
+            od_counts_text_noted(counts, excused_note.as_deref()),
             med_sig,
             finite.len(),
             n_compared,
@@ -4292,7 +4422,16 @@ fn od_panel_set<'a>(
             "{} publishes no closeness metric against JPL in this run",
             spec.label
         );
-        let summary = format!("{} · {no_cov}", od_counts_text(counts));
+        // A tool whose no-fit arcs carry its own flags (layup's) names the tally beside the count.
+        let tally = if spec.slug == "layup" {
+            no_fit_tally(optical.values().chain(radar.values()))
+        } else {
+            None
+        };
+        let summary = format!(
+            "{} · {no_cov}",
+            od_counts_text_noted(counts, tally.as_deref())
+        );
         let nocov_title = format!(
             "{} converged · no closeness metric against JPL in this run",
             spec.label
@@ -4383,6 +4522,17 @@ fn build_od_closeness_grid(
             "<div class=\"grid-summary\"{summary_title_attr}>{}</div>",
             panel.summary
         ));
+        // σ_eq is withheld, with the run's reason, on the objects whose JPL solution used radar.
+        if panel.ref_slug == "jpl" && !radar_counts.is_empty() {
+            let list: Vec<String> = radar_counts
+                .iter()
+                .map(|(o, (del, dop))| format!("{o} ({del} delay, {dop} Doppler)"))
+                .collect();
+            h.push_str(&format!(
+                "<div class=\"grid-summary\">σ_eq withheld · JPL's fit used radar, an optical-only fit is not like for like · {}</div>",
+                attr_escape(&list.join(", "))
+            ));
+        }
         od_panel_table(&mut h, panel, &block_order, &radar_objs, &radar_counts);
         if !panel.fails.is_empty() {
             h.push_str(&format!(
@@ -7118,15 +7268,17 @@ fn pos_sigma(s: &[f64; 6]) -> f64 {
 
 /// Pathology fingerprint from an OrbitComparison (design §4/§8): CONSISTENT,
 /// CORRELATION (joint d² ≫ marginal), ROTATION (principal-axis rotation >30°),
-/// or a scale-only disagreement.
+/// or a scale-only disagreement. One statistic throughout: the record's own d² (the sidecar's
+/// frame, Keplerian elements), gated by \\(\\sqrt{d^2_\\text{joint}/6} < 1\\) and fingerprinted
+/// by the same joint and marginal d²; the Cartesian σ_eq the cards print is a different score.
 fn cov_pathology(c: &crate::schema::OrbitComparison) -> &'static str {
-    if !c.sigma_equiv_combined.is_finite() {
-        return "no metric (Σ_ref not SPD)";
+    let joint = c.mahalanobis_d2_combined_metric;
+    if !joint.is_finite() {
+        return "no metric (Σ_fit+Σ_ref not SPD)";
     }
-    if c.sigma_equiv_combined < 1.0 {
+    if (joint / 6.0).sqrt() < 1.0 {
         return "CONSISTENT";
     }
-    let joint = c.mahalanobis_d2_combined_metric;
     let marg = c.mahalanobis_d2_marginal;
     if joint.is_finite() && marg.is_finite() && marg > 0.0 && joint > 4.0 * marg {
         return "CORRELATION";
@@ -7296,6 +7448,9 @@ fn build_covariance_realism_html(
         (med / crate::chi2::median_sigma_eq(6) - 1.0) * 100.0,
         exp = crate::chi2::median_sigma_eq(6)
     ));
+    if !has_cartesian_sigma_eq(results) {
+        h.push_str("<div class=\"grid-summary\">σ_eq withheld · this run carries no Cartesian fit_vs_jpl score for empyrean, and the Keplerian score is not printed under the same name</div>");
+    }
     // The independence assumption behind σ_eq, stated where the statistic is.
     h.push_str(&format!(
         "<div class=\"grid-summary\">{COV_INDEPENDENCE_NOTE}</div>"
@@ -7324,7 +7479,7 @@ fn build_covariance_realism_html(
     // shows its distribution. This table keeps the pathology fingerprint, the
     // paired reduced-χ², the σ ratio and the JPL data arc, which live nowhere else.
     h.push_str(&format!(
-        "<div class=\"grid-scroll\"><table class=\"agrid covtab\"><thead><tr><th class=\"gobj\">object<br/><span class=\"cn-n\">empyrean vs JPL</span></th><th>pathology</th><th>{}</th><th>{}</th><th>arc (days)</th></tr></thead><tbody>",
+        "<div class=\"grid-scroll\"><table class=\"agrid covtab\"><thead><tr><th class=\"gobj\">object<br/><span class=\"cn-n\">empyrean vs JPL</span></th><th title=\"the fingerprint reads the sidecar's d² in Keplerian elements (joint against marginal, and the principal-axis rotation), not the Cartesian σ_eq printed on the cards\">pathology</th><th>{}</th><th>{}</th><th>arc (days)</th></tr></thead><tbody>",
         uhdr("χ²ᵣ emp / JPL"),
         uhdr("σ ratio (position)"),
     ));
@@ -8108,10 +8263,12 @@ fn build_cost_heatmap_panels(
     let unsupported = unsupported_cells(results, test_type);
     let (objects, dts, model_gap, impactors) = prop_like_axes(results);
     let no_withheld = HashMap::new();
+    let no_reference = HashMap::new();
     let marks = GridMarks {
         model_gap: &model_gap,
         impactors: &impactors,
         findorb_withheld: &no_withheld,
+        no_reference: &no_reference,
     };
     let order_vals = if test_type == "ephemeris" {
         emp_eph_agreement_vals(results)
@@ -8391,13 +8548,19 @@ fn build_part2_timing_t1(results: &[ValidationResult]) -> String {
     h.push_str(&group("propagation · whole call", BOUND_B));
     for arm in [
         "none_detection_on",
+        cards::EMP_TIMING_ARM,
         "first_order_detection_on",
         "auto_detection_on",
         "second_order_detection_on",
         "sigma_point_detection_on",
         "monte_carlo_detection_on",
     ] {
-        let lbl = format!("empyrean · {}", method_label(arm));
+        // The detection-off arm is the row the propagation timing card reads for empyrean.
+        let lbl = if arm == cards::EMP_TIMING_ARM {
+            format!("empyrean · {} · {}", method_label(arm), TIMING_ARM_LABEL)
+        } else {
+            format!("empyrean · {}", method_label(arm))
+        };
         let (s, core) = emp("propagation", Some(arm));
         h.push_str(&row(&lbl, if core { Some(CORE_NOTE) } else { None }, s));
     }
@@ -11006,6 +11169,7 @@ fn config_recorded_subsection(
     let escaped: Vec<(String, String)> = settings
         .map(|m| {
             m.iter()
+                // Exactly what the runner recorded: the report rewrites nothing.
                 .map(|(k, v)| (attr_escape(k), attr_escape(v)))
                 .collect()
         })
@@ -11201,6 +11365,59 @@ fn render_named_records(comparators: &[crate::comparators::ComparatorOutcome]) -
     out
 }
 
+/// The orbit-comparison records with one σ_eq on them: for each canonical (sbdb-direction) record,
+/// the Cartesian combined score at JPL's epoch that the run's `fit_vs_jpl` carries for empyrean
+/// (\\(\\sqrt{d^2_\\text{combined}/6}\\), the score the orbit-determination card reads), in place of
+/// the sidecar's Keplerian one. The Keplerian score is ill-conditioned for near-parabolic and
+/// hyperbolic orbits (C/2023 A3: 2386 against 53), and two scorers printed two σ_eq for one fit.
+///
+/// The score is the same statistic, a 6-degree-of-freedom \\(\\sqrt{d^2/6}\\) of the fit against
+/// JPL under \\(\\Sigma_\\text{fit}+\\Sigma_\\text{JPL}\\), so the χ(6)/√6 expectations and the 99.73%
+/// bound apply to it unchanged. An object with no Cartesian score has no σ_eq (NaN, drawn as an
+/// absent value), never the Keplerian one. A run that carries no Cartesian score for empyrean at
+/// all (a run before `fit_vs_jpl`) therefore has no σ_eq anywhere; s12 says why
+/// ([`has_cartesian_sigma_eq`]).
+pub(crate) fn unify_sigma_eq(
+    results: &[ValidationResult],
+    orbit_comparisons: &[crate::schema::OrbitComparison],
+) -> Vec<crate::schema::OrbitComparison> {
+    let mut score: HashMap<&str, Option<f64>> = HashMap::new();
+    for r in results {
+        if r.channel == "core"
+            && r.test_type == "orbit_determination"
+            && r.propagation_uncertainty.is_none()
+            && let Some(f) = r.fit_vs_jpl.as_ref().and_then(|m| m.get("empyrean"))
+        {
+            score.insert(
+                r.object.as_str(),
+                f.sigma_combined.filter(|v| v.is_finite() && f.k == 6),
+            );
+        }
+    }
+    let mut out = orbit_comparisons.to_vec();
+    for c in out.iter_mut().filter(|c| c.common_epoch_source == "sbdb") {
+        c.sigma_equiv_combined = score
+            .get(c.object.as_str())
+            .copied()
+            .flatten()
+            .unwrap_or(f64::NAN);
+    }
+    out
+}
+
+/// Whether the run carries a Cartesian `fit_vs_jpl` score for empyrean on any plain orbit-determination
+/// core row: the one source of σ_eq ([`unify_sigma_eq`]).
+fn has_cartesian_sigma_eq(results: &[ValidationResult]) -> bool {
+    results.iter().any(|r| {
+        r.channel == "core"
+            && r.test_type == "orbit_determination"
+            && r.propagation_uncertainty.is_none()
+            && r.fit_vs_jpl
+                .as_ref()
+                .is_some_and(|m| m.contains_key("empyrean"))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn generate_report(
     results: &[ValidationResult],
@@ -11224,6 +11441,7 @@ pub fn generate_report(
         None,
         None,
         &crate::schema::DroppedRows::default(),
+        &[],
     )
 }
 
@@ -11245,7 +11463,11 @@ pub fn generate_report_corrected(
     correction_date: Option<&str>,
     errata: Option<&str>,
     dropped: &crate::schema::DroppedRows,
+    od_arcs: &[crate::jpl_arc::ArcRow],
 ) -> Result<(), String> {
+    // One σ_eq everywhere: the Cartesian score at JPL's epoch the orbit-determination card reads.
+    let unified_comparisons = unify_sigma_eq(results, orbit_comparisons);
+    let orbit_comparisons: &[crate::schema::OrbitComparison] = &unified_comparisons;
     // find_orb's propagations of a placeholder orbit are not a fit's. The caller clears them
     // (`withhold_findorb_placeholder_propagations`); a caller that skipped it is refused here,
     // never rendered.
@@ -11498,8 +11720,8 @@ pub fn generate_report_corrected(
         write_summary(&rollups, results, comparators, dropped, path)?;
     }
     // Redesign (empyrean-k2rkx): server-side Part-1 agreement grids + H3.
-    let h1_prop_grid_html = build_prop_agreement_grid(results);
-    let h2_eph_grid_html = build_eph_agreement_grid(results);
+    let h1_prop_grid_html = build_prop_agreement_grid(results, no_reference);
+    let h2_eph_grid_html = build_eph_agreement_grid(results, no_reference);
     let od_closeness_grid_html = build_od_closeness_grid(results, orbit_comparisons);
     let mut h4_fidelity_grid_html = build_channel_fidelity_grid(results);
     // Named figure (empyrean-57o6n): identical orbit-determination refusals,
@@ -11520,6 +11742,15 @@ pub fn generate_report_corrected(
                 "<div class=\"grid-summary\" title=\"An orbit-determination fit the reference and the channel both refuse by design (second order / sigma point / Monte Carlo have no honest implementation on determine_object) is an identical refusal, parity, counted as passing, never a miss.\">{n_refused} identical OD refusals across replay channels counted as parity</div>"
         ));
         }
+    }
+    // The reference's own radar rows it declined: named beside the parity count, where the channel
+    // rows that match them are counted.
+    let n_declined = reference_declined_rows(results).len();
+    if n_declined > 0 {
+        h4_fidelity_grid_html.push_str(&format!(
+            "<div class=\"grid-summary\">{n_declined} core radar reference {} declined</div>",
+            if n_declined == 1 { "row" } else { "rows" }
+        ));
     }
     let method_matrix_html = build_method_matrix_html(results);
     let method_outcome_html = build_method_outcome_html(results);
@@ -14189,17 +14420,29 @@ loadPredict();
     // the same functions, at the top of each section a card links to.
     let c = &summary_data.cards;
     let html = [
-        ("s02", cards::details_table_html(&c.propagation)),
+        (
+            "s02",
+            format!(
+                "{}{}{}",
+                cards::details_table_html(&c.propagation),
+                cards::no_reference_note_html(no_reference, "propagation"),
+                cards::gravity_models_html()
+            ),
+        ),
         (
             "s06",
             format!(
-                "{}{}",
+                "{}{}{}",
                 cards::details_table_html(&c.ephemeris),
+                cards::no_reference_note_html(no_reference, "ephemeris"),
                 // The engine's messages, once, where the Known exceptions chip links.
                 cards::refused_messages_html(&dropped.engine_refused)
             ),
         ),
-        ("s08b", cards::od_details_html(&c.orbit_determination)),
+        (
+            "s08b",
+            cards::od_details_html(&c.orbit_determination, od_arcs),
+        ),
         ("s-prop-c", cards::details_table_html(&c.propagation_timing)),
         ("s-eph-c", cards::details_table_html(&c.ephemeris_timing)),
         (
@@ -14840,6 +15083,7 @@ mod tests {
                 engine_refused: refused,
                 ..Default::default()
             },
+            &[],
         )
         .unwrap();
         let page = std::fs::read_to_string(&html).unwrap();
@@ -14930,6 +15174,7 @@ mod tests {
                 no_reference: named,
                 ..Default::default()
             },
+            &[],
         )
         .unwrap();
         generate_report(&rows, &[], &html_b, Some(&sum_b), None, &[], &[], None).unwrap();
@@ -17551,10 +17796,12 @@ mod tests {
         let model_gap: BTreeSet<&str> = BTreeSet::new();
         let impactors: BTreeSet<&str> = ["2020 CD3"].into_iter().collect();
         let no_withheld = HashMap::new();
+        let no_reference = HashMap::new();
         let marks = GridMarks {
             model_gap: &model_gap,
             impactors: &impactors,
             findorb_withheld: &no_withheld,
+            no_reference: &no_reference,
         };
         for (id, axis) in [("h1-prop", GridAxis::PropKm), ("h2-eph", GridAxis::EphMas)] {
             let tool = GridTool {
@@ -24165,6 +24412,36 @@ console.log('ok');
         assert_eq!(cov_pathology(&d), "CORRELATION");
     }
 
+    /// The pathology fingerprint gates and fingerprints on the one Keplerian d² it reads, never
+    /// on the Cartesian σ_eq: a record whose sidecar σ_eq is NaN (the Cartesian score is
+    /// missing) still gets its d² call, and a missing d² says its true reason. Mutation: gate on
+    /// `sigma_equiv_combined` again and both asserts fail.
+    #[test]
+    fn the_pathology_gate_reads_the_d2_it_fingerprints() {
+        let mut c = crate::orbit_compare::compare_cart(
+            "x",
+            "sbdb",
+            60000.0,
+            ([1.0, 0.0, 0.0, 0.0, 0.01, 0.0], None),
+            ([1.0, 0.0, 0.0, 0.0, 0.01, 0.0], None),
+        );
+        // No d² at all: the true reason, not an SPD claim about Σ_ref alone.
+        c.mahalanobis_d2_combined_metric = f64::NAN;
+        assert_eq!(cov_pathology(&c), "no metric (Σ_fit+Σ_ref not SPD)");
+        // A Cartesian σ_eq of 0.2 (or missing) does not decide the Keplerian d² call.
+        c.mahalanobis_d2_combined_metric = 60.0; // sqrt(60/6) = 3.16
+        c.mahalanobis_d2_marginal = 59.0;
+        c.principal_axis_rotation_deg = 0.0;
+        c.sigma_equiv_combined = 0.2;
+        assert_eq!(cov_pathology(&c), "scale-only");
+        c.sigma_equiv_combined = f64::NAN;
+        assert_eq!(cov_pathology(&c), "scale-only");
+        // And a d² under 6 is CONSISTENT whatever the Cartesian score says.
+        c.mahalanobis_d2_combined_metric = 3.0;
+        c.sigma_equiv_combined = 50.0;
+        assert_eq!(cov_pathology(&c), "CONSISTENT");
+    }
+
     /// The Part 1 head states each object's own catalog epoch (a span and an
     /// on-demand per-object list), not one modal epoch. Mutation: return to the
     /// modal epoch and the span and the list vanish.
@@ -24639,7 +24916,7 @@ console.log('ok');
         od.findorb_n_obs_rejected = Some(881);
         rows.push(od);
         assert!(crate::schema::withhold_findorb_placeholder_propagations(&mut rows) > 0);
-        let html = build_prop_agreement_grid(&rows);
+        let html = build_prop_agreement_grid(&rows, &[]);
         for (tool, refr) in [("findorb", "jpl"), ("empyrean", "findorb")] {
             let panel = pair_panel_span(&html, "h1-prop", tool, refr);
             let at = panel.find(">Apophis<").expect("Apophis row");
@@ -25012,5 +25289,33 @@ console.log('ok');
         assert!(!kete_convergence_cell(&k).is_fit());
         k.kete_od_error = None;
         assert!(k.kete_is_a_fit() && kete_convergence_cell(&k).is_fit());
+    }
+
+    /// A cell JPL has no reference for is hatched with the reason and its date, not the bare
+    /// "not compared". Mutation: drop the `no_reference` branch in `render_grid_table`.
+    #[test]
+    fn a_no_reference_cell_is_hatched_with_its_date() {
+        let rows: Vec<ValidationResult> = pair_test_rows()
+            .into_iter()
+            .filter(|r| !(r.object == "67P" && r.dt_days == 30.0))
+            .collect();
+        let nr = vec![crate::schema::NoReferenceRow {
+            object: "67P".to_string(),
+            test_type: "propagation".to_string(),
+            dt_days: 30.0,
+            observer: None,
+            reason: "no JPL reference before 2014-12-31 23:59:07 TDB".to_string(),
+        }];
+        let html = build_prop_agreement_grid(&rows, &nr);
+        let panel = pair_panel_span(&html, "h1-prop", "empyrean", "jpl");
+        let at = panel.find(">67P<").expect("67P row");
+        let end = at + panel[at..].find("</tr>").unwrap();
+        assert!(
+            panel[at..end].contains("title=\"no JPL reference before 2014-12-31\""),
+            "{}",
+            &panel[at..end]
+        );
+        let bare = build_prop_agreement_grid(&rows, &[]);
+        assert!(!bare.contains("no JPL reference before"));
     }
 }

@@ -1913,6 +1913,19 @@ mod tests {
         assert_eq!((plan.len(), drops.total()), (1, 0));
     }
 
+    /// The reference runner's timing arm (`none_detection_off`) is rust-only: the strip drops it,
+    /// so no replay channel and no external tool is asked to reproduce it, and the published plan
+    /// still holds the `detection_on` grid alone. Mutation: add the arm to
+    /// [`PLAN_UNCERTAINTY_AXES`] and it reaches the plan.
+    #[test]
+    fn the_detection_off_timing_arm_never_reaches_the_plan() {
+        let arm = uncertainty_modes::NONE_DETECTION_OFF;
+        assert!(!PLAN_UNCERTAINTY_AXES.contains(&arm));
+        let (plan, drops) = strip_to_plan(&[rust_row_with_unknown_fields(Some(arm))]).unwrap();
+        assert!(plan.is_empty(), "the timing arm leaked into the plan");
+        assert_eq!(drops.uncertainty_axis, 1);
+    }
+
     #[test]
     fn covariance_realism_is_the_only_rust_only_test_type() {
         // `empyrean-s1ab` is resolved: the radar OD axis is replayable by every

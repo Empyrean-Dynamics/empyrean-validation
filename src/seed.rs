@@ -1170,6 +1170,26 @@ mod tests {
         }));
     }
 
+    /// The catalog's objects that carry A terms are derived from the pinned SBDB records, never
+    /// listed by hand: 13 estimate at least one of A1-A3, among them Toutatis, Phaethon (3200) and
+    /// 2020 CD3 that a hand list missed, and Bennu estimates only AMRAT and RHO. Mutation: count
+    /// `AMRAT` as an A term and Bennu joins; read nothing and the count is 0.
+    #[test]
+    fn the_a_term_objects_are_derived_from_the_pinned_records() {
+        let all = estimate_names_by_object(&snapshot_dir()).unwrap();
+        let a_term: std::collections::BTreeSet<&str> = all
+            .iter()
+            .filter(|(_, n)| n.iter().any(|t| matches!(t.as_str(), "A1" | "A2" | "A3")))
+            .map(|(o, _)| o.as_str())
+            .collect();
+        assert_eq!(a_term.len(), 13, "{a_term:?}");
+        for must in ["Toutatis", "Phaethon", "2020 CD3"] {
+            assert!(a_term.contains(must), "{must} carries A terms: {a_term:?}");
+        }
+        assert!(!a_term.contains("Bennu"));
+        assert_eq!(all["Bennu"], vec!["AMRAT", "RHO"]);
+    }
+
     /// A model parameter nobody declared is refused by name: a new JPL term must be added to
     /// `NgTerm` and every tool's `holds` before a run can silently score tools without it.
     #[test]

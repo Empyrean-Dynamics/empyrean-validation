@@ -106,8 +106,6 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use rayon::prelude::*;
-
 use empyrean::{
     Context, CoordinateState, CovarianceKind, EphemerisConfig, EphemerisEntry, Epoch,
     ForceModelTier, Frame, ODConfig, Orbit, Origin, PropagationConfig, Representation,
@@ -144,11 +142,29 @@ pub struct ValidateConfig {
     pub reps_override: RepsOverride,
 }
 
+/// The timing protocol every tool in the report shares: one untimed warm-up per process and call
+/// kind (propagation, ephemeris, orbit determination), on the first object, then every call timed ONCE, with only the engine call inside
+/// the timer. There is no best-of-N. Empyrean's rows are never timed under contention: objects run
+/// one after another, so the engine's own parallelism is the only parallelism in a timed call.
+pub const TIMED_CALLS: usize = 1;
+
 impl ValidateConfig {
-    /// The timing repetitions a row runs: its override when the leg has one,
-    /// else `default` (the method's own count, or `n_timing_runs`).
-    pub fn timing_runs(&self, id: &RowId, default: usize) -> usize {
-        self.reps_override.get(id).unwrap_or(default)
+    /// The protocol refuses a run that would time a row more than once: `--n-timing-runs` other
+    /// than 1 or a repetition override (the schedule never writes one for this runner).
+    pub fn check_protocol(&self) -> Result<(), String> {
+        if self.n_timing_runs != TIMED_CALLS {
+            return Err(format!(
+                "n_timing_runs is {}: the timing protocol times every call once (best-of-N is not part of it)",
+                self.n_timing_runs
+            ));
+        }
+        if !self.reps_override.is_empty() {
+            return Err(
+                "a repetition override was given: the timing protocol times every call once"
+                    .to_string(),
+            );
+        }
+        Ok(())
     }
 }
 
@@ -156,7 +172,7 @@ impl Default for ValidateConfig {
     fn default() -> Self {
         Self {
             tiers: FORCE_MODEL_TIERS.iter().map(|s| s.to_string()).collect(),
-            n_timing_runs: 3,
+            n_timing_runs: TIMED_CALLS,
             uncertainty_axis: true,
             select: None,
             reps_override: RepsOverride::default(),
@@ -525,9 +541,6 @@ struct UncertaintyAxis {
     tag: &'static str,
     attach: bool,
     method: UncertaintyMethod,
-    /// Timing repetitions (best-of-N). The sampling methods cost
-    /// ~100-120 propagations per call, so they measure once.
-    timing_runs: usize,
 }
 
 /// The uncertainty-method axis each (object, tier, dt) propagation and each
@@ -566,7 +579,6 @@ fn build_uncertainty_axes(uncertainty_axis: bool, is_close_approach: bool) -> Ve
             tag: um::NONE,
             attach: false,
             method: UncertaintyMethod::FirstOrder,
-            timing_runs: 0,
         }];
     }
     let mut axes = vec![
@@ -574,25 +586,21 @@ fn build_uncertainty_axes(uncertainty_axis: bool, is_close_approach: bool) -> Ve
             tag: um::FIRST_ORDER,
             attach: true,
             method: UncertaintyMethod::FirstOrder,
-            timing_runs: 0,
         },
         UncertaintyAxis {
             tag: um::NONE,
             attach: false,
             method: UncertaintyMethod::FirstOrder,
-            timing_runs: 0,
         },
         UncertaintyAxis {
             tag: um::SECOND_ORDER,
             attach: true,
             method: UncertaintyMethod::SecondOrder,
-            timing_runs: 0,
         },
         UncertaintyAxis {
             tag: um::AUTO,
             attach: true,
             method: UncertaintyMethod::auto(),
-            timing_runs: 0,
         },
         // The full uncertainty ladder, for the report's performance strip:
         // sigma-point (120 samples at the wrapper defaults) and seeded
@@ -602,7 +610,6 @@ fn build_uncertainty_axes(uncertainty_axis: bool, is_close_approach: bool) -> Ve
             tag: um::SIGMA_POINT,
             attach: true,
             method: UncertaintyMethod::sigma_point(),
-            timing_runs: 1,
         },
         UncertaintyAxis {
             tag: um::MONTE_CARLO,
@@ -611,7 +618,6 @@ fn build_uncertainty_axes(uncertainty_axis: bool, is_close_approach: bool) -> Ve
                 n_samples: um::MONTE_CARLO_SAMPLE_COUNT as usize,
                 seed: Some(um::MONTE_CARLO_SEED),
             },
-            timing_runs: 1,
         },
     ];
     if is_close_approach {
@@ -623,10 +629,41 @@ fn build_uncertainty_axes(uncertainty_axis: bool, is_close_approach: bool) -> Ve
             tag: um::GAUSSIAN_MIXTURE,
             attach: true,
             method: UncertaintyMethod::gaussian_mixture(),
-            timing_runs: 1,
         });
     }
     axes
+}
+
+/// The timing-only arm of the `none` method: the same propagation as its
+/// `detection_on` row with per-step close-approach detection off, so the wall
+/// clock is the plain flight every other tool times (no other tool detects
+/// events). Its propagated state is bit-identical to the `detection_on` row's
+/// (`the_detection_off_arm_flies_the_same_state`). It is run by THIS runner, the
+/// reference, on the `none` method's propagation rows only, and never reaches
+/// the plan: the plan holds the `detection_on` arm (`PLAN_UNCERTAINTY_AXES`), so
+/// the strip drops it and no replay channel or external tool sees it.
+///
+/// The ASSIST-matched arms (`..._assist_default_like`,
+/// `..._assist_asteroid_institute_like`) are not run: the public
+/// `BuiltSystem` freezes the encounter-floor angle at the default tolerance, so
+/// a call at ASSIST's asteroid-institute tolerance is refused ("BuiltSystem key
+/// mismatch"), and the default-knob arm is no faster than this one and its
+/// state differs from `detection_on` in the last digits (the starting-step knob
+/// changes the step sequence).
+pub const TIMING_ARM: &str = empyrean_validation::schema::uncertainty_modes::NONE_DETECTION_OFF;
+
+/// `config` with per-step close-approach detection off (the timing-only arm).
+fn without_detection(mut config: PropagationConfig) -> PropagationConfig {
+    config.events.detection_enabled = false;
+    config
+}
+
+/// Whether an object's axes carry the timing arm: only the covariance-free
+/// `none` method has it, and only on its propagation rows (an ephemeris call
+/// never detects events, so it has no arm to compare).
+fn carries_timing_arm(axes: &[UncertaintyAxis]) -> bool {
+    axes.iter()
+        .any(|a| a.tag == empyrean_validation::schema::uncertainty_modes::NONE)
 }
 
 /// Every propagation and ephemeris row the sweep can emit for these objects,
@@ -644,7 +681,8 @@ pub fn candidate_rows(objs: &[&ValidationObject], config: &ValidateConfig) -> Ve
     let mut out = Vec::new();
     for obj in objs {
         let dt_list = obj.dt_days.unwrap_or(DEFAULT_DT_DAYS);
-        for axis in build_uncertainty_axes(config.uncertainty_axis, is_close_approach(obj.name)) {
+        let axes = build_uncertainty_axes(config.uncertainty_axis, is_close_approach(obj.name));
+        for axis in &axes {
             let tag = um::compose(axis.tag, um::DETECTION_ON).to_string();
             for tier in &config.tiers {
                 for &dt in dt_list {
@@ -654,6 +692,13 @@ pub fn candidate_rows(objs: &[&ValidationObject], config: &ValidateConfig) -> Ve
             for &obs in empyrean_validation::catalog::OBSERVER_CODES {
                 for &dt in dt_list {
                     out.push(RowId::ephemeris(obj.name, &tag, obs, dt));
+                }
+            }
+        }
+        if carries_timing_arm(&axes) {
+            for tier in &config.tiers {
+                for &dt in dt_list {
+                    out.push(RowId::propagation(obj.name, TIMING_ARM, tier, dt));
                 }
             }
         }
@@ -1339,8 +1384,8 @@ pub fn run_propagation_validation(
     config: &ValidateConfig,
     horizons_cache_dir: &std::path::Path,
     sbdb_cache_dir: &std::path::Path,
-    num_threads: Option<usize>,
 ) -> Result<PropagationRun, String> {
+    config.check_protocol()?;
     let timestamp = chrono::Utc::now().to_rfc3339();
     let channel = "rust".to_string();
     // Provenance: the exact empyrean engine (empyrean-core / villeneuve /
@@ -1387,15 +1432,14 @@ pub fn run_propagation_validation(
 
     eprintln!();
     eprintln!(
-        "Running propagation + ephemeris validation ({} objects, {} threads)...",
+        "Running propagation + ephemeris validation ({} objects, one at a time)...",
         obj_data.len(),
-        num_threads.unwrap_or(0),
     );
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(num_threads.unwrap_or(0))
-        .build()
-        .expect("failed to build thread pool");
+    // Objects run one after another on this thread. A rayon pool of objects would time every row
+    // under N-way contention (4.17 ms against 2.53 ms on the sequential python channel, ASSIST's
+    // cells), and no other tool is timed that way. The engine's own parallelism inside a call is
+    // the global pool's, as on every other channel.
 
     // Uncertainty-method axis. When config.uncertainty_axis is true (the
     // default) every (object, tier, dt) row is propagated under each of the
@@ -1409,9 +1453,14 @@ pub fn run_propagation_validation(
     //
     // Built per object: a close-approach object additionally carries the
     // Gaussian-mixture arm (see `build_uncertainty_axes`).
-    let all_results: Vec<(Vec<ValidationResult>, Vec<DroppedRow>)> = pool.install(|| {
+    // The process's one untimed warm-up per call kind (propagation, ephemeris): the first call of
+    // the first object runs once before its timer starts, so no timed call builds a cache and no
+    // object reuses a cache another object warmed (the protocol of every tool in the report).
+    let mut prop_warmed = false;
+    let mut eph_warmed = false;
+    let all_results: Vec<(Vec<ValidationResult>, Vec<DroppedRow>)> = {
         obj_data
-            .par_iter()
+            .iter()
             .map(|data| {
                 use empyrean_validation::schema::uncertainty_modes as um;
                 let mut results: Vec<ValidationResult> = Vec::new();
@@ -1423,11 +1472,20 @@ pub fn run_propagation_validation(
                     is_close_approach(&data.name),
                 );
 
-                for axis in &modes {
-                // The row's composite tag: this axis's method under the
-                // detection_on arm (the rust runner measures detection on only;
-                // the detection_off / tolerance arms are derived by `arm-plan`).
-                let uncertainty_tag = um::compose(axis.tag, um::DETECTION_ON);
+                // Every method under its production `detection_on` arm, then the
+                // `none` method's timing-only arm (detection off, see
+                // [`TIMING_ARM`]); the order is the candidate order.
+                let mut runs: Vec<(&UncertaintyAxis, String, bool)> = modes
+                    .iter()
+                    .map(|a| (a, um::compose(a.tag, um::DETECTION_ON), false))
+                    .collect();
+                if carries_timing_arm(&modes)
+                    && let Some(none_axis) = modes.iter().find(|a| a.tag == um::NONE)
+                {
+                    runs.push((none_axis, TIMING_ARM.to_string(), true));
+                }
+                for (axis, uncertainty_tag, timing_arm) in &runs {
+                // The row's composite tag: this axis's method under its arm.
                 // The input orbit. A `none` row attaches no covariance (the
                 // f64-only path); every other method starts from the object's
                 // own SBDB covariance and the state of the same solution. An
@@ -1436,7 +1494,7 @@ pub fn run_propagation_validation(
                 let Some(orbit) = axis_orbit(data, axis.attach) else {
                     drop_rows_without_covariance(
                         data,
-                        &uncertainty_tag,
+                        uncertainty_tag,
                         &config.tiers,
                         &wanted,
                         &mut dropped,
@@ -1449,7 +1507,7 @@ pub fn run_propagation_validation(
 
                     for &dt in data.dt_list {
                         let row_id =
-                            RowId::propagation(&data.name, &uncertainty_tag, tier_str, dt);
+                            RowId::propagation(&data.name, uncertainty_tag, tier_str, dt);
                         if !wanted(&row_id) {
                             continue;
                         }
@@ -1468,6 +1526,11 @@ pub fn run_propagation_validation(
                             uncertainty_method: axis.method.clone(),
                             frame: Frame::ICRF,
                             ..PropagationConfig::default()
+                        };
+                        let prop_config = if *timing_arm {
+                            without_detection(prop_config)
+                        } else {
+                            prop_config
                         };
 
                         let mut emp_times = Vec::new();
@@ -1490,15 +1553,11 @@ pub fn run_propagation_validation(
                         let mut failed = false;
                         let mut fail_reason: Option<String> = None;
 
-                        let runs = config.timing_runs(
-                            &row_id,
-                            if axis.timing_runs > 0 {
-                                axis.timing_runs
-                            } else {
-                                config.n_timing_runs
-                            },
-                        );
-                        for _ in 0..runs {
+                        if !prop_warmed {
+                            prop_warmed = true;
+                            let _ = ctx.propagate(std::slice::from_ref(&orbit), &[target], &prop_config);
+                        }
+                        for _ in 0..TIMED_CALLS {
                             let t0 = Instant::now();
                             match ctx.propagate(std::slice::from_ref(&orbit), &[target], &prop_config) {
                                 Ok(result) => {
@@ -1566,7 +1625,7 @@ pub fn run_propagation_validation(
                             tier_str,
                             dt,
                             hor,
-                            &uncertainty_tag,
+                            uncertainty_tag,
                             &engine_version,
                             &timestamp,
                         );
@@ -1610,9 +1669,12 @@ pub fn run_propagation_validation(
                 // every ephemeris row). The requested method is threaded into
                 // the ephemeris propagation config below, and the engine's
                 // per-method sky covariance is read off the delivered entry.
-                for &obs_code in obs_codes {
+                // An ephemeris call never detects events, so the timing arm has
+                // no ephemeris rows.
+                let eph_sites: &[&str] = if *timing_arm { &[] } else { obs_codes };
+                for &obs_code in eph_sites {
                 for &dt in data.dt_list {
-                    let row_id = RowId::ephemeris(&data.name, &uncertainty_tag, obs_code, dt);
+                    let row_id = RowId::ephemeris(&data.name, uncertainty_tag, obs_code, dt);
                     if !wanted(&row_id) {
                         continue;
                     }
@@ -1698,19 +1760,19 @@ pub fn run_propagation_validation(
                     // identical). `generate_ephemeris` is deterministic run to run,
                     // so the delivered sky position is bit-identical to the
                     // pre-timing single call.
-                    let eph_runs = config.timing_runs(
-                        &row_id,
-                        if axis.timing_runs > 0 {
-                            axis.timing_runs
-                        } else {
-                            config.n_timing_runs
-                        },
-                    );
+                    if !eph_warmed {
+                        eph_warmed = true;
+                        let _ = ctx.generate_ephemeris(
+                            std::slice::from_ref(&orbit),
+                            &observers,
+                            &eph_config,
+                        );
+                    }
                     let mut eph_times = Vec::new();
                     let mut eph_out = None;
                     let mut eph_failed = false;
                     let mut eph_fail_reason: Option<String> = None;
-                    for _ in 0..eph_runs {
+                    for _ in 0..TIMED_CALLS {
                         let t0 = Instant::now();
                         match ctx.generate_ephemeris(
                             std::slice::from_ref(&orbit),
@@ -1773,7 +1835,7 @@ pub fn run_propagation_validation(
                             // `read_eph_products`), spread into the row fields
                             // below exactly as the propagation sweep spreads
                             // `read_prop_products`.
-                            let ep = read_eph_products(entry, &uncertainty_tag);
+                            let ep = read_eph_products(entry, uncertainty_tag);
                             results.push(ValidationResult {
                                 object: data.name.clone(),
                                 population: data.population.clone(),
@@ -1877,8 +1939,8 @@ pub fn run_propagation_validation(
                                 od_disposition_thrust: Vec::new(),
                                 od_warnings: Vec::new(),
                                 propagation_uncertainty: Some(uncertainty_tag.to_string()),
-                                input_cov_source: Some(input_cov_source_of(data, &uncertainty_tag)),
-                                input_cov: input_cov_of(data, &uncertainty_tag),
+                                input_cov_source: Some(input_cov_source_of(data, uncertainty_tag)),
+                                input_cov: input_cov_of(data, uncertainty_tag),
                                 // Per-method output read off the delivered entry
                                 // (`read_eph_products`, above): the resolved kind
                                 // + packed joint off `entry.joint`, and — on a
@@ -2010,7 +2072,7 @@ pub fn run_propagation_validation(
                 (results, dropped)
             })
             .collect()
-    });
+    };
 
     let mut rows = Vec::new();
     let mut dropped = unloaded_drops;
@@ -3039,17 +3101,18 @@ pub fn run_od_validation(
     // (results, captured_orbits, orbit_comparisons) triples then flattened
     // back into the top-level accumulators after `.collect()`.
     //
-    // Per-object stdout interleaves under parallel execution; every line
+    // Objects run one after another (a timed fit is never under contention); every line
     // includes the object name so the log stays readable. Per-call
-    // `emp_time_ms` is wall-clock cost of one ctx.determine() call (under
-    // N-way contention with concurrent fits) — cross-channel comparability
+    // `emp_time_ms` is wall-clock cost of one ctx.determine() call (the
+    // fits run one after another, never under contention) — cross-channel comparability
     // is preserved because every channel measures the same per-call shape.
+    let od_warmed = std::sync::atomic::AtomicBool::new(false);
     let per_object: Vec<(
         Vec<ValidationResult>,
         Vec<CapturedOrbit>,
         Vec<OrbitComparison>,
     )> = objs
-        .par_iter()
+        .iter()
         .map(|obj| {
             let mut results: Vec<ValidationResult> = Vec::new();
             let mut captured_orbits: Vec<CapturedOrbit> = Vec::new();
@@ -3193,6 +3256,11 @@ pub fn run_od_validation(
                 },
             );
 
+            // The process's one untimed warm-up: the first object's fit runs once before any
+            // timer starts, so no timed fit builds a cache. Every fit is then timed once.
+            if !od_warmed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let _ = ctx.determine(&observations, None, &od_config);
+            }
             let t0 = std::time::Instant::now();
             // Batch-first determine collapsed to this fixture's single object;
             // see the radar pass for why `into_single` and not `iter().next()`.
@@ -3644,8 +3712,7 @@ pub fn run_od_validation(
         .collect::<Result<Vec<_>, String>>()?;
 
     // Flatten per-object triples back into the function-level accumulators.
-    // Input order is preserved by `.par_iter().map().collect()` (Rayon's
-    // contract — collect returns results in the input slice's order).
+    // Input order is preserved by the serial `.iter().map().collect()`.
     let mut results: Vec<ValidationResult> = Vec::new();
     let mut captured_orbits: Vec<CapturedOrbit> = Vec::new();
     let mut orbit_comparisons: Vec<OrbitComparison> = Vec::new();
@@ -5519,7 +5586,7 @@ mod tests {
             select: select.as_deref().map(RowSelection::from_rows),
             ..ValidateConfig::default()
         };
-        run_propagation_validation(ctx, &[object(name)], &config, &h, &s, Some(1))
+        run_propagation_validation(ctx, &[object(name)], &config, &h, &s)
             .unwrap_or_else(|e| panic!("run failed: {e}"))
     }
 
@@ -5586,7 +5653,7 @@ mod tests {
             select: Some(RowSelection::from_rows(&pick)),
             ..ValidateConfig::default()
         };
-        let run = run_propagation_validation(&ctx, &[present, absent], &config, &h, &dir, Some(1));
+        let run = run_propagation_validation(&ctx, &[present, absent], &config, &h, &dir);
         std::fs::remove_dir_all(&dir).ok();
         let run =
             run.unwrap_or_else(|e| panic!("the run failed instead of naming the object: {e}"));
@@ -5606,6 +5673,100 @@ mod tests {
             assert_eq!(dropped_kind(&d.reason), DroppedKind::SnapshotGap);
         }
         assert_eq!(run.rows.len() + run.dropped.len(), pick.len());
+    }
+
+    /// The timing arm is a candidate of the `none` method's propagation rows only: every tier and
+    /// horizon, after the production arms of the object, with no ephemeris row (an ephemeris call
+    /// never detects events) and none on another method. Mutation: drop the arm's block from
+    /// `candidate_rows` and the count is 0.
+    #[test]
+    fn the_timing_arm_is_a_candidate_of_the_none_propagation_rows_only() {
+        let obj = object("2008 TC3");
+        let dts = obj
+            .dt_days
+            .unwrap_or(empyrean_validation::catalog::DEFAULT_DT_DAYS);
+        for uncertainty_axis in [true, false] {
+            let config = ValidateConfig {
+                uncertainty_axis,
+                ..ValidateConfig::default()
+            };
+            let rows = candidate_rows(&[obj], &config);
+            let arm: Vec<(usize, &RowId)> = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.propagation_uncertainty.contains("detection_off"))
+                .collect();
+            assert_eq!(
+                arm.len(),
+                config.tiers.len() * dts.len(),
+                "axis={uncertainty_axis}"
+            );
+            for (_, r) in &arm {
+                assert_eq!(r.propagation_uncertainty, TIMING_ARM);
+                assert_eq!(r.test_type, "propagation", "no ephemeris row on the arm");
+            }
+            // After every production row of the object: the arm is the last thing the object emits.
+            let first_arm = arm[0].0;
+            assert!(
+                rows[..first_arm]
+                    .iter()
+                    .all(|r| !r.propagation_uncertainty.contains("detection_off")),
+            );
+            assert_eq!(first_arm + arm.len(), rows.len());
+        }
+    }
+
+    /// The arm turns the detection switch off and nothing else. Mutation: leave detection on and
+    /// the arm times the production flight.
+    #[test]
+    fn the_timing_arm_config_turns_only_detection_off() {
+        let base = PropagationConfig::default();
+        assert!(base.events.detection_enabled);
+        let off = without_detection(base.clone());
+        assert!(!off.events.detection_enabled);
+        let mut restored = off.clone();
+        restored.events.detection_enabled = true;
+        assert_eq!(restored, base);
+    }
+
+    /// The accuracy-side rule of the arm, on a real object: its propagated state is bit-identical
+    /// to the `detection_on` row's, row for row, so the rows carry no accuracy signal of their
+    /// own. The two rows differ in their tag (and wall time) only.
+    #[cfg(feature = "kernel-tests")]
+    #[test]
+    fn the_detection_off_arm_flies_the_same_state() {
+        use empyrean_validation::schema::uncertainty_modes as um;
+        let Some(ctx) = test_ctx() else { return };
+        assert!(snapshot_dirs().is_some(), "run `make fixtures`");
+        let name = "2008 TC3";
+        let pick: Vec<RowId> = candidate_rows(&[object(name)], &ValidateConfig::default())
+            .into_iter()
+            .filter(|r| {
+                r.test_type == "propagation"
+                    && [um::NONE_DETECTION_ON, TIMING_ARM]
+                        .contains(&r.propagation_uncertainty.as_str())
+                    && r.dt_days.abs() <= 365.0
+            })
+            .collect();
+        let run = run_rows(&ctx, name, Some(pick.clone()));
+        assert!(run.dropped.is_empty(), "{:?}", run.dropped);
+        assert_eq!(run.rows.len(), pick.len());
+        let of = |tag: &str| -> Vec<&ValidationResult> {
+            run.rows
+                .iter()
+                .filter(|r| r.propagation_uncertainty.as_deref() == Some(tag))
+                .collect()
+        };
+        let (on, off) = (of(um::NONE_DETECTION_ON), of(TIMING_ARM));
+        assert!(on.len() >= 5 && on.len() == off.len());
+        for (a, b) in on.iter().zip(&off) {
+            assert_eq!(a.dt_days, b.dt_days);
+            assert_eq!(a.emp_pos_au, b.emp_pos_au, "dt={}", a.dt_days);
+            assert!(a.emp_pos_au.is_some() && b.emp_time_ms.is_some());
+            // The accuracy inputs are the row's own and unchanged.
+            assert_eq!(a.ic_pos_au, b.ic_pos_au);
+            assert_eq!(a.ref_pos_au, b.ref_pos_au);
+        }
     }
 
     #[cfg(feature = "kernel-tests")]
@@ -5709,7 +5870,7 @@ mod tests {
                 select: Some(RowSelection::from_rows(&pick)),
                 ..ValidateConfig::default()
             };
-            let real = run_propagation_validation(&ctx, &[object(name)], &config, &h, &s, Some(1))
+            let real = run_propagation_validation(&ctx, &[object(name)], &config, &h, &s)
                 .unwrap_or_else(|e| panic!("{name}: real run failed: {e}"));
             let emitted = emit_propagation_rows(&ctx, &[object(name)], &config, &h, &s)
                 .unwrap_or_else(|e| panic!("{name}: emit failed: {e}"));
@@ -5791,76 +5952,100 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "kernel-tests")]
-    #[test]
-    fn a_repetition_override_changes_how_often_a_row_runs_and_not_what_it_computes() {
-        let Some(ctx) = test_ctx() else { return };
-        assert!(
-            snapshot_dirs().is_some(),
-            "the pinned inputs snapshot is not fetched: run `make fixtures`"
-        );
-        let (h, s) = snapshot_dirs().unwrap();
-        let name = "2008 TC3";
-        let id = RowId::propagation(name, "second_order_detection_on", "full", -365.0);
-        let candidates = candidate_rows(&[object(name)], &ValidateConfig::default());
-        assert!(candidates.contains(&id), "the test row is a candidate");
-        let mk = |reps: Option<usize>| {
-            let dir = std::env::temp_dir().join(format!("reps-{}-{:?}", std::process::id(), reps));
-            std::fs::create_dir_all(&dir).unwrap();
-            let f = dir.join("reps.json");
-            let mut e = serde_json::to_value(&id).unwrap();
-            e["reps"] = serde_json::json!(reps.unwrap_or(1));
-            std::fs::write(&f, serde_json::to_string(&vec![e]).unwrap()).unwrap();
-            let config = ValidateConfig {
-                n_timing_runs: 3,
-                select: Some(RowSelection::from_rows(std::slice::from_ref(&id))),
-                reps_override: if reps.is_some() {
-                    crate::rows::load_reps_override(&f).unwrap()
-                } else {
-                    RepsOverride::default()
-                },
-                ..ValidateConfig::default()
-            };
-            run_propagation_validation(&ctx, &[object(name)], &config, &h, &s, Some(1))
-                .unwrap()
-                .rows
-        };
-        let three = mk(None);
-        let one = mk(Some(1));
-        assert_eq!((three.len(), one.len()), (1, 1));
-        assert_eq!(without_volatile(&three[0]), without_volatile(&one[0]));
+    /// The production half of this file (everything before the test module), for the structural
+    /// protocol tests below.
+    fn production_source() -> &'static str {
+        let src = include_str!("runner.rs");
+        let cut = src
+            .find("#[cfg(test)]\nmod tests")
+            .expect("the test module marker");
+        &src[..cut]
     }
 
+    /// The timing protocol: every call timed once, no override. Mutation: let `check_protocol`
+    /// pass any count and the second assertion fails.
     #[test]
-    fn a_rows_timing_runs_are_its_override_else_the_default() {
+    fn the_timing_protocol_times_every_call_once() {
+        let ok = ValidateConfig::default();
+        assert_eq!(ok.n_timing_runs, 1);
+        assert!(ok.check_protocol().is_ok());
+        let best_of_three = ValidateConfig {
+            n_timing_runs: 3,
+            ..ValidateConfig::default()
+        };
+        let err = best_of_three.check_protocol().unwrap_err();
+        assert!(err.contains("once"), "{err}");
         let dir = std::env::temp_dir().join(format!("reps-unit-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("reps.json");
-        let heavy = RowId::propagation("2020 CD3", "auto_detection_on", "standard", -5475.0);
-        let other = RowId::propagation("2020 CD3", "auto_detection_on", "standard", -3650.0);
-        let mut e = serde_json::to_value(&heavy).unwrap();
-        e["reps"] = serde_json::json!(1);
+        let id = RowId::propagation("2020 CD3", "auto_detection_on", "standard", -5475.0);
+        let mut e = serde_json::to_value(&id).unwrap();
+        e["reps"] = serde_json::json!(3);
         std::fs::write(&f, serde_json::to_string(&vec![e]).unwrap()).unwrap();
-        let config = ValidateConfig {
-            n_timing_runs: 3,
+        let overridden = ValidateConfig {
             reps_override: crate::rows::load_reps_override(&f).unwrap(),
             ..ValidateConfig::default()
         };
-        assert_eq!(
-            config.timing_runs(&heavy, 3),
-            1,
-            "the overridden row runs once"
+        assert!(overridden.check_protocol().is_err());
+    }
+
+    /// No timed empyrean row is under contention: the production code never builds a thread pool
+    /// of objects nor runs objects in parallel. Mutation: put `par_iter` back on the objects and
+    /// this fails.
+    #[test]
+    fn no_timed_row_is_measured_under_contention() {
+        let src = production_source();
+        for banned in [
+            ".par_iter()",
+            ".into_par_iter()",
+            "ThreadPoolBuilder",
+            "pool.install",
+        ] {
+            assert!(
+                !src.contains(banned),
+                "`{banned}` in the runner would time rows under contention"
+            );
+        }
+    }
+
+    /// Warm-up then a single timed call, per timed call site: two timed loops (propagation and
+    /// ephemeris), each of `TIMED_CALLS`, each preceded by its once-per-process warm-up, declared
+    /// outside the per-object loop; the OD fit is warmed once per process. Mutation: delete a
+    /// warm-up guard or a loop, or move a guard's declaration into the object loop, and a check fails.
+    #[test]
+    fn a_warm_up_precedes_the_single_timed_call() {
+        let src = production_source();
+        assert_eq!(src.matches("for _ in 0..TIMED_CALLS").count(), 2);
+        assert_eq!(src.matches("prop_warmed = true").count(), 1);
+        assert_eq!(src.matches("eph_warmed = true").count(), 1);
+        assert_eq!(src.matches("od_warmed.swap(true").count(), 1);
+        // Once per process: both flags are declared before the per-object loop starts, never in it.
+        let decl_prop = src
+            .find("let mut prop_warmed = false;")
+            .expect("prop_warmed declared");
+        let decl_eph = src
+            .find("let mut eph_warmed = false;")
+            .expect("eph_warmed declared");
+        let per_object = src
+            .find("obj_data\n            .iter()\n            .map(|data|")
+            .expect("the per-object loop");
+        assert!(
+            decl_prop < per_object && decl_eph < per_object,
+            "a warm-up flag is declared inside the object loop"
         );
-        assert_eq!(
-            config.timing_runs(&other, 3),
-            3,
-            "every other row keeps its default"
-        );
-        assert_eq!(
-            config.timing_runs(&other, 1),
-            1,
-            "including a sampling row's own count"
-        );
+        assert_eq!(src.matches("let mut prop_warmed").count(), 1);
+        assert_eq!(src.matches("let mut eph_warmed").count(), 1);
+        assert!(src.contains("config.check_protocol()?"));
+        assert_eq!(TIMED_CALLS, 1);
+    }
+
+    /// A failed attempt is timed as well: the OD failure row carries its elapsed time.
+    /// Mutation: drop `row.emp_time_ms = Some(ms_fail)` and the count is 0.
+    #[test]
+    fn a_failed_fit_is_timed() {
+        let src = production_source();
+        // Both failure paths (a refused fit and an errored one) record the time they cost.
+        assert_eq!(src.matches("row.emp_time_ms = Some(ms_fail)").count(), 2);
     }
 
     #[test]

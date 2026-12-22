@@ -76,6 +76,9 @@ enum Command {
     /// Prepare every observation time of the PSV fixtures in UTC and TDB with the engine, for
     /// the runners that are handed observation times (GRSS).
     ObsTimes(ObsTimesArgs),
+    /// Cut every orbit-determination fixture to JPL's solution arc (the SBDB `first_obs` to
+    /// `last_obs` days), optical and radar, once for every tool, and write the arc ledger.
+    TrimPsv(TrimPsvArgs),
     /// Write the exact Horizons queries a mint must make for the catalog at each object's
     /// catalog epoch (the SBDB covariance epoch), and which the pinned snapshot already holds.
     /// Queries nothing.
@@ -165,7 +168,8 @@ struct ListObjectsArgs {
     #[arg(long, value_delimiter = ',')]
     populations: Vec<String>,
     /// `json` emits `[{"name","slug"}]` for a CI matrix; `lines` emits
-    /// `<slug>\t<name>` for shell consumption.
+    /// `<slug>\t<name>` for shell consumption; `designations` emits
+    /// `<slug>\t<name>\t<MPC designation>\t<radar 0|1>` for the mint's MPC pull.
     #[arg(long, default_value = "json")]
     format: String,
 }
@@ -257,6 +261,33 @@ struct OdStartScaleArgs {
     /// Output fixture.
     #[arg(short, long, default_value = empyrean_validation::od_start::FIXTURE_PATH)]
     output: PathBuf,
+}
+
+#[derive(Parser, Debug)]
+struct TrimPsvArgs {
+    /// The pinned optical fixtures (`fixtures/psv`).
+    #[arg(long, default_value = "fixtures/psv")]
+    psv_dir: PathBuf,
+    /// Where the cut optical fixtures go; every tool reads these.
+    #[arg(long)]
+    out_dir: PathBuf,
+    /// The pinned radar-augmented fixtures (`fixtures/psv-radar`).
+    #[arg(long, default_value = "fixtures/psv-radar")]
+    psv_radar_dir: PathBuf,
+    /// Where the cut radar fixtures go.
+    #[arg(long)]
+    out_radar_dir: PathBuf,
+    /// The pinned SBDB records (`fixtures/sbdb`), which hold JPL's arc.
+    #[arg(long, default_value = "fixtures/sbdb")]
+    sbdb_dir: PathBuf,
+    /// The arc ledger: per object and file kind, JPL's arc, the pinned span, the counts before
+    /// and after, and whether the pinned file reaches JPL's arc.
+    #[arg(long, default_value = "results/od-arcs.json")]
+    ledger: PathBuf,
+    /// The kernel directory whose historical Earth-orientation file sets the observation floor.
+    /// Absent: the engine's own resolution (`EMPYREAN_DATA_DIR`). Never a default day.
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
 }
 
 #[derive(Parser, Debug)]
@@ -473,6 +504,12 @@ struct ReportArgs {
     /// records renders the panels as "none computed".
     #[arg(long)]
     od_compare: Option<PathBuf>,
+    /// The arc ledger `trim-psv` writes (`results/od-arcs.json`): per object and file kind, JPL's
+    /// arc and the pinned observations' span. The orbit-determination details name each object
+    /// whose pinned file does not reach JPL's arc, once, with the two date ranges. With OD rows
+    /// and no file the report fails (a shorter arc is never left unsaid).
+    #[arg(long)]
+    od_arcs: Option<PathBuf>,
     /// The rust reference's dropped-row files (`validation_rust_dropped.json` and
     /// `validation_rust_heavy_dropped.json` in a reduce, the runner's `<output>.dropped.json` in a
     /// local run; repeat the flag or comma-separate). REQUIRED, and each file must exist: a report
@@ -573,6 +610,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Plan(args) => plan(args),
         Command::StripPlan(args) => strip_plan(args),
         Command::ObsTimes(args) => obs_times(args),
+        Command::TrimPsv(args) => trim_psv(args),
         Command::OdStartScale(args) => od_start_scale(args),
         Command::MintList(args) => mint_list(args),
         Command::ArmPlan(args) => arm_plan(args),
@@ -582,6 +620,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::ListObjects(args) => list_objects(args),
         Command::Windows(args) => {
             let ctx = offline_context()?;
+            let floor = empyrean_validation::jpl_arc::obs_floor_day(None)?;
+            eprintln!(
+                "windows: observation floor {} (from {})",
+                floor.day, floor.kernel
+            );
             empyrean_validation::windows::run(
                 &args.fixtures_dir,
                 &args.output,
@@ -589,6 +632,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     bundle_nights: args.bundle_nights,
                     debias_dir: args.debias_dir.clone(),
                     no_debias: args.no_debias,
+                    obs_floor: floor.day,
                 },
                 &empyrean_validation::adapter::ContextEngine(&ctx),
             )
@@ -730,8 +774,24 @@ fn list_objects(args: ListObjectsArgs) -> Result<(), Box<dyn std::error::Error>>
                 println!("{}\t{}", object_slug(o.name), o.name);
             }
         }
+        // The mint's MPC pull: slug, name, the MPC designation the observations are asked for
+        // under, and whether the object has a radar fixture (1) or not (0), tab separated.
+        "designations" => {
+            for o in &selected {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    object_slug(o.name),
+                    o.name,
+                    o.mpc_designation,
+                    u8::from(empyrean_validation::catalog::has_radar_fixture(o.name))
+                );
+            }
+        }
         other => {
-            return Err(format!("unknown --format {other:?} (expected `json` or `lines`)").into());
+            return Err(format!(
+                "unknown --format {other:?} (expected `json`, `lines` or `designations`)"
+            )
+            .into());
         }
     }
     eprintln!("Listed {} objects", selected.len());
@@ -908,6 +968,54 @@ fn mint_list(args: MintListArgs) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Cut the OD fixtures to JPL's arc and write the ledger; the objects whose pinned file does not
+/// reach JPL's arc are named on stderr.
+fn trim_psv(args: TrimPsvArgs) -> Result<(), Box<dyn std::error::Error>> {
+    // The floor is read from the registered kernel set's Earth-orientation file, never written
+    // down: `--data-dir`, or the engine's own resolution (EMPYREAN_DATA_DIR).
+    let floor = empyrean_validation::jpl_arc::obs_floor_day(args.data_dir.as_deref())?;
+    eprintln!(
+        "Observation floor {} (first day {} serves: engine mandate floor MJD {} TDB, file starts MJD {})",
+        floor.day, floor.kernel, floor.required_floor_mjd_tdb, floor.kernel_start_mjd_tdb
+    );
+    let ledger = empyrean_validation::jpl_arc::trim_dirs(
+        &args.psv_dir,
+        &args.out_dir,
+        &args.psv_radar_dir,
+        &args.out_radar_dir,
+        &args.sbdb_dir,
+        &floor.day,
+    )?;
+    if let Some(parent) = args.ledger.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&args.ledger, serde_json::to_string_pretty(&ledger)?)?;
+    let short: Vec<&empyrean_validation::jpl_arc::ArcRow> =
+        ledger.iter().filter(|r| !r.covers_jpl_arc).collect();
+    eprintln!(
+        "Cut {} fixtures to JPL's arc and the observation floor {} ({} observations to {}; the floor removed {}); {} do not cover JPL's arc (a different arc is fit):",
+        ledger.len(),
+        floor.day,
+        ledger.iter().map(|r| r.n_before).sum::<usize>(),
+        ledger.iter().map(|r| r.n_after).sum::<usize>(),
+        ledger.iter().map(|r| r.n_floored).sum::<usize>(),
+        short.len()
+    );
+    for r in short {
+        eprintln!(
+            "  {} [{}]: pinned {}..{}, JPL {}..{}, floor removed {}",
+            r.object,
+            r.kind,
+            r.pinned_first.as_deref().unwrap_or("-"),
+            r.pinned_last.as_deref().unwrap_or("-"),
+            r.jpl_first,
+            r.jpl_last,
+            r.n_floored
+        );
+    }
+    Ok(())
+}
+
 /// Write every PSV observation time in UTC and TDB, converted by the engine.
 fn obs_times(args: ObsTimesArgs) -> Result<(), Box<dyn std::error::Error>> {
     let dirs: Vec<&std::path::Path> = args.fixtures_dir.iter().map(PathBuf::as_path).collect();
@@ -1080,14 +1188,13 @@ fn strip_plan(args: StripPlanArgs) -> Result<(), Box<dyn std::error::Error>> {
                 dt_days: parsed.dt_days,
                 observer: parsed.observer,
                 tool_inputs: inputs,
-                od_estimate_terms: None,
                 od_start: None,
                 od_start_error: None,
             });
         }
     }
-    // One orbit-determination record per object of the plan: the names JPL estimated.
-    let estimates = empyrean_validation::seed::estimate_names_by_object(&args.sbdb_dir)?;
+    // One orbit-determination record per object of the plan: its start. No non-gravitational term
+    // is in it, not even a name: no fitter is told which terms JPL estimated.
     let mut od_objects: std::collections::BTreeSet<String> = Default::default();
     for row in &plan {
         if row["test_type"].as_str() == Some(test_types::ORBIT_DETERMINATION)
@@ -1106,9 +1213,6 @@ fn strip_plan(args: StripPlanArgs) -> Result<(), Box<dyn std::error::Error>> {
         .map(|o| (o.name, o.sbdb_query))
         .collect();
     for object in od_objects {
-        let names = estimates
-            .get(&object)
-            .ok_or_else(|| format!("{object}: not a catalog object: no JPL estimate names"))?;
         let start = match query_of.get(object.as_str()) {
             None => Err("not a catalog object: no start".to_string()),
             Some(q) => match empyrean_validation::seed::load(q, &args.sbdb_dir) {
@@ -1134,7 +1238,6 @@ fn strip_plan(args: StripPlanArgs) -> Result<(), Box<dyn std::error::Error>> {
             dt_days: 0.0,
             observer: None,
             tool_inputs: Default::default(),
-            od_estimate_terms: Some(names.clone()),
             od_start,
             od_start_error,
         });
@@ -2520,12 +2623,13 @@ fn merge_core_fd_stm(
     Ok(n)
 }
 
-/// The ASSIST configuration whose numbers the pre-six-arm report showed — the
-/// adam-assist defaults (epsilon 1e-6, min_dt 1e-9, adaptive_mode 1, dt 1e-6).
-/// Its two arms fold onto the matching core rows so every existing
-/// empyrean-vs-ASSIST panel keeps working unchanged; the other five arms live
-/// only as standalone rows.
-const ASSIST_BACKCOMPAT_CONFIG: &str = "assist_asteroid_institute";
+/// The ASSIST configuration whose numbers the report's ASSIST panels read: ASSIST's own default
+/// (epsilon 1e-9, min_dt 0, initial dt 0.001 d, adaptive mode 1), which is what attaching ASSIST
+/// to a REBOUND simulation leaves. It is not adam-assist's looser constructor setting
+/// (`assist_asteroid_institute`, epsilon 1e-6), which stays a standalone arm row. Its two arms fold
+/// onto the matching core rows so every empyrean-vs-ASSIST panel reads it; the other five arms
+/// live only as standalone rows.
+const ASSIST_BACKCOMPAT_CONFIG: &str = "assist_default";
 
 /// Read `assist_pos_au` off a raw ASSIST JSON row.
 fn assist_pos3(a: &ToolRecord) -> Option<[f64; 3]> {
@@ -2585,8 +2689,8 @@ const ASSIST_DECLINED_KEYS: &[&str] = &[
 /// Fold the ASSIST channel onto the core reference and append the standalone
 /// per-arm rows. Two things happen:
 ///
-/// 1. **Backward-compatible fold.** The `assist_asteroid_institute` arms (the
-///    configuration the report's ASSIST panels were built on) fold onto the
+/// 1. **Backward-compatible fold.** The `assist_default` arms (ASSIST's own default, the
+///    configuration the report's ASSIST panels read) fold onto the
 ///    matching core `none_detection_on` / `first_order_detection_on` rows exactly
 ///    as before, so every existing empyrean-vs-ASSIST panel renders unchanged.
 /// 2. **Standalone arm rows.** ALL six arms (three configurations × variational
@@ -2643,7 +2747,7 @@ fn merge_assist(
         }
     }
 
-    // 1. Backward-compatible fold onto core rows (asteroid_institute config only).
+    // 1. Backward-compatible fold onto core rows (the `assist_default` config only).
     let mut idx: std::collections::HashMap<(String, i64, String), &ToolRecord> = Default::default();
     for a in &assist {
         // A named non-run is folded by step 1b, onto every reference row; none of its numbers
@@ -4328,6 +4432,22 @@ fn report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
+    let od_arcs: Vec<empyrean_validation::jpl_arc::ArcRow> = match &args.od_arcs {
+        Some(p) => {
+            let raw = std::fs::read_to_string(p)
+                .map_err(|e| format!("--od-arcs {}: {e}; `trim-psv` writes it", p.display()))?;
+            serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", p.display()))?
+        }
+        None if all.iter().any(is_od_row) => {
+            return Err(
+                "orbit-determination rows are present but no --od-arcs ledger was given; \
+                        the report names every object whose pinned observations do not reach \
+                        JPL's arc, and `trim-psv` writes the ledger it reads"
+                    .into(),
+            );
+        }
+        None => Vec::new(),
+    };
     if !all.iter().any(|r| r.channel == "rust") {
         return Err(
             "no rows with channel=rust found in inputs; at least one rust JSON is required as the reference"
@@ -4381,6 +4501,7 @@ fn report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
     // The like-for-like cards read every tool's value off the reference channel's rows; without
     // it the report fails by name rather than rendering cards with no tools.
     empyrean_validation::report::cards::require_reference_channel(&all)?;
+    empyrean_validation::report::cards::require_timing_arm(&all)?;
     // Every row the reference engine dropped, by kind, from its dropped-row files: the rows with no
     // JPL reference (named on the cards, counted against no tool) and the rows the engine itself
     // refused (named on the cards, counted against empyrean's coverage only).
@@ -4429,6 +4550,7 @@ fn report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
         args.correction_date.as_deref(),
         errata.as_deref(),
         &dropped,
+        &od_arcs,
     )
     .map_err(|e| format!("report: {e}"))?;
     eprintln!("Wrote report to {}", args.output.display());
@@ -5991,6 +6113,7 @@ mod tests {
                 correction_date: None,
                 errata_file: None,
                 od_compare: None,
+                od_arcs: None,
                 dropped: Vec::new(),
             })
             .expect("report");
@@ -6881,6 +7004,7 @@ mod tests {
             correction_date: None,
             errata_file: None,
             od_compare: None,
+            od_arcs: None,
             dropped: Vec::new(),
         })
         .expect("report");
@@ -6953,6 +7077,7 @@ mod tests {
             correction_date: None,
             errata_file: None,
             od_compare: None,
+            od_arcs: None,
             dropped: Vec::new(),
         })
         .expect_err("no core rows");
@@ -6981,6 +7106,7 @@ mod tests {
             correction_date: None,
             errata_file: None,
             od_compare: None,
+            od_arcs: None,
             dropped: Vec::new(),
         })
         .expect_err("absent sidecar must fail");
@@ -7009,6 +7135,7 @@ mod tests {
             correction_date: None,
             errata_file: None,
             od_compare: None,
+            od_arcs: None,
             dropped: Vec::new(),
         })
         .expect_err("a runner sidecar must not stand in for the catalog comparison");
@@ -7024,6 +7151,8 @@ mod tests {
         // different problem from a file that never travelled.
         let cmp = dir.path().join("catalog_od_compare.jsonl");
         std::fs::write(&cmp, "").unwrap();
+        let arcs = dir.path().join("od-arcs.json");
+        std::fs::write(&arcs, "[]").unwrap();
         report(ReportArgs {
             results: vec![results],
             output: dir.path().join("report.html"),
@@ -7035,9 +7164,36 @@ mod tests {
             correction_date: None,
             errata_file: None,
             od_compare: Some(cmp),
+            od_arcs: Some(arcs),
             dropped: Vec::new(),
         })
         .expect("staged sidecar");
+    }
+
+    /// An OD run with no arc ledger is refused by name: a shorter arc than JPL's is never left
+    /// unsaid. Mutation: drop the `None if all.iter().any(is_od_row)` arm and this passes.
+    #[test]
+    fn report_refuses_an_od_run_without_the_arc_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let results = write_results(dir.path(), "validation_rust.json", &rust_od_rows());
+        let cmp = dir.path().join("catalog_od_compare.jsonl");
+        std::fs::write(&cmp, "").unwrap();
+        let err = report(ReportArgs {
+            results: vec![results],
+            output: dir.path().join("report.html"),
+            summary: None,
+            predict_agg: vec![],
+            predict_run: vec![],
+            sbdb_dir: None,
+            archive_timestamp: None,
+            correction_date: None,
+            errata_file: None,
+            od_compare: Some(cmp),
+            od_arcs: None,
+            dropped: Vec::new(),
+        })
+        .expect_err("no ledger");
+        assert!(err.to_string().contains("--od-arcs"), "{err}");
     }
 
     #[test]
@@ -7061,6 +7217,7 @@ mod tests {
             correction_date: None,
             errata_file: None,
             od_compare: None,
+            od_arcs: None,
             dropped: Vec::new(),
         })
         .expect("prop-only run needs no sidecar");
@@ -7485,6 +7642,26 @@ mod tests {
         let unmatched = comparators::take_unmatched();
         assert!(unmatched.is_empty(), "{unmatched:#?}");
 
+        // The run's reference also times the plain flight with detection off, which the
+        // propagation timing card reads for empyrean (the report refuses a run without it).
+        let off: Vec<ValidationResult> = rows
+            .iter()
+            .filter(|r| {
+                r.channel == "rust"
+                    && r.test_type == "propagation"
+                    && r.propagation_uncertainty.as_deref() == Some("none_detection_on")
+            })
+            .cloned()
+            .map(|mut r| {
+                r.propagation_uncertainty = Some("none_detection_off".to_string());
+                r
+            })
+            .collect();
+        assert!(
+            !off.is_empty(),
+            "the fixture carries rust none_detection_on rows"
+        );
+        rows.extend(off);
         let results = write_results(dir.path(), "validation_core_merged.json", &rows);
         let out = dir.path().join("report.html");
         report(ReportArgs {
@@ -7498,6 +7675,7 @@ mod tests {
             correction_date: None,
             errata_file: None,
             od_compare: None,
+            od_arcs: None,
             dropped: Vec::new(),
         })
         .unwrap();
@@ -8687,6 +8865,7 @@ mod tests {
             correction_date: None,
             errata_file: None,
             od_compare: None,
+            od_arcs: None,
             dropped: Vec::new(),
         })
         .unwrap();
@@ -8728,6 +8907,7 @@ mod tests {
             correction_date: None,
             errata_file: None,
             od_compare: None,
+            od_arcs: None,
             dropped: Vec::new(),
         })
         .unwrap();
@@ -9157,6 +9337,7 @@ mod tests {
             correction_date: None,
             errata_file: None,
             od_compare: None,
+            od_arcs: None,
             dropped: Vec::new(),
         })
         .unwrap();
@@ -11450,6 +11631,18 @@ mod tests {
         assert_eq!(
             (back.offset_km, back.note.as_deref()),
             (None, Some("did not converge"))
+        );
+    }
+
+    /// The ASSIST panels fold ASSIST's own default (epsilon 1e-9) onto the core rows, not
+    /// adam-assist's looser constructor setting (1e-6). Mutation: set the constant back to
+    /// `assist_asteroid_institute` and the folded arm names, hence the numbers, change.
+    #[test]
+    fn the_assist_panels_read_assists_own_default() {
+        assert_eq!(ASSIST_BACKCOMPAT_CONFIG, "assist_default");
+        assert_eq!(
+            format!("{ASSIST_BACKCOMPAT_CONFIG}_variational_off"),
+            "assist_default_variational_off"
         );
     }
 }

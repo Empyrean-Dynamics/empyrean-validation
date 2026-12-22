@@ -322,7 +322,7 @@ def test_kete_is_fitted_where_it_converges_and_never_asked_for_the_catalog_epoch
     monkeypatch.setattr(runner.ades_psv, "parse_psv", lambda t: [])
     monkeypatch.setattr(runner.ades_psv, "to_observations", lambda r, d: Ing())
     row = {"object": "Bennu", "t_mjd_tdb": 60000.0, "epoch_mjd_tdb": 55562.0,
-           "test_type": "orbit_determination", "od_estimate_terms": []}
+           "test_type": "orbit_determination"}
     out = runner._od_with_kete(row, tmp_path, object())
     assert "kete_od_error" not in out, out
     assert seen["fit_start"] is iod_state
@@ -372,39 +372,112 @@ def test_kete_n_body_returns_the_ecliptic_frame_whatever_it_is_given(runner, ket
         assert (native["frame"], native["origin"]) == ("ecliptic_j2000", "ssb")
 
 
-def test_the_od_model_frees_the_named_a_terms_and_holds_the_rest_out(runner, kete, monkeypatch):
-    """kete is told the NAMES JPL estimated: those of A1-A3 are free (NaN), the others held at
-    zero, no JPL value anywhere; DT, AMRAT and RHO are not estimable and are not used."""
-    monkeypatch.setattr(runner, "kete", kete)
-    assert runner._od_nongrav_model([]) is None
-    assert runner._od_nongrav_model(["DT", "AMRAT", "RHO"]) is None
-    m = runner._od_nongrav_model(["A1", "A2", "DT"])
-    assert list(m.free_parameters) == ["a1", "a2"]
-    m3 = runner._od_nongrav_model(["A1", "A2", "A3"])
-    assert list(m3.free_parameters) == ["a1", "a2", "a3"]
-    assert isinstance(m, kete.propagation.NonGravModel)
-
-
-def test_the_od_model_passes_the_marsden_law_to_new_comet_explicitly(runner, monkeypatch):
-    """`new_comet` is handed alpha, r_0, m, n, k and dt explicitly (equal to its defaults, read in
-    kete 3.3.0's source, kete/rust/nongrav.rs `new_comet` signature) so the runner records what it
-    told kete; a held term is 0.0 and a freed one NaN."""
+def test_no_non_grav_term_reaches_the_kete_fit_and_the_fit_is_timed_even_when_it_fails(runner, monkeypatch, tmp_path):
+    """No fitter is told which terms JPL estimated: `fit_orbit` is never given a `non_grav` model,
+    whatever the plan row carries, and a fit that raises still carries its time. Mutation: pass
+    `non_grav=` in `fit_opts` and the first assertion fails; drop the time from the failure row and
+    the second fails."""
     seen = {}
 
-    class NonGravModel:
-        @staticmethod
-        def new_comet(**kw):
-            seen.update(kw)
-            return "model"
+    class Fake:
+        class orbit_fitting:
+            @staticmethod
+            def initial_orbit_determination(obs):
+                return [(0, object())]
 
-    fake = type("K", (), {"propagation": type("P", (), {"NonGravModel": NonGravModel})})
-    monkeypatch.setattr(runner, "kete", fake)
-    assert runner._od_nongrav_model(["A2"]) == "model"
-    assert (seen["alpha"], seen["r_0"], seen["m"], seen["n"], seen["k"]) == (
-        0.1112620426, 2.808, 2.15, 5.093, 4.6142,
-    )
-    assert seen["dt"] == 0.0
-    assert seen["a1"] == 0.0 and seen["a3"] == 0.0 and seen["a2"] != seen["a2"]  # NaN: freed
+            @staticmethod
+            def fit_orbit(start, obs, **kw):
+                seen["kw"] = kw
+                raise RuntimeError("did not converge")
+
+        @staticmethod
+        def propagate_n_body(states, jd, **kw):
+            return [_FitState()]
+
+    (tmp_path / "Eros.psv").write_text("x")
+    monkeypatch.setattr(runner, "kete", Fake)
+    monkeypatch.setattr(runner, "_HAVE_KETE", True)
+
+    class Ing:
+        n_records, observations, dropped = 1, [object()], {}
+
+    monkeypatch.setattr(runner.ades_psv, "parse_psv", lambda t: [])
+    monkeypatch.setattr(runner.ades_psv, "to_observations", lambda r, d: Ing())
+    row = {"object": "Eros", "t_mjd_tdb": 60000.0, "epoch_mjd_tdb": 55562.0,
+           "test_type": "orbit_determination", "od_estimate_terms": ["A1", "A2"]}
+    out = runner._od_with_kete(row, tmp_path, object())
+    assert "non_grav" not in seen["kw"], seen
+    assert "kete_od_error" in out and out["kete_time_ms"] >= 0.0
+
+
+def test_the_propagation_timer_holds_the_propagate_call_after_one_untimed_warm_up(runner, monkeypatch):
+    """The timing protocol on kete: ONE untimed warm-up call per process and kind, on the first
+    object, then each call timed once; the state is built before the timer. Mutation: key the
+    warm-up by object again and the second object makes three calls, not one; remove the warm-up
+    and the first row makes one call, not two."""
+    calls = []
+
+    class Fake:
+        @staticmethod
+        def propagate_n_body(states, jd, **kw):
+            calls.append(jd)
+            return [type("S", (), {"is_finite": True, "frame": "ecliptic", "center_id": 0, "jd": jd,
+                                   "pos": [1.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0]})()]
+
+    monkeypatch.setattr(runner, "kete", Fake)
+    monkeypatch.setattr(runner, "_HAVE_KETE", True)
+    monkeypatch.setattr(runner, "_kete_state", lambda e, p, v: object())
+    monkeypatch.setattr(runner, "_kete_prop_opts", lambda r: {})
+    monkeypatch.setattr(runner, "_native_state", lambda s: {"pos": s.pos})
+    runner.warm_up.reset()
+    row = {"object": "A", "ic_pos_au": [1, 0, 0], "ic_vel_au_d": [0, 0, 0], "epoch_mjd_tdb": 1.0, "t_mjd_tdb": 2.0}
+    assert runner._propagate_with_kete(row)["kete_time_ms"] >= 0.0
+    assert len(calls) == 2  # the warm-up and the timed call
+    runner._propagate_with_kete(row)
+    assert len(calls) == 3  # the process is warm: one timed call
+    runner._propagate_with_kete({**row, "object": "B"})
+    assert len(calls) == 4  # a second object is not warmed up again: one timed call
+
+
+def test_the_od_fit_is_warmed_up_once_per_process_then_timed_once(runner, monkeypatch, tmp_path):
+    """The OD fit: one untimed warm-up fit in the process, on its first object, then every fit
+    timed once. Mutation: key the warm-up by object and the second object fits twice; drop it and
+    the first object fits once."""
+    fits = []
+
+    class Fake:
+        class orbit_fitting:
+            @staticmethod
+            def initial_orbit_determination(obs):
+                return [(0, "iod")]
+
+            @staticmethod
+            def fit_orbit(iod, obs, **kw):
+                fits.append(1)
+                raise RuntimeError("stop after the fit is called")
+
+        @staticmethod
+        def propagate_n_body(*a, **k):
+            return []
+
+    class Ing:
+        n_records = 1
+        observations = [object()]
+        dropped = {}
+
+    psv = tmp_path / "A.psv"
+    psv.write_text("x")
+    (tmp_path / "B.psv").write_text("x")
+    monkeypatch.setattr(runner, "kete", Fake)
+    monkeypatch.setattr(runner, "_HAVE_KETE", True)
+    monkeypatch.setattr(runner.ades_psv, "parse_psv", lambda s: [])
+    monkeypatch.setattr(runner.ades_psv, "to_observations", lambda r, d: Ing())
+    runner.warm_up.reset()
+    row = {"object": "A", "t_mjd_tdb": 60000.0, "epoch_mjd_tdb": 55562.0, "test_type": "orbit_determination"}
+    out = runner._od_with_kete(row, tmp_path, object())
+    assert len(fits) == 2 and "kete_od_error" in out, "the first fit of the process: warm-up + timed"
+    runner._od_with_kete({**row, "object": "B"}, tmp_path, object())
+    assert len(fits) == 3, "a second object is timed once, not warmed up again"
 
 
 def _fit_with(items):

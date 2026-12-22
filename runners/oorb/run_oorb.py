@@ -1,72 +1,75 @@
 """OpenOrb external-reference runner for the empyrean validation suite.
 
-Reads the canonical test plan (`validation_plan.json`) and replays each
-propagation row through the OpenOrb (`oorb`) Fortran CLI built by
-`setup.sh`. Emits one row per input row with oorb-specific fields
-populated. Output JSON is consumed by the empyrean-validation report
-renderer alongside ASSIST, find_orb, kete, and jorbit.
+Reads the canonical test plan (`validation_plan.json`) and replays each propagation and ephemeris
+row through OpenOrb's Python module (pyoorb), IN PROCESS, built by `setup.sh` at a pinned commit
+with a build-time patch (`pyoorb_patch.py`). Emits one row per input row with oorb-specific fields
+populated. Output JSON is consumed by the empyrean-validation report renderer alongside ASSIST,
+find_orb, kete, and jorbit.
 
 Schema mirrors the ValidationResult shape used by every other channel.
 oorb-specific fields:
-    oorb_native             — oorb's propagated state as oorb wrote it (heliocentric,
+    oorb_native             - oorb's propagated state as the module returned it (heliocentric,
                               ecliptic J2000, au, epoch MJD TT), with its labels
                               (propagation rows)
-    oorb_native_sky         — oorb's RA/Dec (degrees, equatorial J2000) and range (au)
+    oorb_native_sky         - oorb's RA/Dec (degrees, equatorial J2000) and range (au)
                               (ephemeris rows)
-    The runner converts nothing and compares nothing with Horizons: the plan row
-    carries oorb's input already prepared by the harness (heliocentric equatorial,
-    epochs in TT and UTC), and the harness converts the native result with empyrean
-    and derives every difference.
-    oorb_time_ms            — wall-clock per row
+    The runner converts nothing and compares nothing with Horizons: the plan row carries oorb's
+    input already prepared by the harness (heliocentric ECLIPTIC J2000, epochs in TT and UTC: the
+    basis pyoorb takes and the one the OrbFit input already uses), and the harness converts the
+    native result with empyrean and derives every difference.
+    oorb_time_ms            - wall-clock of the propagate call, or of the ephemeris call, alone
 
-OD rows are skipped — oorb's orbit-fitting workflow (Ranging / LSL) is a
-multi-stage pipeline that doesn't fit the per-row replay model. find_orb
-covers cross-tool OD comparison.
+OD rows are skipped - oorb's orbit-fitting workflow (Ranging / LSL) is a multi-stage pipeline that
+doesn't fit the per-row replay model. find_orb covers cross-tool OD comparison.
 
-oorb is GPL-3.0 licensed and never linked into empyrean. The runner
-shells out to the upstream CLI binary built by `setup.sh` at a pinned commit.
+Timing protocol. The module loads the planetary ephemeris once per process (`oorb_init`). Each call
+kind (propagation, ephemeris) is warmed up once per process, untimed, on the process's first row
+(`warm_up.once`); every row's timed call is then ONE `oorb_propagation` or `oorb_ephemeris_basic`
+call, and nothing else (the arrays are built outside the timer). Rows run one at a time in this
+process (`--jobs 1`, the default), so no timed call competes with another for a core. More jobs
+run in worker processes, each with its own ephemeris and warm-ups: the same states, contended times.
 
-Data and model (each tool at its own best practice on the suite's data
-products). Everything oorb reads comes from the oorb/ folder of the
-third-party tool set (`--data-dir`), linked into a private OORB_DATA
-directory: de440.dat (OpenOrb's binary form of DE440), OBSCODE.dat, ET-UT.dat,
-TAI-UTC.dat, and the BC430 asteroid files asteroid_indices.txt,
-asteroid_ephemeris.txt and asteroid_masses.txt (Baer & Chesley 2017,
-"BC430 Asteroid Ephemerides", doi:10.5281/zenodo.3558850, CC-BY-4.0). The
-shipped oorb.conf is run with its dynamical model set to n-body and
-`perturber.asteroids: T`: planets, Moon, Pluto, relativity, and every BC430
-asteroid the indices file lists (all 300), rows run as concurrent oorb
-processes (`--jobs`).
-An object that is itself a BC430 perturber (its number, the fixture's permID,
-is in the indices file: Eros, Lutetia, Nysa, Iris, Vesta, Pallas and Hygiea in
-this catalog) would perturb itself, and OpenOrb cannot leave one out of its
-force model, so each of its rows is a named unsupported row carrying the reason
-in `oorb_unsupported` and is never run: the rule the adam-core and layup runners
-follow, and no row runs a different force model.
-OpenOrb models no non-gravitational acceleration; rows whose plan carries
-A1/A2/A3 say so. OpenOrb works in heliocentric coordinates and
-epochs in TT: the plan row's `tool_inputs["oorb"]` is the catalog state already made
-heliocentric by empyrean, with the epochs in TT and UTC; the runner passes it through.
+Force model. Stock pyoorb never sets `asteroid_perturbers` and hard-codes `integration_step = 5.0`,
+while the OpenOrb CLI the suite specifies runs the BC430 asteroids on at step 1.0. `setup.sh`
+builds pyoorb from a COPY of the pinned source with that two-line change applied
+(`pyoorb_patch.py`), and FAILS by name if the patch does not apply: there is no fallback to stock
+pyoorb. The CLI built beside it is the reference of the agreement check (tests/test_agreement.py,
+`cli_reference.py`): both run the same rows at the same force model and agree to about 0.1 m.
+
+Data and model (each tool at its own best practice on the suite's data products). Everything oorb
+reads comes from the oorb/ folder of the third-party tool set (`--data-dir`), linked into a private
+OORB_DATA directory: de440.dat (OpenOrb's binary form of DE440), OBSCODE.dat, ET-UT.dat,
+TAI-UTC.dat, and the BC430 asteroid files asteroid_indices.txt, asteroid_ephemeris.txt and
+asteroid_masses.txt (Baer & Chesley 2017, "BC430 Asteroid Ephemerides",
+doi:10.5281/zenodo.3558850, CC-BY-4.0). The force model is n-body: planets, Moon, Pluto,
+relativity, and every BC430 asteroid the indices file lists (all 300).
+An object that is itself a BC430 perturber (its number, the fixture's permID, is in the indices
+file: Eros, Lutetia, Nysa, Iris, Vesta, Pallas and Hygiea in this catalog) would perturb itself,
+and OpenOrb cannot leave one out of its force model, so each of its rows is a named unsupported
+row carrying the reason in `oorb_unsupported` and is never run: the rule the adam-core and layup
+runners follow, and no row runs a different force model.
+OpenOrb models no non-gravitational acceleration; rows whose plan carries A1/A2/A3 say so.
+
+oorb is GPL-3.0 licensed and never linked into empyrean. The runner loads the upstream module
+built by `setup.sh` at a pinned commit.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
-import re
 import statistics
-import subprocess
 import sys
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "toolinputs"))
 import tool_inputs  # noqa: E402
+import warm_up  # noqa: E402
 
 # Every file oorb opens from OORB_DATA, as the oorb/ folder of the third-party
 # tool set names it.
@@ -141,262 +144,149 @@ def self_perturbers(objects, fixtures_dir: Path, data_dir: Path) -> set[str]:
     return {o for o in objects if fixture_number(fixtures_dir, o) in perturbers}
 
 
-# ── oorb .des file format ────────────────────────────────────────
-# oorb dispatches between two input parsers based on the file
-# extension: `.orb` triggers `readOpenOrbOrbitFile` (a fixed-width
-# 4-header-line format with column markers like `-0008-` / `-0074-`),
-# while `.des` triggers `readDESOrbitFile` (the simpler "Data Exchange
-# Standard" format used by MOPS / LSST).
-#
-# We use .des because the layout is straightforward whitespace-
-# separated:
-#
-#   !!OID FORMAT x y z xdot ydot zdot H t_0 INDEX N_PAR MOID COMPCODE
-#   <id> CAREQ <x> <y> <z> <vx> <vy> <vz> <H> <mjd_tt> 1 6 -1.0 OPENORB
-#
-# `CAREQ` = equatorial Cartesian (matches empyrean's ICRF input),
-# `CAR` would be ecliptic. The epoch is interpreted as MJD **TT**: empyrean prepares it in TT
-# (the harness's adapter for oorb), so nothing is converted or approximated here.
-_DES_HEADER = (
-    "!!OID FORMAT x y z xdot ydot zdot H t_0 INDEX N_PAR MOID COMPCODE\n"
-)
+
+# pyoorb's own codes (python/pyoorb/pyoorb.f90): orbit element type CART, time scales TT and UTC.
+ELEMENTS_CART = 1.0
+SCALE_UTC = 1.0
+SCALE_TT = 3.0
+DYNMODEL_NBODY = "N"
+# H and G of the input orbit: pyoorb needs them, the dynamics does not read them.
+H_MAG = 20.0
+G_SLOPE = 0.15
+
+_PYOORB = None  # the module, loaded once per process by `init_process`
 
 
-def _write_des_file(
-    path: Path,
-    object_id: str,
-    epoch_mjd_tdb: float,
-    pos_au,
-    vel_au_d,
-    h_mag: float = 20.0,
-) -> None:
-    """Write a single equatorial-Cartesian orbit to an oorb .des file."""
-    safe_id = "".join(ch if ch.isalnum() else "_" for ch in object_id)
-    line = (
-        f"{safe_id} CAREQ "
-        f"{pos_au[0]:.16e} {pos_au[1]:.16e} {pos_au[2]:.16e} "
-        f"{vel_au_d[0]:.16e} {vel_au_d[1]:.16e} {vel_au_d[2]:.16e} "
-        f"{h_mag:.3f} {epoch_mjd_tdb:.10f} 1 6 -1.0 OPENORB\n"
-    )
-    path.write_text(_DES_HEADER + line)
+def init_process(data_dir: str) -> None:
+    """Load pyoorb and its planetary ephemeris, once per process. `data_dir` is the staged
+    OORB_DATA directory (every file linked from the oorb/ folder of the tool set)."""
+    global _PYOORB
+    os.environ["OORB_DATA"] = data_dir
+    import pyoorb  # noqa: PLC0415
 
-
-def _parse_propagated_state(path: Path) -> tuple[float, float, float, float, float, float, float]:
-    """Parse a single Cartesian orbit row out of oorb's propagation output.
-
-    Output layout (4 header lines + 1+ data lines):
-        # Number  Ecliptic x  Ecliptic y  Ecliptic z  Ecliptic dx/dt ...
-        # ...
-        # ...
-        # -----0001-----<>--------0039-------- ... markers ...
-        <id> <x> <y> <z> <vx> <vy> <vz> <mjd_tt> <H> <G>
-
-    The output is **always ecliptic-J2000 Cartesian** — the caller has to
-    rotate to ICRF / equatorial-J2000 before comparing against empyrean.
-    """
-    for raw in path.read_text().splitlines():
-        if not raw or raw.startswith("#"):
-            continue
-        parts = raw.split()
-        # 10 fields: id x y z vx vy vz mjd H G
-        if len(parts) < 7:
-            continue
-        try:
-            # The seventh value is oorb's own output epoch, MJD TT (column 8).
-            return (
-                float(parts[1]),
-                float(parts[2]),
-                float(parts[3]),
-                float(parts[4]),
-                float(parts[5]),
-                float(parts[6]),
-                float(parts[7]) if len(parts) > 7 else float("nan"),
-            )
-        except ValueError:
-            continue
-    raise ValueError(f"no propagated state in {path}")
-
-
-def _parse_eph_basic(text: str) -> dict:
-    """Parse the first row out of an `oorb --task=ephemeris` text dump.
-
-    `oorb --task=ephemeris --separately` emits a fixed-column table;
-    the first non-comment row carries the topocentric RA / Dec / Δ
-    fields the runner needs. Layout (whitespace-separated):
-        designation code MJD ra_deg dec_deg <...> Δ_au <...>
-    Column indices vary across oorb releases — we probe by scanning
-    for an unambiguous decimal-degree pair (RA, Dec) followed by a
-    decimal AU range.
-    """
-    for raw in text.splitlines():
-        if not raw or raw.startswith("#") or raw.lstrip().startswith("Desig"):
-            continue
-        parts = raw.split()
-        if len(parts) < 6:
-            continue
-        # Fixed layout per the task's own header:
-        #   #Designation Code MJD_UTC/UT1 Delta RA Dec dDelta/dt ...
-        # (Delta in AU BEFORE RA/Dec in degrees — a positional read; the
-        # previous plausibility-probe heuristic silently locked onto Delta
-        # as RA.)
-        try:
-            rho_au = float(parts[3])
-            ra_deg = float(parts[4])
-            dec_deg = float(parts[5])
-        except ValueError:
-            continue
-        if 0.0 <= ra_deg <= 360.0 and -90.0 <= dec_deg <= 90.0 and rho_au > 0.0:
-            # The epoch oorb printed for this row (column 3, MJD UTC, 10 decimals), as printed.
-            return {"ra_deg": ra_deg, "dec_deg": dec_deg, "rho_au": rho_au, "mjd_utc": float(parts[2])}
-    raise ValueError("no ephemeris row recognized")
-
-
-def _run_oorb(
-    bin_path: Path, args: list[str], env: dict[str, str]
-) -> tuple[str, str, int]:
-    proc = subprocess.run(
-        [str(bin_path), *args],
-        env=env,
-        check=False,
-        text=True,
-        capture_output=True,
-        timeout=120,
-    )
-    return proc.stdout, proc.stderr, proc.returncode
+    rc = pyoorb.pyoorb.oorb_init(str(Path(data_dir) / "de440.dat"))
+    if rc != 0:
+        raise RuntimeError(f"pyoorb oorb_init failed with error code {rc}")
+    _PYOORB = pyoorb.pyoorb
 
 
 def _oorb_input(row: dict) -> dict | None:
-    """The input the harness prepared for oorb: the catalog state heliocentric, equatorial
-    (CAREQ), au and au/day, with the IC and target epochs as MJD in TT and the target
+    """The input the harness prepared for oorb: the catalog state heliocentric, ECLIPTIC J2000
+    (pyoorb's own basis), au and au/day, with the IC and target epochs as MJD in TT and the target
     as MJD in UTC. None when the plan row carries none (no initial condition)."""
     inp = (row.get("tool_inputs") or {}).get("oorb")
     if inp is None:
         return None
-    want = {"frame": "icrf", "origin": "sun", "time_scale": "tt", "distance_unit": "au"}
+    want = {"frame": "ecliptic_j2000", "origin": "sun", "time_scale": "tt", "distance_unit": "au"}
     got = {k: inp.get(k) for k in want}
     if got != want:
-        raise ValueError(f"the plan row's oorb input is not heliocentric equatorial au in TT: {got}")
+        raise ValueError(f"the plan row's oorb input is not heliocentric ecliptic au in TT: {got}")
     return inp
 
 
-def _propagate(row: dict, oorb_bin: Path, env: dict[str, str]) -> dict | None:
+def _orbit_array(inp: dict) -> list:
+    """The one-orbit input pyoorb takes (12 columns): id, the six Cartesian elements, the element
+    type, the epoch and its scale (TT), H and G. A plain nested list (f2py makes the Fortran array
+    from it); built outside the timer."""
+    return [[1.0, *inp["pos"], *inp["vel"], ELEMENTS_CART, inp["epoch_mjd"], SCALE_TT, H_MAG, G_SLOPE]]
+
+
+def _propagate(row: dict) -> dict | None:
     inp = _oorb_input(row)
     if inp is None:
         return None
+    orb = _orbit_array(inp)
+    when = [inp["target_mjd"], SCALE_TT]
 
-    with tempfile.TemporaryDirectory(prefix="oorb_run_") as td:
-        in_path = Path(td) / "in.des"
-        out_path = Path(td) / "out.des"
-        _write_des_file(in_path, row["object"], inp["epoch_mjd"], inp["pos"], inp["vel"])
+    def call():
+        return _PYOORB.oorb_propagation(in_orbits=orb, in_epoch=when, in_dynmodel=DYNMODEL_NBODY)
 
-        t0 = time.perf_counter()
-        out, err, rc = _run_oorb(
-            oorb_bin,
-            [
-                "--task=propagation",
-                f"--orb-in={in_path}",
-                f"--orb-out={out_path}",
-                f"--epoch-mjd-tt={inp['target_mjd']:.10f}",
-            ],
-            env,
+    # One untimed warm-up per process and kind, on the process's first row; then ONE timed call.
+    warm_up.once("propagation", call)
+    t0 = time.perf_counter()
+    out, err = call()
+    ms = (time.perf_counter() - t0) * 1000.0
+    if err != 0:
+        print(
+            f"  {row['object']} dt={row.get('dt_days', 0):+.0f} prop FAIL error_code={err}",
+            file=sys.stderr,
         )
-        ms = (time.perf_counter() - t0) * 1000.0
-        if rc != 0 or not out_path.exists() or out_path.stat().st_size == 0:
-            err_tail = err.strip().splitlines()[-1] if err.strip() else ""
-            print(
-                f"  {row['object']} dt={row.get('dt_days', 0):+.0f} prop FAIL rc={rc}: {err_tail}",
-                file=sys.stderr,
-            )
-            return None
-        try:
-            x_e, y_e, z_e, _, _, _, out_mjd_tt = _parse_propagated_state(out_path)
-        except Exception as e:  # noqa: BLE001
-            print(
-                f"  {row['object']} dt={row.get('dt_days', 0):+.0f} parse FAIL: {e}",
-                file=sys.stderr,
-            )
-            return None
-
-    # What oorb wrote, labelled: heliocentric, ecliptic J2000, au, at the MJD TT it was
-    # asked for. The harness rotates it, moves it to the barycentre and compares it.
+        return None
+    # What oorb returned, labelled: heliocentric, ecliptic J2000, au, at the MJD TT the module
+    # reports for its output orbit. The harness rotates it, moves it to the barycentre and
+    # compares it.
     return {
         "oorb_native": {
             "frame": "ecliptic_j2000",
             "origin": "sun",
             "time_scale": "tt",
             "distance_unit": "au",
-            # The epoch oorb wrote, never the one asked for: the harness refuses a result whose own
-            # epoch is not the reference epoch.
-            "epoch_mjd": out_mjd_tt,
-            "pos": [x_e, y_e, z_e],
+            # The epoch the module wrote, never the one asked for: the harness refuses a result
+            # whose own epoch is not the reference epoch.
+            "epoch_mjd": float(out[0, 8]),
+            "pos": [float(v) for v in out[0, 1:4]],
         },
         "oorb_time_ms": ms,
     }
 
 
-def _ephemeris(row: dict, oorb_bin: Path, env: dict[str, str]) -> dict | None:
+def _ephemeris(row: dict) -> dict | None:
     obs_code = row.get("observer")
     if not obs_code:
         return None
     inp = _oorb_input(row)
     if inp is None:
         return None
+    orb = _orbit_array(inp)
+    when = [[inp["target_mjd_utc"], SCALE_UTC]]
 
-    with tempfile.TemporaryDirectory(prefix="oorb_eph_") as td:
-        # The .des extension matters: oorb picks its input parser from the
-        # file extension, and a ".orb" name routes to the fixed-width
-        # OpenOrb-format reader, which silently parses zero orbits out of a
-        # DES-format file. The ephemeris task takes --start-mjd-utc (its
-        # only epoch option — unknown flags like --epoch-mjd-tdb are
-        # silently ignored, yielding an empty ephemeris); the plan row's input
-        # carries the target as an MJD in UTC, converted by empyrean.
-        in_path = Path(td) / "in.des"
-        _write_des_file(in_path, row["object"], inp["epoch_mjd"], inp["pos"], inp["vel"])
-        t_utc = inp["target_mjd_utc"]
-        t0 = time.perf_counter()
-        out, err, rc = _run_oorb(
-            oorb_bin,
-            [
-                "--task=ephemeris",
-                f"--orb-in={in_path}",
-                f"--code={obs_code}",
-                f"--start-mjd-utc={t_utc:.10f}",
-                "--timespan=0",
-            ],
-            env,
+    def call():
+        return _PYOORB.oorb_ephemeris_basic(
+            in_orbits=orb, in_obscode=obs_code, in_date_ephems=when, in_dynmodel=DYNMODEL_NBODY
         )
-        ms = (time.perf_counter() - t0) * 1000.0
-    if rc != 0 or not out:
+
+    warm_up.once("ephemeris", call)
+    t0 = time.perf_counter()
+    out, err = call()
+    ms = (time.perf_counter() - t0) * 1000.0
+    if err != 0:
         print(
-            f"  {row['object']} dt={row.get('dt_days', 0):+.0f} eph FAIL rc={rc}",
+            f"  {row['object']} dt={row.get('dt_days', 0):+.0f} eph FAIL error_code={err}",
             file=sys.stderr,
         )
         return None
-    try:
-        eph = _parse_eph_basic(out)
-    except Exception as e:  # noqa: BLE001
-        print(
-            f"  {row['object']} dt={row.get('dt_days', 0):+.0f} eph parse FAIL: {e}",
-            file=sys.stderr,
-        )
-        return None
-
+    e = out[0, 0]
     # oorb's own RA/Dec in degrees (equatorial J2000) and its range in au.
     return {
         "oorb_time_ms": ms,
         "oorb_native_sky": {
             "frame": "icrf",
             "angle_unit": "deg",
-            "ra": eph["ra_deg"],
-            "dec": eph["dec_deg"],
-            "range": eph["rho_au"],
+            "ra": float(e[1]),
+            "dec": float(e[2]),
+            "range": float(e[EPH_RANGE_COLUMN]),
             "range_unit": "au",
-            # The epoch oorb printed for the row (MJD UTC), never the one asked for.
-            "epoch_mjd": eph["mjd_utc"],
+            # The epoch the module wrote for the row (MJD UTC), never the one asked for.
+            "epoch_mjd": float(e[0]),
             "time_scale": "utc",
         },
     }
 
+
+# pyoorb's `oorb_ephemeris_basic` output columns (python/pyoorb/pyoorb.f90): (1) mjd, (2) ra,
+# (3) dec, ..., (9) the distance from the observer. Index 8 is the topocentric range the CLI
+# prints as Delta; tests/test_agreement.py proves they are the same number.
+EPH_RANGE_COLUMN = 8
+
+
+def compute(job: tuple) -> dict | None:
+    """One row's timed call, in whatever process runs it (a worker's, or this one)."""
+    kind, row = job
+    if kind == "propagation":
+        return _propagate(row)
+    if kind == "ephemeris":
+        return _ephemeris(row)
+    return None
 
 def _executive_summary(rows: list[dict]) -> str:
     prop = [
@@ -419,38 +309,25 @@ def _executive_summary(rows: list[dict]) -> str:
     return "\n".join(lines)
 
 
+
 # OpenOrb's configuration, stamped on every row (merge-external carries it to
 # the report's Configurations appendix).
 OORB_SETTINGS = {
     "commit": "",  # filled from the build (setup.sh's pin) in main()
-    "dynamical_model": "n-body (the shipped oorb.conf's 2-body set to n-body), "
-    "Bulirsch-Stoer as shipped",
+    "timer": "the pyoorb propagate call or ephemeris call, in process; the ephemeris is loaded "
+    "once and each call kind is warmed up once per process, untimed",
+    "patch": "pyoorb.f90 patched at build time: BC430 asteroid perturbers on, integration step 1.0 d",
+    "dynamical_model": "n-body, Bulirsch-Stoer as shipped",
     "perturbers": "planets, Moon, Pluto and every BC430 asteroid the indices file "
     "lists (300; Baer & Chesley 2017)",
     "self_perturbers": "",  # the plan's BC430 bodies, named unsupported; set in main()
     "non_grav": "none: gravity only; an object with a non-gravitational term is a named unsupported row",
     "relativity": "on (as shipped)",
     "planetary_ephemeris": "de440.dat from the oorb/ folder",
-    "frame": "the catalog state made heliocentric (equatorial, epochs in TT) by empyrean "
+    "frame": "the catalog state made heliocentric ecliptic (epochs in TT) by empyrean "
     "before the run; oorb's ecliptic heliocentric result converted back by empyrean",
     "uncertainty": "state only (covariance rows are not replayed)",
 }
-
-
-def write_conf(shipped: Path, conf_dir: Path) -> Path:
-    """The shipped oorb.conf with n-body dynamics and the asteroid perturbers on,
-    the one force model every row runs. Refuses a conf whose lines it cannot
-    find, naming them, rather than running a different model."""
-    text = shipped.read_text()
-    for key in ("dynamical_model", "perturber.asteroids"):
-        if len(re.findall(rf"(?m)^{re.escape(key)}:", text)) != 1:
-            raise ValueError(f"{shipped}: expected one '{key}:' line")
-    nbody = re.sub(r"(?m)^dynamical_model:.*$", "dynamical_model:      n-body", text)
-    full = re.sub(r"(?m)^perturber\.asteroids:.*$", "perturber.asteroids: T", nbody)
-    conf_dir.mkdir(parents=True, exist_ok=True)
-    (conf_dir / "oorb.conf").write_text(full)
-    return conf_dir / "oorb.conf"
-
 
 def stage_data(data_dir: Path, dest: Path) -> list[str]:
     """Link every file oorb opens from the oorb/ folder into ``dest`` (its
@@ -468,42 +345,14 @@ def stage_data(data_dir: Path, dest: Path) -> list[str]:
     return []
 
 
-def _oorb_source_version(oorb_bin: Path) -> str:
-    """Provenance string stamped on every oorb-channel row.
-
-    Prefer the git commit of the oorb source checkout (``build/oorb``, cloned
-    by setup.sh); fall back to the binary's ``--version`` banner when the
-    source tree is absent. No-hidden-fallbacks: when neither resolves, stamp
-    an explicit ``oorb unknown (<reason>)`` rather than a silent blank.
-    """
-    build_tree = Path(__file__).parent / "build" / "oorb"
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(build_tree), "rev-parse", "--short", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            return f"oorb {proc.stdout.strip()}"
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        proc = subprocess.run(
-            [str(oorb_bin), "--version"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-    except Exception as e:  # noqa: BLE001
-        return f"oorb unknown ({e})"
-    if proc.returncode == 0:
-        banner = (proc.stdout or "").strip().splitlines()
-        if banner:
-            return f"oorb {banner[0].strip()}"
-    reason = (proc.stderr or "").strip().splitlines()
-    reason = reason[-1] if reason else f"--version rc={proc.returncode}"
-    return f"oorb unknown (no source tree; {reason})"
+def _oorb_source_version(prefix: Path) -> str:
+    """Provenance string stamped on every oorb-channel row: the pinned commit setup.sh wrote
+    (`COMMIT`), with the patched module's own version. No-hidden-fallbacks: when neither
+    resolves, stamp an explicit ``oorb unknown (<reason>)`` rather than a silent blank."""
+    commit_file = prefix / "COMMIT"
+    if not commit_file.is_file():
+        return "oorb unknown (no COMMIT from setup.sh)"
+    return f"oorb {commit_file.read_text().strip()[:7]}"
 
 
 def main() -> int:
@@ -519,7 +368,7 @@ def main() -> int:
         "--prefix",
         type=Path,
         default=Path(__file__).parent / "install",
-        help="oorb install prefix (defaults to setup.sh's output dir)",
+        help="oorb install prefix (defaults to setup.sh's output dir); holds COMMIT",
     )
     p.add_argument(
         "--fixtures-dir",
@@ -537,8 +386,10 @@ def main() -> int:
     p.add_argument(
         "--jobs",
         type=int,
-        default=os.cpu_count() or 1,
-        help="oorb processes run at once (default: the CPU count); results keep plan order",
+        default=1,
+        help="worker processes (default 1: this process, one row at a time, so no timed call competes "
+        "with another for a core, as for every tool). More than 1 is for states only: its times are "
+        "contended. Results keep plan order",
     )
     p.add_argument(
         "--data-dir",
@@ -548,11 +399,10 @@ def main() -> int:
     )
     args = p.parse_args()
 
-    oorb_bin = args.prefix / "bin" / "oorb"
-    oorb_conf = args.prefix / "oorb.conf"
-    if not oorb_bin.exists() or not oorb_conf.exists():
+    if not (args.prefix / "COMMIT").is_file():
         print(
-            f"ERROR: oorb binary or conf not found under {args.prefix}. Run ./setup.sh first.",
+            f"ERROR: no COMMIT under {args.prefix}: the patched pyoorb is not built there. "
+            "Run ./setup.sh first.",
             file=sys.stderr,
         )
         return 1
@@ -565,11 +415,6 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
-    try:
-        conf = write_conf(oorb_conf, work / "conf")
-    except ValueError as e:
-        print(f"ERROR: {e}", file=sys.stderr)
-        return 1
     plan_objects = {r.get("object") for r in json.loads(args.input.read_text()) if r.get("object")}
     unsupported = self_perturbers(plan_objects, args.fixtures_dir, args.data_dir)
     OORB_SETTINGS["self_perturbers"] = (
@@ -580,11 +425,10 @@ def main() -> int:
     OORB_SETTINGS["commit"] = (
         commit_file.read_text().strip() if commit_file.exists() else "unknown (no COMMIT from setup.sh)"
     )
-    env = os.environ.copy()
-    env["OORB_DATA"] = str(work / "data")
-    env["OORB_CONF"] = str(conf)
-    print(f"oorb data: {args.data_dir} -> {work / 'data'}", file=sys.stderr)
-    print("oorb dynamics: n-body, planets + Moon + Pluto + BC430 asteroids, relativity on; "
+    staged = str(work / "data")
+    print(f"oorb data: {args.data_dir} -> {staged}", file=sys.stderr)
+    print("oorb dynamics (in process, patched pyoorb): n-body, planets + Moon + Pluto + BC430 "
+          "asteroids, relativity on; "
           f"named unsupported (self-perturbers): {', '.join(sorted(unsupported)) or 'none'}",
           file=sys.stderr)
 
@@ -601,7 +445,7 @@ def main() -> int:
     )
 
     timestamp = datetime.now(timezone.utc).isoformat()
-    source_version = _oorb_source_version(oorb_bin)
+    source_version = _oorb_source_version(args.prefix)
     out_rows: list[dict] = []
     n_skipped = 0
     # Rows oorb actually computed something for. Counted explicitly rather
@@ -647,17 +491,23 @@ def main() -> int:
     if n_unsupported:
         print(f"{n_unsupported} rows named unsupported: {SELF_PERTURBER_UNSUPPORTED}", file=sys.stderr)
 
-    def compute(job: tuple) -> dict | None:
-        r, _new = job
-        tt = r.get("test_type")
-        if tt == "propagation":
-            return _propagate(r, oorb_bin, env)
-        if tt == "ephemeris":
-            return _ephemeris(r, oorb_bin, env)
-        return None
+    work_items = [(r.get("test_type"), r) for r, _new in jobs]
+    if args.jobs <= 1:
+        # In this process: one ephemeris load, one warm-up per call kind.
+        init_process(staged)
+        updates = [compute(item) for item in work_items]
+    else:
+        # Worker processes, each loading the ephemeris once and warming each kind up once. Spawned,
+        # never forked: pyoorb's Fortran state is not fork-safe once loaded.
+        import multiprocessing  # noqa: PLC0415
 
-    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-        updates = list(pool.map(compute, jobs))
+        with ProcessPoolExecutor(
+            max_workers=args.jobs,
+            mp_context=multiprocessing.get_context("spawn"),
+            initializer=init_process,
+            initargs=(staged,),
+        ) as pool:
+            updates = list(pool.map(compute, work_items))
     for (_r, new), update in zip(jobs, updates):
         if update is None:
             n_skipped += 1

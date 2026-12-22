@@ -1,10 +1,14 @@
 name: Mint validation inputs
 
-# The ONE workflow allowed to reach JPL and the MPC. It mints a validation
-# inputs snapshot. Per object, one leg fetches the SBDB record with the harness (`plan
+# The ONE workflow allowed to reach JPL and the MPC, and it runs ONLY by hand (`workflow_dispatch`
+# below is its sole trigger; scripts/tests/test_mint_manual_only.py fails on any other). It mints a
+# validation inputs snapshot of everything the suite reads, on one date (owner ruling 2026-12-21).
+# Per object, one leg fetches the SBDB record with the harness (`plan
 # --sbdb-only`, the engine's own client) and every Horizons reference with the suite's own
-# client (`scripts/horizons_mint.py`, never the engine's), against an EMPTY cache; the assemble job
-# merges the shards (sbdb/ and horizons/) with the ADES PSV astrometry
+# client (`scripts/horizons_mint.py`, never the engine's), against an EMPTY cache; the `mpc` job
+# pulls every catalog object's whole observation history from the MPC (ADES XML and 80-column
+# records, no date floor) and the radar astrometry from JPL's sb_radar (`scripts/mpc_mint.py`);
+# the assemble job merges the shards (sbdb/ and horizons/) with the PSVs
 # (psv/, psv-radar/) into one tree, and uploading it,
 # immutable and content-addressed, to gs://empyrean-validation/inputs/<id>/
 # (public-read, beside latest/ and archive/). Every other validation workflow
@@ -40,9 +44,11 @@ on:
 # of the same tree would race on the refuse-if-exists check.
 concurrency: mint-inputs
 
+# Read-only by default for EVERY job. Only prep (the writer engine-setup authenticates to the kernel
+# bucket) and assemble (the immutable upload) hold `id-token: write`, each in its own block below;
+# the 50 mint legs and the mpc job run unauthenticated queries and hold nothing else.
 permissions:
   contents: read
-  id-token: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -103,6 +109,16 @@ jobs:
         # runs check-engine-version against the sibling) nor the reference runner
         # nor the wheel is built.
         run: make build-empyrean-validation
+      - name: Emit the MPC pull list (designation and radar flag per object)
+        working-directory: empyrean-validation
+        run: make list-designations OBJECTS="${OBJECTS}"
+      - name: Upload the MPC pull list
+        uses: actions/upload-artifact@v4
+        with:
+          name: mint-designations
+          path: empyrean-validation/results/designations.tsv
+          retention-days: 7
+          if-no-files-found: error
       - name: Emit per-object matrix
         id: objects
         working-directory: empyrean-validation
@@ -175,40 +191,21 @@ jobs:
         env:
           DATA_DIR: ${{ env.EMPYREAN_DATA_DIR }}
         run: |
-          # `plan --sbdb-only` fetches this object's SBDB record live into an empty cache
-          # (sbdb/). The Horizons references are NOT fetched through the engine: they come from
-          # the suite's own client in the next step, so JPL is not loaded twice and no engine
-          # Horizons file reaches the snapshot. --only takes a comma list, one name here, quoted
-          # because names carry spaces.
-          ./target/release/empyrean-validation plan \
-            --only "${{ matrix.object.name }}" \
-            --sbdb-only \
-            --cache-dir "$GITHUB_WORKSPACE/mint/cache"
+          # The pull and the conversion are scripts/mint_steps.sh, sourced by the local mint
+          # (`make mint-inputs`) too, so the two cannot drift. `mint_sbdb` fetches this object's
+          # SBDB record live into an empty cache (sbdb/) with the harness `plan --sbdb-only`.
+          . scripts/mint_steps.sh
+          mint_sbdb "${{ matrix.object.name }}" "$GITHUB_WORKSPACE/mint/cache"
       - name: Mint Horizons — ${{ matrix.object.name }} (the suite's own client)
         working-directory: empyrean-validation
         run: |
-          set -o pipefail
-          # The mint list (this object's catalog epoch from its SBDB covariance block, its dt grid,
-          # the observers) drives the requests; the Sun is requested at this object's epochs. No
-          # `held` entries: a mint starts from an empty cache. Every epoch is sent as an MJD
-          # (TLIST_TYPE=MJD; Horizons quantizes a Julian-date input to a 40 us grid). Before any
-          # entry the client runs the resolution canary (two MJD instants 30 us apart; the leg fails
-          # by name unless Horizons resolves them within 1 us) and writes its measured value to
-          # --canary-report. Each response's header (frame, scale, units) and printed epoch (within
-          # the derived bound of the instant sent) are checked by name; an existing file is never
-          # overwritten.
-          mkdir -p "$RUNNER_TEMP/no-horizons"
-          ./target/release/empyrean-validation mint-list \
-            --sbdb-dir "$GITHUB_WORKSPACE/mint/cache/sbdb" \
-            --horizons-dir "$RUNNER_TEMP/no-horizons" \
-            --output "$RUNNER_TEMP/mint-list.json"
-          python3 scripts/horizons_mint.py requests --mint-list "$RUNNER_TEMP/mint-list.json" \
-            --only-object "${{ matrix.object.name }}"
-          python3 scripts/horizons_mint.py mint --mint-list "$RUNNER_TEMP/mint-list.json" \
-            --only-object "${{ matrix.object.name }}" \
-            --canary-report "$GITHUB_WORKSPACE/mint/canary/canary-${{ matrix.object.slug }}.json" \
-            --sealed-report "$GITHUB_WORKSPACE/mint/canary/sealed-${{ matrix.object.slug }}.json" \
-            --out "$GITHUB_WORKSPACE/mint/cache/horizons" 2>&1 | tee "$RUNNER_TEMP/mint-timing.txt"
+          # `mint_horizons` (scripts/mint_steps.sh): the mint list, then scripts/horizons_mint.py
+          # `requests` and `mint --canary-report ... --sealed-report ...` against the empty cache;
+          # the resolution canary, the per-response header and epoch checks and the never-overwrite
+          # rule are documented there.
+          . scripts/mint_steps.sh
+          mint_horizons "${{ matrix.object.name }}" "${{ matrix.object.slug }}" \
+            "$GITHUB_WORKSPACE/mint/cache" "$GITHUB_WORKSPACE/mint/canary" "$RUNNER_TEMP"
       - name: Canary report — ${{ matrix.object.name }}
         if: always()
         run: |
@@ -245,13 +242,55 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  # ── mpc ─────────────────────────────────────────────────────────────
+  # The observation half of the mint: every catalog object's whole history from the MPC
+  # observations API (ADES XML plus the 80-column records, one request) and, for the five radar
+  # objects, JPL's sb_radar delay/Doppler astrometry, written as PSVs with no date floor and no
+  # arc cut. Stdlib Python only: no engine, no kernels, no secrets and no cloud identity, so this
+  # job holds `contents: read` and nothing else (the workflow-level id-token grant is withdrawn
+  # here; only prep and assemble keep it). It reaches data.minorplanetcenter.net and
+  # ssd-api.jpl.nasa.gov, one object at a time with a 1 s pause: 50 objects, one MPC request
+  # each plus 5 sb_radar requests. The raw responses are not kept; the report carries their sha256.
+  mpc:
+    name: MPC — observation history + radar
+    needs: prep
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 120
+    steps:
+      - name: Checkout empyrean-validation (default)
+        uses: actions/checkout@v4
+        with:
+          path: empyrean-validation
+      - name: Validate the dispatch inputs (before any input reaches a shell)
+        run: python3 empyrean-validation/scripts/validate_dispatch.py inputs
+      - name: Download the pull list
+        uses: actions/download-artifact@v4
+        with:
+          name: mint-designations
+          path: mpc-in
+      - name: Pull the MPC observation history and the radar astrometry
+        working-directory: empyrean-validation
+        run: |
+          # `mint_mpc` (scripts/mint_steps.sh, shared with the local mint): scripts/mpc_mint.py pull.
+          . scripts/mint_steps.sh
+          mint_mpc "$GITHUB_WORKSPACE/mpc-in/designations.tsv" "$GITHUB_WORKSPACE/mint/mpc" 1
+      - name: Upload the MPC products
+        uses: actions/upload-artifact@v4
+        with:
+          name: inputs-mpc
+          path: mint/mpc
+          retention-days: 7
+          if-no-files-found: error
+
   # ── assemble ────────────────────────────────────────────────────────
   # Merge the input shards into one tree, add the plan-only keys online, attach
   # the PSV products, build the manifest + pin, and upload the immutable
   # snapshot. A partial result is never uploaded as a full snapshot.
   assemble:
     name: Assemble — merge, plan, manifest, upload
-    needs: [prep, mint]
+    needs: [prep, mint, mpc]
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -259,10 +298,10 @@ jobs:
       id-token: write
     timeout-minutes: 60
     steps:
-      - name: Require every mint leg to have succeeded
-        if: needs.mint.result != 'success'
+      - name: Require every mint leg and the MPC pull to have succeeded
+        if: needs.mint.result != 'success' || needs.mpc.result != 'success'
         run: |
-          echo "ERROR: a mint leg did not succeed (needs.mint.result=${{ needs.mint.result }})." >&2
+          echo "ERROR: a mint leg or the MPC pull did not succeed (mint=${{ needs.mint.result }}, mpc=${{ needs.mpc.result }})." >&2
           echo "       A partial result is never uploaded as a full snapshot — re-run the failed object(s)." >&2
           exit 1
       - name: Checkout empyrean-validation (default)
@@ -288,6 +327,16 @@ jobs:
         with:
           pattern: inputs-shard-*
           path: shards-in
+      - name: Download the MPC products
+        uses: actions/download-artifact@v4
+        with:
+          name: inputs-mpc
+          path: mpc-in
+      - name: Download the pull list
+        uses: actions/download-artifact@v4
+        with:
+          name: mint-designations
+          path: mpc-list
       - name: Download the legs' resolution-canary reports
         uses: actions/download-artifact@v4
         with:
@@ -349,18 +398,22 @@ jobs:
         with:
           workload_identity_provider: "projects/786706985139/locations/global/workloadIdentityPools/github-pool/providers/github-provider"
           service_account: "empyrean-ci@empyrean-dynamics.iam.gserviceaccount.com"
-      - name: PSV products (from the pinned snapshot)
+      - name: PSV products (the MPC pull, checked against the pull list; the pinned snapshot is the diff baseline)
         working-directory: empyrean-validation
         run: |
-          # The snapshot bucket is public-read, so inputs.py fetch needs no auth.
-          # Until the MPC refresh lands, a mint carries the pinned snapshot's PSV
-          # products forward unchanged (only the *.psv files are products, never a
-          # README); horizons/ + sbdb/ for THIS mint come from the live reference
-          # pass above.
+          # The PSVs are this run's MPC pull (job `mpc`), never the pinned snapshot's: the mint pulls
+          # everything on one date. The pinned snapshot is fetched only as the baseline the diff
+          # step compares against (the bucket is public-read, so no auth).
           python3 scripts/inputs.py fetch --pin fixtures/manifest.json --dest "$RUNNER_TEMP/psv-src"
           mkdir -p "$GITHUB_WORKSPACE/mint/tree/psv" "$GITHUB_WORKSPACE/mint/tree/psv-radar"
-          cp "$RUNNER_TEMP/psv-src/psv/"*.psv "$GITHUB_WORKSPACE/mint/tree/psv/"
-          cp "$RUNNER_TEMP/psv-src/psv-radar/"*.psv "$GITHUB_WORKSPACE/mint/tree/psv-radar/"
+          cp "$GITHUB_WORKSPACE/mpc-in/psv/"*.psv "$GITHUB_WORKSPACE/mint/tree/psv/"
+          # Radar objects are the pull list's fourth column; a missing or extra PSV fails here by name.
+          python3 scripts/mpc_mint.py check-tree \
+            --objects "$GITHUB_WORKSPACE/mpc-list/designations.tsv" \
+            --tree "$GITHUB_WORKSPACE/mpc-in"
+          if ls "$GITHUB_WORKSPACE/mpc-in/psv-radar/"*.psv >/dev/null 2>&1; then
+            cp "$GITHUB_WORKSPACE/mpc-in/psv-radar/"*.psv "$GITHUB_WORKSPACE/mint/tree/psv-radar/"
+          fi
       - name: Build provenance
         working-directory: empyrean-validation
         run: |
@@ -372,10 +425,11 @@ jobs:
           if not ver:
               raise SystemExit("ERROR: no empyrean dependency version in runners/rust/Cargo.toml.")
           ver = ver.lstrip("=")
-          # The pinned snapshot's id tags the PSV origin.
+          # The PSVs are this run's pull from the MPC; the pinned snapshot is only the diff baseline.
           with open("fixtures/manifest.json") as fh:
-              old_id = json.load(fh)["snapshot_id"]
-          psv_source = f"pinned:{old_id}"
+              baseline_id = json.load(fh)["snapshot_id"]
+          with open(os.path.join(os.environ["GITHUB_WORKSPACE"], "mpc-in", "mpc-report.json")) as fh:
+              mpc = json.load(fh)
           prov = {
               "catalog_commit": os.environ["GITHUB_SHA"],
               "distribution_version": ver,
@@ -383,9 +437,20 @@ jobs:
               "endpoints": [
                   "https://ssd-api.jpl.nasa.gov/sbdb.api",
                   "https://ssd.jpl.nasa.gov/api/horizons.api",
+                  "https://ssd-api.jpl.nasa.gov/sb_radar.api",
+                  "https://data.minorplanetcenter.net/api/get-obs",
               ],
-              "psv_source": psv_source,
-              "curation": {"psv": "set of record, unchanged"},
+              "psv_source": f"mpc:{mpc['pulled_utc']}",
+              "diff_baseline": f"pinned:{baseline_id}",
+              # No floor and no cut in the snapshot: the whole history the MPC serves. The cut to
+              # JPL's solution arc is the plan-time trim-psv, the same for every tool.
+              "curation": {
+                  "psv": "none: the MPC's whole observation history, ADES XML transcribed element for element; "
+                         "no date floor, no arc cut, no value rewritten; records the MPC marks deprecated are left out and named in mpc.objects",
+                  "radar": "JPL sb_radar delay/Doppler appended, units to ADES (us to s)",
+                  "uncarried": "stellar-occultation records are counted per object in mpc.objects and not carried",
+              },
+              "mpc": mpc,
           }
           print(json.dumps(prov, indent=2))
           PY

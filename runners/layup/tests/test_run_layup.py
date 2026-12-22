@@ -415,3 +415,43 @@ def test_the_covariance_is_read_row_major_as_layup_writes_it():
     assert cov[1][4] == pytest.approx(7e-14) and cov[4][1] == pytest.approx(9e-14)
     src = open(RL.__file__).read()
     assert "BCART_EQ" in src and "row-major" in src
+
+
+def _fake_bounded(monkeypatch, tmp_path, ms, returncode, timeout=False):
+    """Replace the fit driver's process with one that writes the fit time it was asked for."""
+    import subprocess as sp
+
+    def fake(cmd, timeout_s, work, env):
+        if timeout:
+            raise sp.TimeoutExpired(cmd, timeout_s)
+        if ms is not None:
+            Path(cmd[cmd.index("--time-out") + 1]).write_text(repr(ms))
+        return sp.CompletedProcess(cmd, returncode, "", "boom" if returncode else "")
+
+    monkeypatch.setattr(RL, "run_bounded", fake)
+
+
+def test_a_failed_or_timed_out_attempt_carries_the_time_it_cost(tmp_path, monkeypatch):
+    """The timing protocol on layup: the driver's own timer around `orbitfit` is the fit time; a
+    failed attempt keeps it, a timeout costs the whole cap, a driver that died before the fit has
+    none. Mutation: drop `--time-out` from the command, or return the bare reason, and the times
+    are lost."""
+    p = _psv(tmp_path, [_row("500", f"2020-01-0{i}T00:00:00.000Z", 10.0 + i, 5.0, "0.3", "0.3")
+                        for i in range(1, 4)])
+    _fake_bounded(monkeypatch, tmp_path, 1234.5, returncode=1)
+    payload, reason = RL._fit_one(p, "X", "/nodata", 120.0)
+    assert payload is None and reason.startswith("orbitfit exit") and reason.time_ms == 1234.5
+    _fake_bounded(monkeypatch, tmp_path, None, returncode=0, timeout=True)
+    payload, reason = RL._fit_one(p, "X", "/nodata", 120.0)
+    assert payload is None and reason.time_ms == 120000.0
+    _fake_bounded(monkeypatch, tmp_path, None, returncode=1)
+    assert RL._fit_one(p, "X", "/nodata", 120.0)[1].time_ms is None
+    # A fresh process per object has none to warm: the driver times the ONE `orbitfit` call, JIT
+    # included. Mutation: call `run()` once before the timer (a warm-up) and this fails.
+    src = (RL.FIT_ONE).read_text()
+    body = src[src.index("if args.time_out is None:"):src.index("write_csv(fit")]
+    assert body.count("run()") == 2, "one untimed-path call and one timed call, no warm-up"
+    assert body.index("time.perf_counter()") < body.index("fit = run()", body.index("else:"))
+    assert "warm-up" not in "\n".join(l for l in body.splitlines() if not l.strip().startswith("#"))
+    assert "--time-out" in src
+    assert "no warm-up" in RL.LAYUP_SETTINGS["timer"] and "like find_orb" in RL.LAYUP_SETTINGS["timer"]

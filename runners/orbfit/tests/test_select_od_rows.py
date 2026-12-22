@@ -52,14 +52,14 @@ def test_every_row_carries_the_version_and_settings_even_a_failed_one(runner, tm
         assert out["orbfit_settings"][key]
 
 
-def test_the_ngr_option_file_is_chosen_by_term_names_never_by_jpls_values(runner):
-    assert runner._is_ngr(["A1", "A2"]) and runner._is_ngr(["A3"])
-    assert not runner._is_ngr([]) and not runner._is_ngr(["DT", "AMRAT", "RHO"])
-    rows = {"X": [{"object": "X", "test_type": "propagation"},
-                  {"object": "X", "test_type": "orbit_determination", "od_estimate_terms": ["A2"]}]}
-    assert runner._estimate_terms("X", rows) == ["A2"]
-    # An object with no record is None (the runner refuses it by name), never "no terms".
-    assert runner._estimate_terms("Y", {"Y": [{"object": "Y", "test_type": "orbit_determination"}]}) is None
+def test_orbfit_is_told_nothing_of_jpls_terms_and_runs_the_gravity_option_file(runner):
+    """No fitter is told which terms JPL estimated: the helpers that chose the `.ngr` file from the
+    names are gone, and the option file is always `neofit.nop.std`. Mutation: bring `_estimate_terms`
+    back, or let `is_ngr` be True, and this fails."""
+    assert not hasattr(runner, "_estimate_terms") and not hasattr(runner, "_is_ngr")
+    src = open(runner.__file__).read()
+    assert "is_ngr = False" in src and "od_estimate_terms" not in src.replace("`od_estimate_terms`", "")
+    assert "neofit.nop.ngr" in src and src.count("is_ngr = True") == 0
     # No JPL A value is carried on the initial condition any more.
     ic = runner._lookup_ic("X", {"X": [{"object": "X", "ic_pos_au": [1, 0, 0], "ic_vel_au_d": [0, 1, 0],
                                          "epoch_mjd_tdb": 1.0, "ic_a1": 5e-9, "ic_a2": 1e-9}]})

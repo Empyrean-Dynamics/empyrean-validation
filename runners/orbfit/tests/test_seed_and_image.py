@@ -31,7 +31,7 @@ def _od_case(runner, tmp_path, monkeypatch):
     (psv / "Eros.psv").write_text("# version=2017\npermID|stn|obsTime|ra|dec\n433|500|2020-01-01T00:00:00Z|1|1\n")
     seen = {}
 
-    def spy(desig, obs_psv, seed_eq0, is_ngr, image, platform, timeout_s, leave_out=None):
+    def spy(desig, obs_psv, seed_eq0, is_ngr, image, platform, timeout_s, leave_out=None, timing=None):
         seen["seed"] = seed_eq0
         return None, "spy: not run"
 
@@ -41,8 +41,7 @@ def _od_case(runner, tmp_path, monkeypatch):
               "tool_inputs": {"orbfit": {"frame": "ecliptic_j2000", "origin": "sun", "time_scale": "tt", "distance_unit": "au", "epoch_mjd": 59999.9992, "pos": [0.995, 0.498, 0.099], "vel": [-0.0051, 0.0149, 0.00099]}}}
     # The start the harness drew: an IOD-sized offset of JPL's orbit, in OrbFit's basis, with the
     # JPL-prepared seed (`ic_row`) a different state.
-    od = {"object": "Eros", "test_type": "orbit_determination", "od_estimate_terms": ["A1", "A2"],
-          "od_start": {
+    od = {"object": "Eros", "test_type": "orbit_determination", "od_start": {
               "used": {"seed": 77, "draw_index": 2, "n_rejected": 2, "position_offset_km": 4321.0,
                        "velocity_offset_km_s": 0.02, "target_position_offset_km": 4321.0},
               "tool_inputs": {"orbfit": {"frame": "ecliptic_j2000", "origin": "sun", "time_scale": "tt",
@@ -69,6 +68,9 @@ def test_the_seed_is_the_prepared_heliocentric_state_passed_through(runner, tmp_
     assert out["orbfit_od_start"]["seed"] == 77 and out["orbfit_od_start"]["position_offset_km"] == 4321.0
     # The sidecar inputs on the plan row are inputs: the result row does not carry them on.
     assert not {"od_start", "od_start_error", "od_estimate_terms"} & set(out)
+    # The settings text says what the od_start ruling does, not "the catalog state".
+    seed = runner.ORBFIT_SETTINGS["seed"]
+    assert "IOD-sized" in seed and "needed help to start" in seed and "catalog state" not in seed
 
 
 def test_an_object_with_no_start_is_refused_by_name_and_never_started_from_jpls_orbit(
@@ -129,3 +131,27 @@ def test_the_container_runs_without_a_network(runner, tmp_path, monkeypatch):
         runner.run_neofit_container("433", "", "", False, "img", "linux/amd64", 1.0)
     cmd = seen["cmd"]
     assert cmd[cmd.index("--network") + 1] == "none"
+
+
+def test_the_orbfit_timer_is_neofit2s_own_clock_inside_the_container_and_a_failure_is_timed(runner, monkeypatch):
+    """The timer is the two `date` reads around `./neofit2.x < input` inside the container, not the
+    docker process spawn. A failed attempt keeps the time. Mutation: drop the marker from the
+    container command and the first assertion fails; parse the wrong line and the second fails."""
+    import subprocess
+
+    assert runner.neofit_ms_from_stderr("noise\nNEOFIT2_WALL_NS=2500000\n") == 2.5
+    assert runner.neofit_ms_from_stderr("no marker") is None
+    assert runner.neofit_ms_from_stderr("NEOFIT2_WALL_NS=oops") is None
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen["cmd"] = cmd
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="NEOFIT2_WALL_NS=7000000\n")
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    timing = {}
+    res, err = runner.run_neofit_container("4", "", "", False, "img", "linux/amd64", 1.0, timing=timing)
+    assert res is None and err  # no post-fit orbit: a failed attempt
+    assert timing["neofit_ms"] == 7.0  # ... and it is timed
+    inner = seen["cmd"][-1]
+    assert "date +%s%N" in inner and inner.index("date +%s%N") < inner.index("./neofit2.x < input")

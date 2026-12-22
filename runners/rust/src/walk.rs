@@ -1142,6 +1142,9 @@ pub struct WalkArgsResolved<'a> {
     pub arms: Vec<ArmSpec>,
     pub only: Vec<String>,
     pub fixtures_dir: PathBuf,
+    /// The observation floor (`jpl_arc::obs_floor_day`): the fixtures are read through it, the
+    /// same cut the window manifest was generated with.
+    pub obs_floor: String,
     pub tier: empyrean::ForceModelTier,
     /// Uncertainty-transport modes for the prediction step. `Linear` is
     /// the base series; each additional mode multiplies the prediction
@@ -1281,7 +1284,7 @@ pub fn run_walk(
     for obj in &selected {
         per_object.insert(
             obj.object.as_str(),
-            load_fit_observations(ctx, obj, &args.fixtures_dir)?,
+            load_fit_observations(ctx, obj, &args.fixtures_dir, &args.obs_floor)?,
         );
         let ex = excluded_perturbers_for(&obj.object)?;
         if !ex.is_empty() {
@@ -1364,6 +1367,7 @@ fn load_fit_observations(
     ctx: &Context,
     obj: &ObjectWindows,
     fixtures_dir: &Path,
+    obs_floor: &str,
 ) -> Result<Vec<empyrean::Observation>, String> {
     let candidates = [
         fixtures_dir.join(format!("{}.psv", obj.object)),
@@ -1374,8 +1378,7 @@ fn load_fit_observations(
         .iter()
         .find(|p| p.exists())
         .ok_or_else(|| format!("{}: no PSV fixture found", obj.object))?;
-    let text =
-        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let text = empyrean_validation::jpl_arc::read_floored_psv(path, obs_floor)?;
     let parsed = ctx
         .read_ades(&text)
         .map_err(|e| format!("{}: read_ades: {e}", obj.object))?;

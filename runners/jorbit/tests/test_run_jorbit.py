@@ -249,3 +249,23 @@ def test_a_row_with_a_non_gravitational_term_is_named_unsupported_never_run(runn
         runner.jorbit_unsupported_reason({"ic_a1": 1e-9, "excluded_perturbers_naif": [2000004]})
         == runner.SELF_PERTURBER_UNSUPPORTED
     )
+
+
+def test_the_jorbit_timers_wrap_only_the_call_after_one_untimed_warm_up(runner):
+    """The timing protocol on jorbit: the particle is built before the timer, the process's first
+    call of the kind runs once untimed (JIT) through the shared once-per-process helper, then every
+    call runs once inside the timer, and the result is waited for. Mutation: move `t0 =` above
+    `_build_particle(` (JIT and setup back in the timer) and the order assertion fails; drop the
+    warm-up and the count fails; call the call itself, not the helper, before the timer and the
+    warm-up is per row again and the helper assertion fails."""
+    import inspect
+
+    for fn, call, kind in ((runner._propagate_with_jorbit, "particle.integrate(", "propagation"),
+                           (runner._ephemeris_with_jorbit, "particle.ephemeris(", "ephemeris")):
+        src = inspect.getsource(fn)
+        assert src.count(call) == 2, fn.__name__  # warm-up + timed
+        assert src.count(f'warm_up.once("{kind}", lambda:') == 1, fn.__name__
+        assert src.index("_build_particle(") < src.index(call) < src.index("t0 = time.perf_counter()"), fn.__name__
+        assert src.index(f'warm_up.once("{kind}"') < src.index("t0 = time.perf_counter()"), fn.__name__
+        assert src.count("t0 = time.perf_counter()") == 1 and src.count("ms = (time.perf_counter() - t0)") == 1
+    assert "block_until_ready" in inspect.getsource(runner._block)

@@ -339,9 +339,9 @@ pub enum OdStart {
 pub enum OdModel {
     /// The tool chooses the model itself from the data.
     Automatic,
-    /// The tool is told which terms to estimate (the names JPL estimated for the object), and
-    /// estimates their values itself; these are the terms it can estimate at all.
-    Estimates(&'static [NgTerm]),
+    /// The tool could estimate A terms, but its own default fit (the one run here, with no term
+    /// named to it) estimates none. No tool is told which terms JPL estimated for the object.
+    GravityOnlyByDefault,
     /// The tool cannot estimate a non-gravitational term here: the fit is gravity-only.
     GravityOnly,
 }
@@ -369,12 +369,8 @@ impl OdSetup {
     pub fn model_label(&self) -> String {
         match self.model {
             OdModel::Automatic => "automatic".to_string(),
-            OdModel::Estimates(t) => {
-                let l: Vec<&str> = t.iter().map(|x| x.label()).collect();
-                format!(
-                    "told to estimate the terms JPL estimated, of {}",
-                    l.join(", ")
-                )
+            OdModel::GravityOnlyByDefault => {
+                "gravity-only (its default fit; told no non-grav term)".to_string()
             }
             OdModel::GravityOnly => "gravity-only (cannot estimate non-grav)".to_string(),
         }
@@ -857,8 +853,9 @@ const ECL: FitFrame = FitFrame::Ecliptic;
 /// OpenOrb prints its output epoch (an MJD in TT) with 8 decimals: measured on a fresh call and
 /// the run5 inputs (`fixtures/known-answers/oorb_printed_output.txt`), 1e-8 d = 864 us.
 pub const OORB_EPOCH_DECIMALS: i32 = 8;
-/// The runner hands OpenOrb the epochs it asks for (MJD TT: the IC in the orbit file, the target
-/// on the command line) with 10 decimals (`runners/oorb/run_oorb.py`), 1e-10 d = 8.64 us, so the
+/// The CLI was handed the epochs it asks for (MJD TT: the IC in the orbit file, the target
+/// on the command line) with 10 decimals, 1e-10 d = 8.64 us (the in-process runner hands full
+/// doubles, inside this step: see the test below), so the
 /// epoch OpenOrb propagates to is already up to half of that from the plan's before its print
 /// rounds it. Hosted run 4 (2026-12-18): Achilles at 434.39 us, over the print's half step alone.
 pub const OORB_INPUT_EPOCH_DECIMALS: i32 = 10;
@@ -1031,14 +1028,17 @@ identity_adapter!(
     }
 );
 
-// OpenOrb reads a heliocentric equatorial orbit with epochs in TT and writes a heliocentric
-// ecliptic state in TT. Its epoch is printed to a fixed number of digits.
+// OpenOrb's Python module (pyoorb, patched at build time, run in process) takes a heliocentric
+// ECLIPTIC orbit with epochs in TT, the basis the OrbFit input already uses, and returns a
+// heliocentric ecliptic state in TT. The epoch declared below is the one the CLI measured
+// (printed to a fixed number of digits); the module hands back a double, so the declared
+// resolution is a conservative upper bound until the owner re-rules the epoch tolerance.
 engine_adapter!(
     OpenOrb,
     ToolContract {
         id: "oorb",
         external: true,
-        input: Basis::new(ICRF, SUN, Scale::Tt),
+        input: Basis::new(ECL, SUN, Scale::Tt),
         sky_input: None,
         state_out: Some(Basis::new(ECL, SUN, Scale::Tt)),
         sky_out: sky(Angle::Deg, Some(Dist::Au), LightTime::NotReported),
@@ -1086,11 +1086,11 @@ engine_adapter!(
         epoch: EXACT,
         nongrav: NonGravModel::FittedA2,
         holds: NG_TERMS_NONE,
-        holds_evidence: "orbit fit only: it fits its own A2 (OD), no propagation or ephemeris rows",
+        holds_evidence: "orbit fit only: its default fit estimates no non-grav term (OD), no propagation or ephemeris rows",
         od_setup: Some(OdSetup {
             start: OdStart::IodSizedOffset,
-            model: OdModel::Estimates(&[NgTerm::A2]),
-            evidence: "`neofit2.x` refits a prior and never does blind IOD (run_orbfit.py:10-40), so it cannot start from observations alone: the seed is the IOD-sized random offset of JPL's orbit the harness prepared (`od_start` in the tool-inputs sidecar, the same start as GRSS, `src/od_start.rs`), never JPL's orbit; the `.ngr` option file (fits A2) is chosen by the NAMES in `od_estimate_terms` (any of A1, A2, A3), never by JPL's values"
+            model: OdModel::GravityOnlyByDefault,
+            evidence: "`neofit2.x` refits a prior and never does blind IOD (run_orbfit.py:10-40), so it cannot start from observations alone: the seed is the IOD-sized random offset of JPL's orbit the harness prepared (`od_start` in the tool-inputs sidecar, the same start as GRSS, `src/od_start.rs`), never JPL's orbit; no `.ngr` option file is given, so the fit is its default gravity-only one: it is told nothing of JPL's non-gravitational terms"
         }),
         light_time_model: "not applicable: orbit fit only",
         sky_model: None,
@@ -1147,8 +1147,8 @@ identity_adapter!(
         holds_evidence: "grss 4.5.7 src/force.cpp:701-717 reads a1, a2, a3, alpha, r0_au, m, n, k and no delay",
         od_setup: Some(OdSetup {
             start: OdStart::IodSizedOffset,
-            model: OdModel::Estimates(&[NgTerm::A1, NgTerm::A2, NgTerm::A3]),
-            evidence: "GRSS has no IOD (`FitSimulation(x_init, ...)` requires a start, fit_simulation.py:491) and the engine returns no IOD state (`determine` with max_iterations 0 returns a converged fit), so it cannot start from observations alone: the start is the IOD-sized random offset of JPL's orbit the harness prepared (`od_start` in the tool-inputs sidecar, the same start as OrbFit, `src/od_start.rs`; `run_grss.py` _seed_state, carried gravity-only), never JPL's orbit; the model is set: a1/a2/a3 named in `od_estimate_terms` are free parameters of x_init (fit_simulation.py _x_dict_to_nongrav_params), no JPL value held; no DT term"
+            model: OdModel::GravityOnlyByDefault,
+            evidence: "GRSS has no IOD (`FitSimulation(x_init, ...)` requires a start, fit_simulation.py:491) and the engine returns no IOD state (`determine` with max_iterations 0 returns a converged fit), so it cannot start from observations alone: the start is the IOD-sized random offset of JPL's orbit the harness prepared (`od_start` in the tool-inputs sidecar, the same start as OrbFit, `src/od_start.rs`; `run_grss.py` _seed_state, carried gravity-only), never JPL's orbit; the model is its default: no a1/a2/a3 free parameter is added to x_init, so the fit is gravity-only and told nothing of JPL's non-gravitational terms"
         }),
         light_time_model: "relativistic (Shapiro) light time, solved by GRSS",
         sky_model: Some(SkyModel {
@@ -1251,8 +1251,8 @@ impl ToolAdapter for Kete {
         holds_evidence: "runners/kete/run_kete.py:331-351 passes A1, A2, A3, alpha, r_0, m, n, k and dt to NonGravModel.new_comet",
         od_setup: Some(OdSetup {
             start: OdStart::OwnIod,
-            model: OdModel::Estimates(&[NgTerm::A1, NgTerm::A2, NgTerm::A3]),
-            evidence: "`initial_orbit_determination` seeds `fit_orbit` (run_kete.py); the fit is told the NAMES JPL estimated (tool-inputs `od_estimate_terms`) and frees those of A1-A3 with NaN in `NonGravModel.new_comet` (kete docs: NaN terms are fit); kete cannot estimate DT, AMRAT or RHO",
+            model: OdModel::GravityOnlyByDefault,
+            evidence: "`initial_orbit_determination` seeds `fit_orbit` (run_kete.py); `fit_orbit` is called with no `non_grav` model, so the fit is its default gravity-only one and is told nothing of JPL's non-gravitational terms",
         }),
         light_time_model: "runner-composed from kete calls: three two-body step-backs with kete's own c, Newtonian",
         sky_model: Some(SkyModel::HORIZONS_ASTROMETRIC),
@@ -1678,19 +1678,25 @@ mod tests {
         );
     }
 
-    /// The input step the resolution counts is the one the runner writes: both epochs it hands
-    /// OpenOrb are formatted with `OORB_INPUT_EPOCH_DECIMALS` decimals.
+    /// The runner runs OpenOrb in process and hands it its epochs as full doubles (the plan's own
+    /// numbers, no text between), so the input step the declared resolution counts
+    /// (`OORB_INPUT_EPOCH_DECIMALS`, the CLI's command line) is an upper bound the runner stays
+    /// inside: it formats no epoch and rounds none. Mutation: format an epoch to fewer decimals
+    /// than the declared step in the runner and this fails.
     #[test]
-    fn the_openorb_runner_writes_its_epochs_with_the_declared_input_decimals() {
+    fn the_openorb_runner_hands_its_epochs_as_doubles_inside_the_declared_input_step() {
         let src = include_str!("../runners/oorb/run_oorb.py");
-        let n = OORB_INPUT_EPOCH_DECIMALS;
-        for format in [
-            format!("{{epoch_mjd_tdb:.{n}f}}"),
-            format!("--epoch-mjd-tt={{inp['target_mjd']:.{n}f}}"),
+        for epoch in [
+            "inp[\"epoch_mjd\"]",
+            "inp[\"target_mjd\"]",
+            "inp[\"target_mjd_utc\"]",
         ] {
+            assert!(src.contains(epoch), "run_oorb.py no longer reads {epoch}");
+        }
+        for rounding in [":.10f", ":.8f", ":.6f", "round(", "f\"{inp"] {
             assert!(
-                src.contains(&format),
-                "run_oorb.py no longer writes {format}"
+                !src.contains(rounding),
+                "run_oorb.py rounds or formats an epoch ({rounding})"
             );
         }
     }
@@ -2192,10 +2198,9 @@ mod tests {
             label("adam-core").1,
             "gravity-only (cannot estimate non-grav)"
         );
-        assert!(
-            label("kete")
-                .1
-                .starts_with("told to estimate the terms JPL estimated, of A1, A2, A3")
+        assert_eq!(
+            label("kete").1,
+            "gravity-only (its default fit; told no non-grav term)"
         );
         for id in ["grss", "orbfit"] {
             assert_eq!(
@@ -2204,7 +2209,11 @@ mod tests {
                  IOD-sized offset of JPL's orbit",
                 "{id}"
             );
-            assert!(label(id).1.starts_with("told to estimate"), "{id}");
+            assert_eq!(
+                label(id).1,
+                "gravity-only (its default fit; told no non-grav term)",
+                "{id}"
+            );
         }
         let needed_help: Vec<&str> = ADAPTERS
             .iter()

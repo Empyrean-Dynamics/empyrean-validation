@@ -58,6 +58,9 @@ pub struct WindowsOptions {
     /// Explicitly generate without debias corrections (every `ObsEntry`
     /// carries `None`; the kernel buckets accordingly).
     pub no_debias: bool,
+    /// The observation floor (`YYYY-MM-DD`, `jpl_arc::obs_floor_day`): observations dated
+    /// before it are never read. The same day every other consumer of the observations applies.
+    pub obs_floor: String,
 }
 
 /// Generate the manifest from `fixtures_dir` (+ sibling `manifest.json` for
@@ -87,8 +90,7 @@ pub fn run(
     let mut objects = Vec::new();
     for obj in catalog::all_objects() {
         let psv = resolve_fixture(fixtures_dir, obj.name, obj.mpc_designation)?;
-        let text =
-            std::fs::read_to_string(&psv).map_err(|e| format!("read {}: {e}", psv.display()))?;
+        let text = crate::jpl_arc::read_floored_psv(&psv, &opts.obs_floor)?;
         let raw = parse_psv(&text).map_err(|e| format!("{}: {e}", psv.display()))?;
         let ow = build_object(
             obj.name,
@@ -921,6 +923,7 @@ mod tests {
                 bundle_nights: 1,
                 debias_dir: None,
                 no_debias: true,
+                obs_floor: "1962-02-01".into(),
             },
             &None,
             &StubEngine,
@@ -1140,6 +1143,7 @@ mod tests {
                 bundle_nights: 1,
                 debias_dir: None,
                 no_debias: true,
+                obs_floor: "1962-02-01".into(),
             },
             &None,
             &StubEngine,
@@ -1188,6 +1192,7 @@ mod tests {
                 bundle_nights: 1,
                 debias_dir: None,
                 no_debias: true,
+                obs_floor: "1962-02-01".into(),
             },
             &None,
             &StubEngine,
@@ -1233,6 +1238,7 @@ mod tests {
                 bundle_nights: 1,
                 debias_dir: None,
                 no_debias: true,
+                obs_floor: "1962-02-01".into(),
             },
             &None,
             &StubEngine,
@@ -1279,6 +1285,53 @@ mod tests {
         }
     }
 
+    /// `run` never reads an observation dated before the floor: a fixture holding a 1900 row and
+    /// two modern ones yields a manifest of the two. Mutation: read the file whole
+    /// (`read_to_string`) and the 1900 row is listed.
+    #[test]
+    fn run_reads_nothing_before_the_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let psv = dir.path().join("psv");
+        std::fs::create_dir(&psv).unwrap();
+        std::fs::write(dir.path().join("manifest.json"), r#"{"snapshot_id":"t"}"#).unwrap();
+        let head = "permID|provID|trkSub|mode|stn|sys|ctr|pos1|pos2|pos3|obsTime|ra|dec\n";
+        for o in catalog::all_objects() {
+            let mut t = head.to_string();
+            if o.name == "Eros" {
+                for (day, ra) in [
+                    ("1900-01-01", 10.0),
+                    ("2024-12-10", 150.0),
+                    ("2024-12-11", 150.1),
+                ] {
+                    t.push_str(&format!("X1|||CCD|F51||||||{day}T03:00:00Z|{ra}|-5.0\n"));
+                }
+            }
+            std::fs::write(psv.join(format!("{}.psv", o.name.replace('/', "_"))), t).unwrap();
+        }
+        let out = dir.path().join("w.json");
+        run(
+            &psv,
+            &out,
+            &WindowsOptions {
+                bundle_nights: 1,
+                debias_dir: None,
+                no_debias: true,
+                obs_floor: "1962-02-01".into(),
+            },
+            &StubEngine,
+        )
+        .unwrap();
+        let m: WindowManifest =
+            serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        let eros = m.objects.iter().find(|o| o.object == "Eros").unwrap();
+        assert_eq!(eros.n_obs_total, 2);
+        assert!(
+            eros.observations
+                .iter()
+                .all(|o| !o.obs_time.starts_with("1900"))
+        );
+    }
+
     #[test]
     // Needs the pinned fixture snapshot on disk (`make fixtures`): it fails by name without it.
     fn real_fixture_inventory() {
@@ -1291,6 +1344,7 @@ mod tests {
                 bundle_nights: 1,
                 debias_dir: None,
                 no_debias: true,
+                obs_floor: "1962-02-01".into(),
             },
             &StubEngine,
         )

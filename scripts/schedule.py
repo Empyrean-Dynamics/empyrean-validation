@@ -175,6 +175,8 @@ def file_sha256(path: Path) -> str:
 def reps(channel: str, r: dict) -> int:
     """Timed repetitions the channel runs per row (design, "The cost model")."""
     tt, m = r["test_type"], r.get("propagation_uncertainty")
+    if channel == "rust":
+        return 1  # the one timing protocol: a warm-up, then every call timed once (no best-of-N)
     if tt == "propagation":
         if channel in ("c", "cli"):
             return 3
@@ -184,7 +186,7 @@ def reps(channel: str, r: dict) -> int:
             return 1
         if channel in ("python", "c", "cli"):
             return 3
-        return 1 if m in SAMPLING else 3  # rust
+        return 1 if m in SAMPLING else 3
     return 1
 
 

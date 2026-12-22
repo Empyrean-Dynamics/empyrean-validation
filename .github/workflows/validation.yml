@@ -938,7 +938,8 @@ jobs:
             empyrean-validation/results/schedule.json \
             empyrean-validation/results/leg-matrix.json \
             empyrean-validation/results/external-schedule.json \
-            empyrean-validation/results/external-leg-matrix.json
+            empyrean-validation/results/external-leg-matrix.json \
+            empyrean-validation/results/od-arcs.json
       - name: Upload the plan and the leg schedules
         uses: actions/upload-artifact@v4
         with:
@@ -951,6 +952,9 @@ jobs:
             empyrean-validation/results/leg-matrix.json
             empyrean-validation/results/external-schedule.json
             empyrean-validation/results/external-leg-matrix.json
+            empyrean-validation/results/od-arcs.json
+            empyrean-validation/results/psv-od/*
+            empyrean-validation/results/psv-radar-od/*
           retention-days: 30
           if-no-files-found: error
 
@@ -1523,7 +1527,7 @@ jobs:
             empyrean-validation/runners/assist/.venv
             ~/include
             ~/lib
-          key: ${{ matrix.tool }}-${{ hashFiles(format('empyrean-validation/runners/{0}/setup.sh', matrix.tool), format('empyrean-validation/runners/{0}/Cargo.lock', matrix.tool), 'empyrean-validation/runners/assist/setup.sh') }}
+          key: ${{ matrix.tool }}-${{ hashFiles(format('empyrean-validation/runners/{0}/setup.sh', matrix.tool), format('empyrean-validation/runners/{0}/Cargo.lock', matrix.tool), 'empyrean-validation/runners/assist/setup.sh', format('empyrean-validation/runners/{0}/build_pyoorb.sh', matrix.tool), format('empyrean-validation/runners/{0}/pyoorb_patch.py', matrix.tool)) }}
 
       # OpenOrb's Fortran build links LAPACK/BLAS, not present by default.
       - name: Install LAPACK/BLAS (OpenOrb only)
@@ -1566,17 +1570,18 @@ jobs:
           name: plan
           path: empyrean-validation/results
 
-      # find_orb and OpenOrb run under the ASSIST venv interpreter, so their
-      # legs must build it explicitly (their `make run-*` would otherwise
-      # trigger an uncached assist pip build mid-run, coupling all three
-      # comparators to assist-setup health). Other tools are self-contained.
+      # find_orb runs under the ASSIST venv interpreter, so its leg must build it explicitly
+      # (its `make run-*` would otherwise trigger an uncached assist pip build mid-run, coupling
+      # the comparators to assist-setup health). OpenOrb runs under its own venv, with the pyoorb
+      # module PATCHED at build time (runners/oorb/pyoorb_patch.py; a patch that does not apply
+      # fails this step by name). Other tools are self-contained.
       - name: Setup ${{ matrix.tool }}
         working-directory: empyrean-validation
         env:
           DATA_DIR: ${{ env.EMPYREAN_DATA_DIR }}
         run: |
           case "${{ matrix.tool }}" in
-            findorb|oorb) make setup-assist setup-${{ matrix.tool }} ;;
+            findorb) make setup-assist setup-${{ matrix.tool }} ;;
             *)            make setup-${{ matrix.tool }} ;;
           esac
 

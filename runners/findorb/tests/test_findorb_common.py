@@ -512,3 +512,10 @@ def test_main_plans_an_ephemeris_row_with_its_observer_and_a_propagation_row_wit
     # main() builds its set with it and nothing else.
     src = (RUNNER / "run_findorb.py").read_text()
     assert "planned, plan_epoch, plan_dts, plan_obs_codes = plan_spec(plan_rows)" in src
+
+
+def test_the_settings_state_that_the_timer_includes_program_start_up(tmp_path):
+    """find_orb has no library interface: its timer surrounds the whole process, and the settings
+    say so in one line. Mutation: drop the `timer` key and this fails."""
+    rec = FC.settings_record(_data_dir(tmp_path), debiasing=True)
+    assert "program start-up included" in rec["timer"] and "\n" not in rec["timer"]

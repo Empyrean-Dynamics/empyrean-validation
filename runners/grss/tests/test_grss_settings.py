@@ -101,10 +101,12 @@ def test_the_plans_two_od_rows_per_object_are_fitted_once_on_the_plain_row(runne
     assert fits == ["X"] and len(od) == 1 and od[0].get("propagation_uncertainty") is None
 
 
-def test_the_od_fit_is_told_term_names_and_holds_no_jpl_value(runner):
-    assert runner._od_terms_to_estimate(["A1", "A2", "DT"]) == ["a1", "a2"]
-    assert runner._od_terms_to_estimate(["AMRAT", "RHO"]) == []
-    assert runner._od_terms_to_estimate([]) == []
+def test_no_non_grav_term_reaches_the_od_fit(runner):
+    """No fitter is told which terms JPL estimated: the helper that turned names into free
+    parameters is gone, and the fit's own state carries none. Mutation: bring the helper back and
+    this fails."""
+    assert not hasattr(runner, "_od_terms_to_estimate") and not hasattr(runner, "ESTIMABLE")
+    assert "od_terms" not in open(runner.__file__).read().split("def main")[1]
     d = runner._od_nongrav_dict()
     # No JPL value: every A term starts at zero (the told terms are free parameters of the fit)
     # and the law is the Marsden water-sublimation form.

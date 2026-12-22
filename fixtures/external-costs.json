@@ -78,7 +78,7 @@
   },
   "oorb": {
    "job_min": 133.4,
-   "source": "job wall, max of runs 44355534056 and 44429779551 (133.4 and 132.1); the one leg runs its rows as concurrent oorb processes, so it is priced whole"
+   "source": "job wall, max of runs 44355534056 and 44429779551 (133.4 and 132.1); both ran concurrent oorb processes; the leg now runs its rows one at a time in process, priced from the next run"
   },
   "layup": {
    "job_min": 13.7,

@@ -117,7 +117,9 @@
   .vr-correction ul { margin: 8px 0 0; padding-left: 18px; line-height: 1.5; }
   .vr-errata { margin: 0 0 8px; padding: 8px 12px; border: 1px solid var(--ed-border); border-radius: 8px; background: var(--ed-surface); font-family: var(--ed-font-body); font-size: 13px; color: var(--ed-text-secondary); }
   .vr-errata p { margin: 4px 0 0; line-height: 1.5; }
-  .vr-catalog { margin: 0 0 14px; padding: 8px 12px; border: 1px solid var(--ed-border); border-radius: 8px; background: var(--ed-surface); font-family: var(--ed-font-body); font-size: 13px; color: var(--ed-text-secondary); }
+  .vr-catalog { margin: 0; padding: 0; font-family: var(--ed-font-mono); font-size: 12px; color: var(--ed-text-muted); }
+  .vr-catalog[open] { flex-basis: 100%; }
+  .vr-catalog caption { caption-side: top; text-align: left; padding: 0 0 6px; font-family: var(--ed-font-body); font-size: 12px; color: var(--ed-text-secondary); }
   .vr-catalog > summary { cursor: pointer; list-style: none; }
   .vr-catalog > summary::-webkit-details-marker { display: none; }
   .vr-catalog > summary:focus-visible { outline: 2px solid var(--ed-focus-ring); outline-offset: 2px; }
@@ -128,10 +130,10 @@
      a text label and a legend, never the colour alone. */
   :root { --vq-help: #eba03f; --vq-help-fill: rgba(235, 160, 63, 0.22); }
   :root.theme-light { --vq-help: #8a4f00; --vq-help-fill: rgba(138, 79, 0, 0.16); }
-  .vq-lane.help .rng { top: 4px; height: 6px; box-sizing: border-box; border: 1px solid var(--vq-help); background-color: var(--vq-help-fill);
+  .vq-lane.help .rng, .skg.help .rng { top: 4px; height: 6px; box-sizing: border-box; border: 1px solid var(--vq-help); background-color: var(--vq-help-fill);
     background-image: repeating-linear-gradient(135deg, var(--vq-help) 0 2px, transparent 2px 5px); }
-  .vq-lane.help .dot { border-color: var(--vq-help); border-style: dashed; }
-  .vq-lane.help .tick { background: var(--vq-help); }
+  .vq-lane.help .dot, .skg.help .dot { border-color: var(--vq-help); border-style: dashed; }
+  .vq-lane.help .tick, .skg.help .tick { background: var(--vq-help); }
   .vq.help .vq-t small, .vq-helptag { color: var(--vq-help); font-weight: 500; }
   .vq-helptag { margin-left: 6px; font-size: 11px; }
   .vr-bar.help .fit { background-color: var(--vq-help-fill); outline: 1px solid var(--vq-help); outline-offset: -1px;
@@ -139,3 +141,23 @@
   .vq-help-legend { display: flex; align-items: flex-start; gap: 8px; margin: 6px 0 0; font-size: 12px; line-height: 1.4; color: var(--ed-text-secondary); font-weight: 400; }
   .vq-help-legend .sw { flex: none; width: 22px; height: 10px; margin-top: 3px; box-sizing: border-box; border: 1px solid var(--vq-help); border-radius: 2px; background-color: var(--vq-help-fill);
     background-image: repeating-linear-gradient(135deg, var(--vq-help) 0 2px, transparent 2px 5px); }
+
+  /* Summary design: two right-aligned number columns on every row (the tool's median, then
+     empyrean's on the same objects), one shared key above the cards, exceptions as plain links. */
+  .vq-l1 { justify-content: flex-start; flex-wrap: nowrap; gap: 8px; }
+  .vq-l1 .vq-t { flex: 1 1 auto; }
+  .vq-n { flex: none; width: 9ch; text-align: right; font-weight: 600; }
+  .vq-n.tl { color: var(--ed-text-primary); }
+  .vq-n.em { color: var(--ed-accent); }
+  .ed { top: 3px; width: 7px; height: 7px; margin-left: -3.5px; border-radius: 50%; background: var(--ed-accent); }
+  .vr-sharedkey { display: flex; flex-wrap: wrap; gap: 6px 24px; margin: 0 0 12px; font-family: var(--ed-font-body); font-size: 12px; line-height: 14px; color: var(--ed-text-secondary); }
+  .vr-sharedkey .sk { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+  .vr-sharedkey b { color: var(--ed-text-primary); font-weight: 600; }
+  .vr-sharedkey b.em { color: var(--ed-accent); }
+  .skg { position: relative; display: inline-block; flex: none; width: 46px; height: 14px; }
+  .skg > i { position: absolute; display: block; }
+  .vr-sharedkey .skbar { flex: none; width: 46px; height: 8px; border-radius: 2px; }
+  .vr-exc { gap: 4px 16px; }
+  .vr-exc .vr-xl { color: var(--ed-text-secondary); }
+  .vr-exc .vr-xl b { color: var(--ed-text-primary); font-weight: 600; }
+  .vr-exc .vr-xl a { color: var(--ed-accent); }

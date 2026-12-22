@@ -35,7 +35,7 @@ def attach(rows: list[dict], path: Path | str) -> int:
     by_key = {
         _key(r["object"], r["test_type"], r["dt_days"], r.get("observer")): r["tool_inputs"]
         for r in records
-        if r.get("od_estimate_terms") is None
+        if r["test_type"] != "orbit_determination"
     }
     n = 0
     for row in rows:
@@ -46,38 +46,6 @@ def attach(rows: list[dict], path: Path | str) -> int:
         )
         if got is not None:
             row["tool_inputs"] = got
-            n += 1
-    return n
-
-
-def attach_od_terms(rows: list[dict], path: Path | str) -> int:
-    """Set ``row["od_estimate_terms"]`` on every orbit-determination row the sidecar covers.
-
-    The value is the list of NAMES of the non-gravitational terms JPL estimated for the object
-    (``A1``, ``A2``, ``A3``, ``DT``, ``AMRAT``, ``RHO``); an empty list means JPL estimated none.
-    No JPL value is in the sidecar. A runner that must tell its tool which terms to estimate
-    calls this once; a row the sidecar does not cover is left without the key and the runner
-    refuses it by name (it never falls back to gravity-only silently).
-    """
-    p = Path(path)
-    try:
-        records = json.loads(p.read_text())
-    except OSError as e:
-        raise FileNotFoundError(
-            f"tool inputs {p}: {e}. `empyrean-validation strip-plan` writes it beside the plan."
-        ) from e
-    by_object = {
-        r["object"]: list(r["od_estimate_terms"])
-        for r in records
-        if r.get("od_estimate_terms") is not None
-    }
-    n = 0
-    for row in rows:
-        if row.get("test_type") not in ("orbit_determination", "orbit_determination_radar"):
-            continue
-        got = by_object.get(row["object"])
-        if got is not None:
-            row["od_estimate_terms"] = got
             n += 1
     return n
 
@@ -96,7 +64,7 @@ OD_START_USED_KEYS = (
 
 
 # Keys the sidecar attaches to a plan row as INPUTS; a runner's result row must not carry them.
-SIDECAR_ROW_KEYS = ("od_estimate_terms", "od_start", "od_start_error")
+SIDECAR_ROW_KEYS = ("od_start", "od_start_error")
 
 
 class OdStartError(RuntimeError):
@@ -120,7 +88,7 @@ def attach_od_start(rows: list[dict], path: Path | str) -> int:
             f"tool inputs {p}: {e}. `empyrean-validation strip-plan` writes it beside the plan."
         ) from e
     by_object = {
-        r["object"]: r for r in records if r.get("od_estimate_terms") is not None
+        r["object"]: r for r in records if r["test_type"] == "orbit_determination"
     }
     n = 0
     for row in rows:

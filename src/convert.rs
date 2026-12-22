@@ -453,12 +453,6 @@ pub struct ToolInputsRecord {
     /// Tool id -> its prepared input (empty on an orbit-determination record).
     #[serde(default)]
     pub tool_inputs: std::collections::BTreeMap<String, ToolInput>,
-    /// On an `orbit_determination` record: the NAMES of the non-gravitational terms JPL
-    /// estimated for the object (`A1`, `A2`, `A3`, `DT`, `AMRAT`, `RHO`), from the raw SBDB
-    /// `model_pars`. A tool that cannot choose its model itself is told to estimate these, and
-    /// estimates their values itself; no JPL value is in the sidecar.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub od_estimate_terms: Option<Vec<String>>,
     /// On an `orbit_determination` record: the start the two tools that cannot start from
     /// observations alone (GRSS, OrbFit) are given, an IOD-sized random offset of JPL's orbit
     /// ([`crate::od_start`]). The same start, moved into each tool's basis.

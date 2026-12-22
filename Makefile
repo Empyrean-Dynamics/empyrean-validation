@@ -107,10 +107,19 @@ DATA_DIR ?= $(EMPYREAN_DATA_DIR)
 # nothing else, so a cache miss fails loudly instead of silently fetching.
 CACHE_DIR ?= $(ROOT)/fixtures
 RESULTS_DIR := $(ROOT)/results
-FIXTURES_PSV := $(ROOT)/fixtures/psv
+# The pinned observation fixtures hold each object's whole history. The orbit-determination
+# consumers never read them: every OD tool reads the same files cut to JPL's solution arc
+# (`od-fixtures`, `empyrean-validation trim-psv`), $(FIXTURES_PSV) and $(FIXTURES_PSV_RADAR).
+# The walk-forward arms (windows, walk, synthesize) read the whole history, $(PINNED_PSV), through the
+# same observation floor `trim-psv` applies (read from the kernel set's Earth-orientation file).
+# The mint keeps the whole history in the snapshot.
+PINNED_PSV := $(ROOT)/fixtures/psv
+PINNED_PSV_RADAR := $(ROOT)/fixtures/psv-radar
+FIXTURES_PSV := $(RESULTS_DIR)/psv-od
+OD_ARCS := $(RESULTS_DIR)/od-arcs.json
 # Radar-augmented fixtures (optical + ADES <radar> table) for the objects with
 # radar astrometry; drives the find_orb radar-OD reference pass.
-FIXTURES_PSV_RADAR := $(ROOT)/fixtures/psv-radar
+FIXTURES_PSV_RADAR := $(RESULTS_DIR)/psv-radar-od
 # The inputs snapshot (SBDB, Horizons, ADES PSVs) is not in git:
 # fixtures/manifest.json (tracked) pins one immutable snapshot in the suite's
 # public validation bucket (gs://empyrean-validation/inputs/<id>/), and
@@ -305,7 +314,7 @@ check-data-dir:
 	    exit 1; }
 	@test -d "$(EMPYREAN_DATA_DIR)" || { echo "ERROR: EMPYREAN_DATA_DIR=$(EMPYREAN_DATA_DIR) is not a directory."; exit 1; }
 
-.PHONY: all setup build run report clean clean-results clean-all archive help fixtures check-fixtures \
+.PHONY: all setup build run report clean clean-results clean-all archive help fixtures check-fixtures od-fixtures \
         setup-assist setup-findorb setup-oorb setup-orbfit setup-kete setup-jorbit setup-layup setup-adam-core setup-adam-core-rust \
         setup-grss run-grss \
         build-empyrean-c build-rust build-c build-cli build-wheel build-core build-empyrean-validation \
@@ -358,6 +367,28 @@ fixtures:
 
 # Back-compat alias — CI steps and muscle memory both know this name.
 check-fixtures: fixtures
+
+# Cut every OD fixture to JPL's solution arc (SBDB first to last observation day, optical and radar),
+# once, for every tool. The cut needs the harness binary, so it is made where the harness is built
+# (the prep job, or a local `make`) and the cut directories and the arc ledger, $(OD_ARCS), travel
+# with the plan artifact: a leg with PLAN_PREBUILT=1 does not cut, it refuses by name when the cut
+# it was handed is absent. The ledger names each object whose pinned file does not reach JPL's arc.
+ifeq ($(PLAN_PREBUILT),1)
+od-fixtures: | fixtures
+	@test -d "$(FIXTURES_PSV)" && test -d "$(FIXTURES_PSV_RADAR)" && test -f "$(OD_ARCS)" || { \
+	    echo "ERROR: the plan artifact carries no cut OD fixtures ($(FIXTURES_PSV), $(FIXTURES_PSV_RADAR), $(OD_ARCS)); prep builds them with od-fixtures."; \
+	    exit 1; }
+else
+od-fixtures: | fixtures
+	@test -x "$(EMP_VAL_BIN)" || { \
+	    echo "ERROR: od-fixtures needs the harness binary $(EMP_VAL_BIN) (build it or unpack the prebuilt harness first)."; \
+	    exit 1; }
+	@rm -rf "$(FIXTURES_PSV)" "$(FIXTURES_PSV_RADAR)"
+	@$(EMP_VAL_BIN) trim-psv --psv-dir $(PINNED_PSV) --out-dir $(FIXTURES_PSV) \
+	    --psv-radar-dir $(PINNED_PSV_RADAR) --out-radar-dir $(FIXTURES_PSV_RADAR) \
+	    --sbdb-dir $(CACHE_DIR)/sbdb --ledger $(OD_ARCS) \
+	    $(if $(DATA_DIR),--data-dir $(DATA_DIR),)
+endif
 
 # ── Setup (one-time) ───────────────────────────────────────
 # OrbFit's runner is gated on WITH_ORBFIT (see `run`), so only set it up
@@ -652,12 +683,12 @@ WALK_AGG := $(RESULTS_DIR)/validation_predict_agg.json
 .PHONY: walk-manifest walk walk-score walk-report
 walk-manifest: | fixtures
 	@echo "──── Covariance realism: window manifest ───────────────"
-	@cargo run --release --bin empyrean-validation -- windows 	    --fixtures-dir $(FIXTURES_PSV) --output $(WALK_MANIFEST) 	    --debias-dir $(DATA_DIR)
+	@cargo run --release --bin empyrean-validation -- windows 	    --fixtures-dir $(PINNED_PSV) --output $(WALK_MANIFEST) 	    --debias-dir $(DATA_DIR)
 
 walk: $(RUST_BIN) | fixtures
 	@echo "──── Covariance realism: rust walk ($(WALK_PROFILE)) ───"
 	@test -f $(WALK_MANIFEST) || { 	    echo "ERROR: no window manifest at $(WALK_MANIFEST) — run 'make walk-manifest'."; 	    exit 1; }
-	@$(DYLD) $(RUST_BIN) walk --manifest $(WALK_MANIFEST) 	    --profile $(WALK_PROFILE) 	    --fixtures-dir $(FIXTURES_PSV) --data-dir $(DATA_DIR) 	    --output $(WALK)
+	@$(DYLD) $(RUST_BIN) walk --manifest $(WALK_MANIFEST) 	    --profile $(WALK_PROFILE) 	    --fixtures-dir $(PINNED_PSV) --data-dir $(DATA_DIR) 	    --output $(WALK)
 
 walk-score:
 	@echo "──── Covariance realism: scoring ───────────────────────"
@@ -675,6 +706,7 @@ walk-report: $(EMP_VAL_BIN)
 	    --output $(REPORT) \
 	    --summary $(SUMMARY) \
 	    --od-compare $(CATALOG_OD_COMPARE) \
+	    --od-arcs $(OD_ARCS) \
 	    --sbdb-dir $(CACHE_DIR)/sbdb \
 	    --dropped $(NO_REFERENCE_DROPPED) \
 	    --predict-agg $(WALK_AGG)
@@ -725,7 +757,7 @@ synth: $(RUST_BIN) | fixtures
 	@$(DYLD) $(RUST_BIN) synthesize --out-root $(SYNTH_ROOT) \
 	    --noise $(SYNTH_LAWS) --nu $(SYNTH_NU) --seed $(SYNTH_SEED) \
 	    --fiducial-sigma-arcsec $(SYNTH_FIDUCIAL) \
-	    --fixtures-dir $(FIXTURES_PSV) --debias-dir $(DATA_DIR) --data-dir $(DATA_DIR)
+	    --fixtures-dir $(PINNED_PSV) --debias-dir $(DATA_DIR) --data-dir $(DATA_DIR)
 
 synth-walk: $(RUST_BIN)
 	@echo "──── Covariance realism: synthetic walk [$(SYNTH_LANE)] ($(WALK_PROFILE)) ───"
@@ -745,7 +777,7 @@ synth-score:
 	    --predictions $(SYNTH_PREDICTIONS) --windows $(SYNTH_WINDOWS) \
 	    --out-scored $(SYNTH_SCORED) --out-agg $(SYNTH_AGG)
 
-$(RUST_OD): $(RUST_BIN) | fixtures check-data-dir
+$(RUST_OD): $(RUST_BIN) | fixtures od-fixtures check-data-dir
 	@echo "──── Rust channel: orbit determination ─────────────────"
 	@$(DYLD) $(RUST_BIN) od $(ONLY_FLAG) --tier "$$TIERS" \
 	    --data-dir $(DATA_DIR) --cache-dir $(CACHE_DIR) \
@@ -809,6 +841,16 @@ LIST_ONLY_FLAG := $(if $(OBJECTS),--only "$$OBJECTS",)
 OBJECTS_JSON := $(RESULTS_DIR)/objects.json
 
 list-objects: $(OBJECTS_JSON)
+
+# The mint's MPC pull reads this: slug, name, MPC designation, radar (0|1) per catalog object, tab
+# separated. Prep writes it from the same catalog and the same OBJECTS filter as the matrix.
+DESIGNATIONS_TSV := $(RESULTS_DIR)/designations.tsv
+list-designations: $(EMP_VAL_BIN)
+	@mkdir -p $(RESULTS_DIR)
+	@$(EMP_VAL_BIN) list-objects $(LIST_ONLY_FLAG) --format designations > $(DESIGNATIONS_TSV)
+	@test -s $(DESIGNATIONS_TSV) || { echo "ERROR: $(DESIGNATIONS_TSV) is empty." >&2; exit 1; }
+
+.PHONY: list-designations
 
 $(OBJECTS_JSON): $(EMP_VAL_BIN)
 	@mkdir -p $(RESULTS_DIR)
@@ -890,7 +932,7 @@ schedule-reference: $(OBJECTS_JSON) list-reference-rows
 # keep in sync. A leg always writes validation_rust_propeph.json (with its
 # .dropped.json) and validation_rust_od.json, empty lists when it has nothing of
 # that kind, so the assemble step finds the same files in every leg.
-shard-reference: $(RUST_BIN) $(EMP_VAL_BIN) | fixtures check-data-dir
+shard-reference: $(RUST_BIN) $(EMP_VAL_BIN) | fixtures od-fixtures check-data-dir
 	@test -n "$(LEG)" || { echo "ERROR: shard-reference needs LEG=<leg id> (see $(REFERENCE_SCHEDULE))."; exit 1; }
 	@mkdir -p $(SHARD_DIR)/$(LEG)
 	@python3 $(ROOT)/scripts/reference-legs.py select --candidates $(REFERENCE_CANDIDATES) \
@@ -964,31 +1006,20 @@ assemble-final:
 
 .PHONY: list-objects shard-reference assemble-reference assemble-final lint-workflows
 
-# Mint a validation inputs snapshot LOCALLY into a scratch tree, no upload:
-# the one online path (.github/workflows/mint-inputs.yml) by hand, minus the
-# bucket, the pin, and the provenance CI records. Query-only: the harness
-# `plan` subcommand runs against an EMPTY cache dir, so every SBDB and Horizons
-# response (vectors, observer ephemerides, Sun states) is fetched LIVE and
-# written in the engine's own disk-cache format under MINT_DIR/tree/{horizons,
-# sbdb} — it fetches, it does not propagate. The pinned PSVs are attached from
-# the fixtures tree; scripts/inputs.py writes the manifest and prints the
-# summary. OBJECTS= mints a partial tree, named as such in its manifest.
-# Developers mint locally; `make fixtures` fetches the pinned snapshot instead.
-# This reaches JPL and the MPC — run it deliberately.
+# The LOCAL mint, for development: the manual `mint-inputs` workflow's pull and conversion (the
+# one shared file, scripts/mint_steps.sh) written to a local folder, never uploaded.
+#   make mint-inputs [OBJECTS="Eros,Apophis"] [MINT_DIR=/path/to/new/folder]
+# MINT_DIR must not exist or must be empty; a subset OBJECTS makes a partial tree, named so in its
+# manifest, which says `workflow_run: local`. It reaches JPL and the MPC from this machine: run it
+# deliberately. This target has no upload, pin or bucket call and scripts/mint_local.sh has none
+# (scripts/tests/test_mint_local_never_uploads.py fails if either gains one). A snapshot of record
+# comes ONLY from the manually dispatched `mint-inputs` workflow (workflow_dispatch, nothing else),
+# which records its run in the manifest; `make fixtures` fetches the pinned snapshot instead.
+# scripts/tests/test_mint_manual_only.py fails if a workflow trigger, another target or another
+# script gives a second way to write a snapshot.
 MINT_DIR ?= $(ROOT)/mint
-mint-inputs: $(EMP_VAL_BIN) | fixtures
-	@echo "──── Mint (local, query-only): plan fetches JPL/MPC into $(MINT_DIR)/tree ──"
-	@rm -rf $(MINT_DIR)
-	@mkdir -p $(MINT_DIR)/tree
-	@$(DYLD) $(EMP_VAL_BIN) plan $(ONLY_FLAG) --tiers "$$TIERS" \
-	    --cache-dir $(MINT_DIR)/tree --output $(MINT_DIR)/plan-from-scratch.json
-	@mkdir -p $(MINT_DIR)/tree/psv $(MINT_DIR)/tree/psv-radar
-	@cp $(FIXTURES_PSV)/*.psv $(MINT_DIR)/tree/psv/
-	@cp $(FIXTURES_PSV_RADAR)/*.psv $(MINT_DIR)/tree/psv-radar/
-	@printf '%s' '{"catalog_commit":"local","distribution_version":"local","workflow_run":"local","endpoints":["https://ssd-api.jpl.nasa.gov/sbdb.api","https://ssd.jpl.nasa.gov/api/horizons.api"],"psv_source":"local:fixtures","curation":{"psv":"set of record, unchanged"}}' > $(MINT_DIR)/provenance.json
-	@python3 $(ROOT)/scripts/inputs.py manifest --tree $(MINT_DIR)/tree --provenance $(MINT_DIR)/provenance.json $(if $(OBJECTS),--partial,)
-	@python3 $(ROOT)/scripts/inputs.py summary --tree $(MINT_DIR)/tree
-	@echo "Local mint complete in $(MINT_DIR)/tree (no upload)."
+mint-inputs: $(EMP_VAL_BIN)
+	@bash $(ROOT)/scripts/mint_local.sh "$(MINT_DIR)" "$$OBJECTS"
 
 .PHONY: mint-inputs
 
@@ -1191,7 +1222,7 @@ refresh-costs:
 	@python3 $(ROOT)/scripts/schedule.py refresh-costs --from "$(FROM)" \
 	    --run-id "$(RUN_ID)" --engine-pin "$(ENGINE_PIN)" --out $(COSTS)
 
-run-python: check-engine-lib $(call channel_plan,python) check-plan fixtures check-data-dir
+run-python: check-engine-lib $(call channel_plan,python) check-plan fixtures od-fixtures check-data-dir
 	@echo "──── Python channel: replay plan ───────────────────────"
 	@$(WHEEL_PY) $(EMPYREAN_RUNNERS)/python/run.py \
 	    --input $(call channel_plan,python) --context $(PLAN) --output $(PYTHON) \
@@ -1199,7 +1230,7 @@ run-python: check-engine-lib $(call channel_plan,python) check-plan fixtures che
 	    --fixtures-dir $(FIXTURES_PSV) \
 	    --data-dir $(DATA_DIR)
 
-run-c: check-engine-lib $(call channel_plan,c) $(C_BIN) check-plan fixtures check-data-dir
+run-c: check-engine-lib $(call channel_plan,c) $(C_BIN) check-plan fixtures od-fixtures check-data-dir
 	@echo "──── C channel: replay plan (prop / eph / OD) ──────────"
 	@$(WHEEL_PY) $(EMPYREAN_RUNNERS)/c/drive.py \
 	    --input $(call channel_plan,c) --context $(PLAN) $(call channel_reps,c) \
@@ -1207,7 +1238,7 @@ run-c: check-engine-lib $(call channel_plan,c) $(C_BIN) check-plan fixtures chec
 	    --fixtures-dir $(FIXTURES_PSV) \
 	    --data-dir $(DATA_DIR)
 
-run-cli: check-engine-lib $(call channel_plan,cli) $(CLI_BIN) check-plan fixtures check-data-dir
+run-cli: check-engine-lib $(call channel_plan,cli) $(CLI_BIN) check-plan fixtures od-fixtures check-data-dir
 	@echo "──── CLI channel: fork-exec one binary per plan row ────"
 	@$(DYLD) $(WHEEL_PY) $(EMPYREAN_RUNNERS)/cli/drive.py \
 	    --input $(call channel_plan,cli) --context $(PLAN) $(call channel_reps,cli) \
@@ -1234,7 +1265,7 @@ run-assist: $(PLAN) check-plan $(ASSIST_PY) check-data-dir
 # folder of the third-party tool set; it refuses to start without any of them.
 FINDORB_DATA_DIR ?= $(DATA_DIR)/third-party/findorb
 
-run-findorb: $(ASSIST_PY) check-plan fixtures check-data-dir
+run-findorb: $(ASSIST_PY) check-plan fixtures od-fixtures check-data-dir
 	@test -f "$(HOME)/.find_orb/cospar.txt" || { \
 	    echo "──── Installing find_orb config directory (cached build) ───"; \
 	    cd $(EMP_VAL_RUNNERS)/findorb && ./setup.sh --config-only; }
@@ -1265,7 +1296,10 @@ run-findorb: $(ASSIST_PY) check-plan fixtures check-data-dir
 # from a different code base. Setup builds oorb from source at the commit
 # setup.sh pins; every file oorb reads, the BC430 asteroid files included,
 # comes from the oorb/ folder of the third-party tool set at run time.
+# The runner calls the PATCHED pyoorb module in process, under the venv setup.sh builds beside the
+# CLI (the CLI is the reference of the agreement test only).
 OORB_BIN := $(EMP_VAL_RUNNERS)/oorb/install/bin/oorb
+OORB_PY := $(EMP_VAL_RUNNERS)/oorb/install/venv/bin/python
 OORB_DATA_DIR ?= $(DATA_DIR)/third-party/oorb
 
 setup-oorb: $(OORB_BIN)
@@ -1277,13 +1311,13 @@ run-oorb: $(OORB_OUT)
 # find_orb's RUN-time rule (OpenOrb's BUILD stays optional): a missing binary
 # at RUN time is a failure. The `echo '[]'` fallback made a leg that compared nothing
 # indistinguishable from a leg that compared everything and agreed.
-$(OORB_OUT): $(PLAN) $(TOOL_INPUTS) $(ASSIST_PY) | check-plan fixtures check-data-dir
-	@test -x "$(OORB_BIN)" || { \
-	    echo "ERROR: OpenOrb binary not built: $(OORB_BIN)"; \
+$(OORB_OUT): $(PLAN) $(TOOL_INPUTS) | check-plan fixtures od-fixtures check-data-dir
+	@test -x "$(OORB_PY)" || { \
+	    echo "ERROR: the patched pyoorb venv is not built: $(OORB_PY)"; \
 	    echo "       Build it with: make setup-oorb"; \
 	    exit 1; }
 	@echo "──── OpenOrb: external prop + ephemeris reference ──────"
-	@$(ASSIST_PY) $(EMP_VAL_RUNNERS)/oorb/run_oorb.py \
+	@$(OORB_PY) $(EMP_VAL_RUNNERS)/oorb/run_oorb.py \
 	    --input $(PLAN) --tool-inputs $(TOOL_INPUTS) --output $(OORB_OUT) \
 	    --prefix $(EMP_VAL_RUNNERS)/oorb/install --data-dir $(OORB_DATA_DIR) \
 	    --fixtures-dir $(FIXTURES_PSV)
@@ -1301,7 +1335,7 @@ run-orbfit: $(ORBFIT_OUT)
 # EXT_LEG runs one object leg of the external schedule; its "every object
 # failed" verdict is then taken over the merged legs (channel-chunks.py
 # concat-external), so a leg whose few objects all fail does not hide the rest.
-$(ORBFIT_OUT): $(PLAN) $(TOOL_INPUTS) | check-plan fixtures check-data-dir
+$(ORBFIT_OUT): $(PLAN) $(TOOL_INPUTS) | check-plan fixtures od-fixtures check-data-dir
 	@echo "──── OrbFit: external OD reference (neofit2.x via docker) ──"
 	@set --; \
 	if [ -n "$(EXT_LEG)" ]; then \
@@ -1326,7 +1360,7 @@ endif
 # that carry one in their own validate-core process with --n-timing-runs 1, the
 # rest as usual, and joins the two outputs: validate-core has no per-row
 # repetition input, and none is needed.
-$(CORE_OUT): $(call channel_plan,core) $(CORE_BIN) | check-plan fixtures check-data-dir
+$(CORE_OUT): $(call channel_plan,core) $(CORE_BIN) | check-plan fixtures od-fixtures check-data-dir
 	@echo "──── Core channel: replay plan via empyrean-core ───────"
 	@if [ -n "$(LEG)" ] && [ "$$(python3 -c "import json;print(len(json.load(open('$(RESULTS_DIR)/validation_plan.leg-core.reps.json'))))")" != "0" ]; then \
 	    python3 $(ROOT)/scripts/channel-chunks.py partition --input $(call channel_plan,core) \
@@ -1369,7 +1403,7 @@ run-kete: $(KETE_OUT)
 # EXT_LEG runs one object leg of the external schedule (`--only` its objects).
 # No kete row reads another object's rows, so the merged legs are the rows one
 # unchunked run writes.
-$(KETE_OUT): $(PLAN) $(TOOL_INPUTS) $(KETE_PY) | check-plan fixtures check-data-dir
+$(KETE_OUT): $(PLAN) $(TOOL_INPUTS) $(KETE_PY) | check-plan fixtures od-fixtures check-data-dir
 	@echo "──── Kete: external all-test-types reference ──────────"
 	@set --; \
 	if [ -n "$(EXT_LEG)" ]; then \
@@ -1378,7 +1412,7 @@ $(KETE_OUT): $(PLAN) $(TOOL_INPUTS) $(KETE_PY) | check-plan fixtures check-data-
 	    if [ -n "$$only" ]; then echo "  leg $(EXT_LEG): $$only"; set -- --only "$$only"; fi; \
 	fi; \
 	$(KETE_PY) $(EMP_VAL_RUNNERS)/kete/run_kete.py \
-	    --input $(PLAN) --tool-inputs $(TOOL_INPUTS) --output $(KETE_OUT) \
+	    --input $(PLAN) --output $(KETE_OUT) \
 	    --fixtures-dir $(FIXTURES_PSV) --data-dir $(KETE_DATA_DIR) "$$@"
 
 # ── GRSS external comparison — propagation + ephemeris + OD ──
@@ -1420,11 +1454,11 @@ ifeq ($(PLAN_PREBUILT),1)
 $(OBS_TIMES): $(PLAN)
 	@test -f $@ || { echo "ERROR: $@ is missing: assemble prepares it beside the plan (a prebuilt plan artifact must stage it too)."; exit 1; }
 else
-$(OBS_TIMES): $(EMP_VAL_BIN) | fixtures
+$(OBS_TIMES): $(EMP_VAL_BIN) | fixtures od-fixtures
 	@$(EMP_VAL_BIN) obs-times --fixtures-dir $(FIXTURES_PSV) --fixtures-dir $(FIXTURES_PSV_RADAR) --output $(OBS_TIMES)
 endif
 
-$(GRSS_OUT): $(PLAN) $(TOOL_INPUTS) $(OBS_TIMES) | check-plan fixtures check-data-dir
+$(GRSS_OUT): $(PLAN) $(TOOL_INPUTS) $(OBS_TIMES) | check-plan fixtures od-fixtures check-data-dir
 	@test -x "$(GRSS_PY)" || { \
 	    echo "ERROR: grss venv not built: $(GRSS_PY)"; \
 	    echo "       Build it with: make setup-grss"; \
@@ -1507,7 +1541,7 @@ run-layup: $(LAYUP_OUT)
 # asked for layup and a missing venv is a failure. The `echo '[]'` fallback
 # reported a comparator that never executed as a successful empty comparison.
 # Opt out with WITH_LAYUP= rather than by silently producing nothing.
-$(LAYUP_OUT): | fixtures check-data-dir
+$(LAYUP_OUT): | fixtures od-fixtures check-data-dir
 	@test -x "$(LAYUP_PY)" || { \
 	    echo "ERROR: layup venv not built: $(LAYUP_PY)"; \
 	    echo "       Build it with: make setup-layup, or opt out with WITH_LAYUP="; \
@@ -1546,7 +1580,7 @@ $(ADAM_CORE_PY):
 	@cd $(EMP_VAL_RUNNERS)/adam-core && ./setup.sh
 
 run-adam-core: $(ADAM_CORE_OUT)
-$(ADAM_CORE_OUT): $(PLAN) $(TOOL_INPUTS) | check-plan fixtures check-data-dir
+$(ADAM_CORE_OUT): $(PLAN) $(TOOL_INPUTS) | check-plan fixtures od-fixtures check-data-dir
 	@test -x "$(ADAM_CORE_PY)" || { \
 	    echo "ERROR: adam-core venv not built: $(ADAM_CORE_PY)"; \
 	    echo "       Build it with: make setup-adam-core, or opt out with WITH_ADAM_CORE="; \
@@ -1589,7 +1623,7 @@ $(ADAM_CORE_RUST_BIN): $(ADAM_CORE_RUST_DIR)/Cargo.toml $(ADAM_CORE_RUST_DIR)/Ca
 	@cd $(ADAM_CORE_RUST_DIR) && CARGO_TARGET_DIR="$(ADAM_CORE_RUST_BUILD)" ./setup.sh
 
 run-adam-core-rust: $(ADAM_CORE_RUST_OUT)
-$(ADAM_CORE_RUST_OUT): $(PLAN) $(TOOL_INPUTS) | check-plan fixtures check-data-dir
+$(ADAM_CORE_RUST_OUT): $(PLAN) $(TOOL_INPUTS) | check-plan fixtures od-fixtures check-data-dir
 	@test -x "$(ADAM_CORE_RUST_BIN)" || { \
 	    echo "ERROR: adam-core-rust not built: $(ADAM_CORE_RUST_BIN)"; \
 	    echo "       Build it with: make setup-adam-core-rust, or opt out with WITH_ADAM_CORE_RUST="; \
@@ -1631,7 +1665,7 @@ ORBFIT_PY ?= python3
 # which are passed here.)
 test-runner: check-data-dir
 	@test -n "$(TOOL)" || { echo "ERROR: TOOL=<tool> names the runner suite"; exit 1; }
-	@py="$(if $(filter kete,$(TOOL)),$(KETE_PY),$(if $(filter jorbit,$(TOOL)),$(JORBIT_PY),$(if $(filter grss,$(TOOL)),$(GRSS_PY),$(if $(filter layup,$(TOOL)),$(LAYUP_PY),$(if $(filter adam-core,$(TOOL)),$(ADAM_CORE_PY),$(if $(filter orbfit,$(TOOL)),$(ORBFIT_PY),$(ASSIST_PY)))))))"; \
+	@py="$(if $(filter kete,$(TOOL)),$(KETE_PY),$(if $(filter jorbit,$(TOOL)),$(JORBIT_PY),$(if $(filter grss,$(TOOL)),$(GRSS_PY),$(if $(filter layup,$(TOOL)),$(LAYUP_PY),$(if $(filter adam-core,$(TOOL)),$(ADAM_CORE_PY),$(if $(filter orbfit,$(TOOL)),$(ORBFIT_PY),$(if $(filter oorb,$(TOOL)),$(OORB_PY),$(ASSIST_PY))))))))"; \
 	command -v "$$py" >/dev/null 2>&1 || { echo "ERROR: the $(TOOL) interpreter $$py is not built: make setup-$(TOOL)"; exit 1; }; \
 	$(ENSURE_TEST_DEPS) "$$py" || exit 1; \
 	out=$$(KETE_DATA_DIR=$(KETE_DATA_DIR) JORBIT_DATA_DIR=$(JORBIT_DATA_DIR) GRSS_DATA_DIR="$(GRSS_DATA_DIR)" ADAM_CORE_DATA_DIR="$(ADAM_CORE_DATA_DIR)" OORB_DATA_DIR="$(OORB_DATA_DIR)" FIXTURES_PSV="$(FIXTURES_PSV)" $$py -m pytest -q -rfEs $(EMP_VAL_RUNNERS)/$(TOOL)/tests 2>&1); rc=$$?; if [ $$rc -eq 0 ]; then echo "$$out" | tail -15; else echo "$$out"; fi; \
@@ -1709,6 +1743,7 @@ report: $(RUST) $(PYTHON) $(C_OUT) $(CLI_OUT) $(if $(WITH_CORE),$(CORE_MERGED),$
 	    --summary $(SUMMARY) \
 	    --sbdb-dir $(CACHE_DIR)/sbdb \
 	    --od-compare $(CATALOG_OD_COMPARE) \
+	    --od-arcs $(OD_ARCS) \
 	    --dropped $(NO_REFERENCE_DROPPED) \
 	    $(if $(wildcard $(WALK_AGG)),--predict-agg $(WALK_AGG),)
 	@echo
@@ -1780,6 +1815,7 @@ reduce: build-empyrean-validation check-data-dir
 	    --summary $(SUMMARY) \
 	    --sbdb-dir $(CACHE_DIR)/sbdb \
 	    --od-compare $(CATALOG_OD_COMPARE) \
+	    --od-arcs $(OD_ARCS) \
 	    --dropped $(NO_REFERENCE_DROPPED) \
 	    $(if $(wildcard $(WALK_AGG)),--predict-agg $(WALK_AGG),) \
 	    $(if $(ARCHIVE_TIMESTAMP),--archive-timestamp $(ARCHIVE_TIMESTAMP),) \

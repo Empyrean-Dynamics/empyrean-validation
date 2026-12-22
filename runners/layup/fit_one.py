@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from pathlib import Path
 
 
@@ -40,6 +41,11 @@ def main() -> int:
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--guess", type=Path, default=None,
                    help="State-only BCART_EQ initial guess (layup's -g), same primary id.")
+    p.add_argument("--time-out", type=Path, default=None,
+                   help="Timing protocol: time the one `orbitfit` call and write its wall time (ms) "
+                        "here, a failed fit included. This process is fresh for the object, so there "
+                        "is no warm-up: the JIT of the first call is inside the time, as find_orb's "
+                        "process start is. The process start, the imports and the input read are not.")
     args = p.parse_args()
 
     from layup.orbitfit import (
@@ -76,18 +82,28 @@ def main() -> int:
             if formats != {"BCART_EQ"}:
                 print(f"guess must be BCART_EQ, got {sorted(formats)}", file=sys.stderr)
                 return 4
-        fit = orbitfit(
-            data,
-            cache_dir=args.ar,
-            initial_guess=initial_guess,
-            num_workers=1,
-            primary_id_column_name=args.primary_id,
-            debias=True,
-            weight_data="supplied",
-            iod="auto",
-            engine="cartesian",
-            fit_nongrav="auto",
-        )
+        def run():
+            return orbitfit(
+                data,
+                cache_dir=args.ar,
+                initial_guess=initial_guess,
+                num_workers=1,
+                primary_id_column_name=args.primary_id,
+                debias=True,
+                weight_data="supplied",
+                iod="auto",
+                engine="cartesian",
+                fit_nongrav="auto",
+            )
+
+        if args.time_out is None:
+            fit = run()
+        else:
+            t0 = time.perf_counter()
+            try:
+                fit = run()
+            finally:
+                args.time_out.write_text(repr((time.perf_counter() - t0) * 1000.0))
         write_csv(fit, str(args.out))
         n += len(fit)
     if n == 0:

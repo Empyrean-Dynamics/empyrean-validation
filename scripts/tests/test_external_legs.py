@@ -432,7 +432,7 @@ def test_make_run_kete_replays_only_its_legs_objects(sc, world, leg):
     stub.write_text(ARGV_STUB.format(py=sys.executable))
     stub.chmod(0o755)
     r = subprocess.run(
-        ["make", "-o", "fixtures", "run-kete", "PLAN_PREBUILT=1", f"EXT_LEG={leg}", f"RESULTS_DIR={results}",
+        ["make", "-o", "fixtures", "-o", "od-fixtures", "run-kete", "PLAN_PREBUILT=1", f"EXT_LEG={leg}", f"RESULTS_DIR={results}",
          f"EXTERNAL_SCHEDULE={sp}", f"KETE_PY={stub}"],
         cwd=ROOT,
         capture_output=True,
@@ -471,7 +471,7 @@ def test_make_run_adam_core_replays_only_its_legs_objects_under_the_cap(sc, worl
     stub.write_text(ARGV_STUB.format(py=sys.executable))
     stub.chmod(0o755)
     r = subprocess.run(
-        ["make", "-o", "fixtures", f"run-{tool}", "PLAN_PREBUILT=1", f"EXT_LEG={leg}", f"RESULTS_DIR={results}",
+        ["make", "-o", "fixtures", "-o", "od-fixtures", f"run-{tool}", "PLAN_PREBUILT=1", f"EXT_LEG={leg}", f"RESULTS_DIR={results}",
          f"EXTERNAL_SCHEDULE={sp}", f"{runner_var}={stub}", "ADAM_CORE_TIMEOUT_MIN=7"],
         cwd=ROOT,
         capture_output=True,

@@ -87,7 +87,7 @@ and (2) **crash isolation** — layup fits via ``concurrent.futures`` +
 ``np.sort`` type error, or a missing-obscode / satellite-``sys`` ingest error)
 aborts the whole batch; separate subprocesses contain the failure to that one
 object. The cost is the repeated cold start, so ``layup_time_ms`` here is
-cold-subprocess wall clock (dominated by startup), not a fit-kernel benchmark.
+the wall clock of `orbitfit` inside the fit driver (the process start, the imports and the input read are outside the timer; the process is fresh for the object, so there is no warm-up and the first call's JIT is inside the timer, like find_orb's).
 
 Radar OD (``fixtures/psv-radar/``) is out of scope for this first integration —
 this runner does optical OD only, matching the ``orbit_determination`` rows.
@@ -159,6 +159,7 @@ def unsupported_reason(obj_name: str) -> str | None:
 # layup's own documented best-practice settings, recorded on every row. fit_one.py
 # makes the call; each value cites where layup 1.1.0 documents it.
 LAYUP_SETTINGS = {
+    "timer": "orbitfit in a fresh process per object, no warm-up: JIT and start-up of the call are inside the timer, like find_orb",
     "interface": "layup 1.1.0 Python API, layup.orbitfit.orbitfit, one process per object (fit_one.py); "
     "the CLI cannot set weight_data='supplied' or fit_nongrav",
     "weight_data": "supplied: each observation's rmsRA/rmsDec used directly (layup orbitfit docstring: "
@@ -336,6 +337,16 @@ def run_bounded(cmd: list[str], timeout_s: float, cwd: Path, env: dict[str, str]
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
+class FailureReason(str):
+    """A failed fit's reason, carrying the time the attempt cost (`time_ms`, None when the driver
+    died before the fit): a failed attempt is timed like a converged one."""
+
+    def __new__(cls, reason: str, time_ms: float | None):
+        obj = super().__new__(cls, reason)
+        obj.time_ms = time_ms
+        return obj
+
+
 def _fit_one(
     psv_path: Path,
     obj_token: str,
@@ -350,27 +361,34 @@ def _fit_one(
         if prepared is None:
             return None, "PSV fixture could not be parsed"
         out_csv = work / "layup_orbit.csv"
+        time_out = work / "layup_fit_ms.txt"
         cmd = [
             sys.executable, str(FIT_ONE), str(prepared),
             "--ar", ar_data_path, "--primary-id", _PRIMARY_ID, "--out", str(out_csv),
+            "--time-out", str(time_out),
         ]
-        t0 = time.perf_counter()
         try:
             proc = run_bounded(cmd, timeout_s, work, layup_env(ar_data_path))
         except subprocess.TimeoutExpired:
             print(f"  {obj_token}: TIMEOUT after {timeout_s:.0f}s", file=sys.stderr)
-            return None, f"timed out after {timeout_s:.0f}s"
-        ms = (time.perf_counter() - t0) * 1000.0
+            # A timed-out attempt cost the whole cap, and is timed.
+            return None, FailureReason(f"timed out after {timeout_s:.0f}s", timeout_s * 1000.0)
+        # The timer is the driver's own, around the one `orbitfit` call (a fresh process per object, no warm-up):
+        # no process start, no imports, no input read. A fit that raised is timed too. A driver that
+        # died before the fit has no time, and the reason says so.
+        ms = float(time_out.read_text()) if time_out.is_file() else None
         if proc.returncode != 0:
             tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
             reason = f"orbitfit exit {proc.returncode}: {' | '.join(tail)}"[:400]
             print(f"  {obj_token}: {reason}", file=sys.stderr)
-            return None, reason
+            return None, FailureReason(reason, ms)
+        if ms is None:
+            return None, FailureReason("the fit driver wrote no fit time", None)
 
         row = _read_orbitfit_csv(out_csv)
         if row is None:
             print(f"  {obj_token}: no fitted orbit in output", file=sys.stderr)
-            return None, "orbitfit wrote no fitted orbit"
+            return None, FailureReason("orbitfit wrote no fitted orbit", ms)
 
     return _payload_from_row(row, ms, sigma_report), None
 
@@ -707,6 +725,8 @@ def main() -> int:
             # A named failed row, never a dropped object.
             record["layup_converged"] = False
             record["layup_error"] = failure
+            if getattr(failure, "time_ms", None) is not None:
+                record["layup_time_ms"] = failure.time_ms
             records.append(record)
             continue
         record.update(payload)

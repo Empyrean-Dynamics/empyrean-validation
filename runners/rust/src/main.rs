@@ -213,12 +213,10 @@ struct RunArgs {
     /// Force model tiers to evaluate.
     #[arg(long, value_delimiter = ',', default_values_t = ["standard".to_string()])]
     tiers: Vec<String>,
-    /// Number of timing runs per propagation.
-    #[arg(long, default_value_t = 3)]
+    /// Timed calls per row. The timing protocol times every call once, so any other value is
+    /// refused.
+    #[arg(long, default_value_t = 1)]
     n_timing_runs: usize,
-    /// Worker thread count (0 = rayon default).
-    #[arg(long)]
-    threads: Option<usize>,
     /// Empyrean data directory; defaults to ~/.empyrean/data/.
     #[arg(long)]
     data_dir: Option<PathBuf>,
@@ -346,6 +344,11 @@ fn synthesize_cmd(args: SynthesizeArgs) -> Result<(), Box<dyn std::error::Error>
     }
     eprintln!("Loading empyrean context...");
     let ctx = Context::from_data_dir(args.data_dir.as_deref())?;
+    let floor = empyrean_validation::jpl_arc::obs_floor_day(args.data_dir.as_deref())?;
+    eprintln!(
+        "synthesize: observation floor {} (from {})",
+        floor.day, floor.kernel
+    );
     std::fs::create_dir_all(&args.out_root)?;
     synth::run(
         &ctx,
@@ -359,6 +362,7 @@ fn synthesize_cmd(args: SynthesizeArgs) -> Result<(), Box<dyn std::error::Error>
             tier_name: args.tier,
             only: args.only,
             debias_dir: args.debias_dir,
+            obs_floor: floor.day,
         },
     )?;
     Ok(())
@@ -470,6 +474,11 @@ fn walk_cmd(args: WalkArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     eprintln!("Loading empyrean context...");
     let ctx = Context::from_data_dir(args.data_dir.as_deref())?;
+    let floor = empyrean_validation::jpl_arc::obs_floor_day(args.data_dir.as_deref())?;
+    eprintln!(
+        "walk: observation floor {} (from {})",
+        floor.day, floor.kernel
+    );
     let modes = args
         .uncertainty_modes
         .iter()
@@ -484,6 +493,7 @@ fn walk_cmd(args: WalkArgs) -> Result<(), Box<dyn std::error::Error>> {
         arms,
         only: args.only.clone(),
         fixtures_dir: args.fixtures_dir.clone(),
+        obs_floor: floor.day,
         tier,
         modes,
         mc_samples: args.mc_samples,
@@ -803,7 +813,6 @@ fn run(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
         &config,
         &horizons_cache_dir,
         &sbdb_cache_dir,
-        args.threads,
     )?;
 
     if let Some(parent) = args.output.parent() {

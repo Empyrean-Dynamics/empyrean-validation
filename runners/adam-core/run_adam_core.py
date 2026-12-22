@@ -42,6 +42,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "toolinputs"))
 import adam_core_common as C  # noqa: E402
 import tool_inputs  # noqa: E402
+import warm_up  # noqa: E402
 
 
 TOOL = "adam-core"
@@ -62,8 +63,12 @@ def propagation(row: dict, prop) -> dict:
     orbit, nongrav_reason = C.plan_orbit(row)
     if nongrav_reason:
         out["adam_core_unsupported"] = nongrav_reason  # e.g. "nongrav dt"
+    # The timer holds `propagate_orbits` alone: the epoch is built before it, and the process's
+    # first propagation runs once untimed (one warm-up per process and kind, never per object).
+    times = Timestamp.from_mjd([row["t_mjd_tdb"]], scale="tdb")
+    warm_up.once("propagation", lambda: prop.propagate_orbits(orbit, times))
     t0 = time.perf_counter()
-    result = prop.propagate_orbits(orbit, Timestamp.from_mjd([row["t_mjd_tdb"]], scale="tdb"))
+    result = prop.propagate_orbits(orbit, times)
     out["adam_core_time_ms"] = (time.perf_counter() - t0) * 1000.0
     c = result.coordinates
     pos = [float(c.x[0].as_py()), float(c.y[0].as_py()), float(c.z[0].as_py())]
@@ -102,6 +107,9 @@ def ephemeris(row: dict, prop, resolvable) -> dict:
     orbit = C.prepared_ecliptic_orbit(row, orbit)
     times = Timestamp.from_mjd([row["t_mjd_tdb"]], scale="tdb")
     observers = Observers.from_code(code, times)
+    # The timer holds `generate_ephemeris` alone; the process's first ephemeris call runs once
+    # untimed (one warm-up per process and kind, never per object).
+    warm_up.once("ephemeris", lambda: prop.generate_ephemeris(orbit, observers))
     t0 = time.perf_counter()
     eph = prop.generate_ephemeris(orbit, observers)
     out["adam_core_time_ms"] = (time.perf_counter() - t0) * 1000.0

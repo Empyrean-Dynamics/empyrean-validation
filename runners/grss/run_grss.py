@@ -426,7 +426,6 @@ OD_GR_LAW = {
     "n": 5.093,
     "k": 4.6142,
 }
-ESTIMABLE = ("A1", "A2", "A3")
 
 # `grss_error_kind` of an orbit-determination fit that has no result, one per way it can fail.
 KIND_NO_START = "no_start"  # the harness drew no start for the object (or one that is JPL's orbit)
@@ -435,6 +434,16 @@ KIND_CRASHED = "crashed"  # the fit process died on a signal or exited without a
 KIND_TIMEOUT = "timeout"  # the fit process ran past GRSS_FIT_TIMEOUT_S
 KIND_EXCEPTION = "exception"  # the fit raised
 KIND_NOT_CONVERGED = "not_converged"  # the LSQ ended without converging (last iterate written)
+
+
+class FitRaised(Exception):
+    """A fit that raised, with the wall time the attempt cost. The worker carries the time to the
+    parent and the row keeps it: a failed attempt is timed like a converged one."""
+
+    def __init__(self, error: Exception, time_ms: float):
+        super().__init__(str(error))
+        self.error = error
+        self.time_ms = time_ms
 
 
 def _failure(msg: str, kind: str, **extra) -> dict:
@@ -479,12 +488,6 @@ def _od_nongrav_dict() -> dict:
     zero. The terms the fit is told to estimate are free parameters of the state vector
     (:func:`_od_x_init`), so no JPL value is held fixed."""
     return {"a1": 0.0, "a2": 0.0, "a3": 0.0, **OD_GR_LAW}
-
-
-def _od_terms_to_estimate(terms: list[str]) -> list[str]:
-    """The lower-case GRSS keys of the A terms JPL estimated, in order. GRSS estimates A1-A3
-    only: DT, AMRAT and RHO are not terms it can estimate."""
-    return [t.lower() for t in ESTIMABLE if t in terms]
 
 
 def _nongrav_params(libgrss, row: dict):
@@ -807,34 +810,53 @@ def build_obs_df(
 # ── per-axis replay ─────────────────────────────────────────
 
 
+def _warm_up_once(ctx, key, call) -> None:
+    """Run `call` once, untimed, the first time `key` (a call kind) is seen in this process: the
+    process's warm-up, on its first object (the timing protocol: one warm-up per process and kind,
+    never per object)."""
+    warmed = ctx.setdefault("warmed", set())
+    if key not in warmed:
+        warmed.add(key)
+        call()
+
+
 def propagate_row(ctx, row: dict) -> dict:
     """Replay one `propagation` plan row. Returns the `grss_*` update."""
     libgrss = ctx["libgrss"]
     ic_pos, ic_vel = row.get("ic_pos_au"), row.get("ic_vel_au_d")
     if not ic_pos or not ic_vel:
         return {"grss_error": "plan row carries no ic_pos_au / ic_vel_au_d"}
-    t0 = time.perf_counter()
-    sim, removed = _new_sim(
-        libgrss,
-        str(row["object"]),
-        row["epoch_mjd_tdb"],
-        ctx["de_kernel"],
-        ctx["kernel_path"],
-        ctx["trim"],
-        row,
-    )
-    sim.add_integ_body(
-        libgrss.IntegBody(
-            "target",
+
+    def make():
+        sim, removed = _new_sim(
+            libgrss,
+            str(row["object"]),
             row["epoch_mjd_tdb"],
-            0.0,
-            0.0,
-            list(ic_pos),
-            list(ic_vel),
-            _nongrav_params(libgrss, row),
+            ctx["de_kernel"],
+            ctx["kernel_path"],
+            ctx["trim"],
+            row,
         )
-    )
-    sim.set_integration_parameters(row["t_mjd_tdb"])
+        sim.add_integ_body(
+            libgrss.IntegBody(
+                "target",
+                row["epoch_mjd_tdb"],
+                0.0,
+                0.0,
+                list(ic_pos),
+                list(ic_vel),
+                _nongrav_params(libgrss, row),
+            )
+        )
+        sim.set_integration_parameters(row["t_mjd_tdb"])
+        return sim, removed
+
+    # The timer holds `sim.integrate()` and nothing else: the simulation is built and configured
+    # before it, and the process's first propagation row is warmed up by one untimed integration
+    # (the timing protocol: one warm-up per process and kind, then every call timed once).
+    _warm_up_once(ctx, "propagation", lambda: make()[0].integrate())
+    sim, removed = make()
+    t0 = time.perf_counter()
     sim.integrate()
     ms = (time.perf_counter() - t0) * 1000.0
     state = list(sim.xInteg[:6])
@@ -877,7 +899,22 @@ def ephemeris_row(ctx, row: dict) -> dict:
             )
         }
     lon, lat, rho_site = site
+
+    def make():
+        return _ephemeris_sim(ctx, libgrss, row, ic_pos, ic_vel, lon, lat, rho_site)
+
+    # The timer holds `sim.integrate()` (the integration and its measurement evaluation) and
+    # nothing else; the process's first ephemeris row is warmed up by one untimed run.
+    _warm_up_once(ctx, "ephemeris", lambda: make()[0].integrate())
+    sim, removed = make()
     t0 = time.perf_counter()
+    sim.integrate()
+    ms = (time.perf_counter() - t0) * 1000.0
+    return _ephemeris_result(ctx, row, sim, removed, ms)
+
+
+def _ephemeris_sim(ctx, libgrss, row, ic_pos, ic_vel, lon, lat, rho_site):
+    """The configured, not yet integrated, simulation of one ephemeris row."""
     sim, removed = _new_sim(
         libgrss,
         str(row["object"]),
@@ -920,8 +957,11 @@ def ephemeris_row(ctx, row: dict) -> dict:
         [[399, lon, lat, rho_site]],
     )
     sim.evalMeasurements = True
-    sim.integrate()
-    ms = (time.perf_counter() - t0) * 1000.0
+    return sim, removed
+
+
+def _ephemeris_result(ctx, row, sim, removed, ms):
+    """The `grss_*` update of one integrated ephemeris simulation."""
     if not sim.opticalObs or not sim.lightTimeEval:
         return {"grss_error": "GRSS produced no optical measurement for this epoch"}
     ctx["removed"].update(removed)
@@ -1066,8 +1106,11 @@ def _residual_rms(iteration, key: str) -> tuple[int, float | None]:
 
 
 def fit_object(ctx, obj: str, psv_path: Path, ic_row: dict, t_fit: float) -> dict:
-    """Fit one object's astrometry with GRSS. Returns the `grss_*` update."""
-    t0 = time.perf_counter()
+    """Fit one object's astrometry with GRSS. Returns the `grss_*` update.
+
+    The timer holds the fit (`FitSimulation` construction through `filter_lsq`) and nothing else:
+    the observation table, the start and the force-model setup are before it. A fit that raises is
+    timed too (`FitRaised.time_ms`)."""
     obs_df, n_optical, n_radar, n_bounce, n_unsupported = build_obs_df(
         ctx["grss"], psv_path, ctx["verbose"]
     )
@@ -1084,25 +1127,15 @@ def fit_object(ctx, obj: str, psv_path: Path, ic_row: dict, t_fit: float) -> dic
         )
         print(f"  NOTE: {notes[-1]}", file=sys.stderr)
 
-    terms = ctx.get("od_terms", {}).get(obj)
-    if terms is None:
-        return _failure(
-            "no od_estimate_terms for the object: run with --tool-inputs "
-            "(strip-plan writes the NAMES JPL estimated, beside the plan)",
-            KIND_NO_INPUT,
-        )
-    est = _od_terms_to_estimate(terms)
+    # GRSS is told nothing of JPL's non-gravitational terms, not even their names: no a1/a2/a3
+    # parameter is added to the state, so the fit is its default gravity-only one.
+    est: list[str] = []
     try:
         start_row, start_used = _od_start_row(ctx, obj, ic_row)
     except tool_inputs.OdStartError as e:
         return _failure(str(e), KIND_NO_START)
     seed = _seed_state(ctx, start_row, t_fit)
     x_init = dict(zip(("t", "x", "y", "z", "vx", "vy", "vz"), [t_fit] + seed))
-    # The terms JPL estimated are estimated here too, from zero: free parameters of the state.
-    for key in est:
-        x_init[key] = 0.0
-    if "DT" in terms:
-        notes.append("JPL estimated DT; GRSS has no delay term and does not estimate it")
     # Diagonal a-priori on the seed. GRSS uses `cov_init` only to size the
     # solved parameter set (its LSQ is unconstrained unless `prior_est` /
     # `prior_sig` are set, which they are not here), so this is a shape, not a
@@ -1118,16 +1151,20 @@ def fit_object(ctx, obj: str, psv_path: Path, ic_row: dict, t_fit: float) -> dic
         )
         ctx["removed"].update(remove)
 
-    fs = cls(
-        x_init,
-        obs_df,
-        cov_init=cov_init,
-        n_iter_max=ctx["n_iter_max"],
-        de_kernel=ctx["de_kernel"],
-        nongrav_info=_od_nongrav_dict(),
-    )
-    fs.analytic_partials = ctx["analytic_partials"]
-    fs.filter_lsq(verbose=ctx["verbose"])
+    t0 = time.perf_counter()
+    try:
+        fs = cls(
+            x_init,
+            obs_df,
+            cov_init=cov_init,
+            n_iter_max=ctx["n_iter_max"],
+            de_kernel=ctx["de_kernel"],
+            nongrav_info=_od_nongrav_dict(),
+        )
+        fs.analytic_partials = ctx["analytic_partials"]
+        fs.filter_lsq(verbose=ctx["verbose"])
+    except Exception as e:  # noqa: BLE001 - re-raised with the time the failed attempt cost
+        raise FitRaised(e, (time.perf_counter() - t0) * 1000.0) from e
     ms = (time.perf_counter() - t0) * 1000.0
 
     note = "; ".join(notes) or None
@@ -1304,7 +1341,8 @@ def _run_fit_worker(ctx, cmd: list[str], out: Path) -> dict:
     except subprocess.TimeoutExpired:
         msg = f"GRSS timed out: the fit process ran past {GRSS_FIT_TIMEOUT_S} s"
         print(f"  FAIL: {msg}", file=sys.stderr)
-        return _failure(msg, KIND_TIMEOUT)
+        # The attempt ran the whole cap: that is the time it cost.
+        return _failure(msg, KIND_TIMEOUT, grss_time_ms=GRSS_FIT_TIMEOUT_S * 1000.0)
     rc = proc.returncode
     if rc < 0:
         try:
@@ -1325,7 +1363,10 @@ def _run_fit_worker(ctx, cmd: list[str], out: Path) -> dict:
     ctx["removed"].update(result["removed"])
     if "raised" in result:
         name, message = result["raised"]
-        raise type(name, (Exception,), {})(message)
+        err = type(name, (Exception,), {})(message)
+        if result.get("time_ms") is not None:
+            raise FitRaised(err, float(result["time_ms"])) from None
+        raise err
     update = result["update"]
     if rc != 0:
         note = f"the GRSS fit process {how} after writing its result; the result is used"
@@ -1350,6 +1391,8 @@ def _fit_worker_main(ctx, plan: list[dict], args) -> int:
         result: dict = {
             "update": fit_object(ctx, obj, args.fit_worker_fixture, ic, args.fit_worker_epoch)
         }
+    except FitRaised as e:  # carried to the parent with the time the attempt cost
+        result = {"raised": [type(e.error).__name__, str(e.error)], "time_ms": e.time_ms}
     except Exception as e:  # noqa: BLE001 - carried to the parent, which raises it again
         result = {"raised": [type(e).__name__, str(e)]}
     result["removed"] = sorted(ctx["removed"])
@@ -1429,8 +1472,14 @@ def run_plan_pass(ctx, plan: list[dict], fixtures_dir: Path) -> list[dict]:
                     update = _fit_in_worker(ctx, obj, psv, ic_rows[obj], t_fit)
         except Exception as e:  # noqa: BLE001
             # A row that blew up is a row with a reason, never an omission: an
-            # omitted row is indistinguishable from a passing one downstream.
-            update = _failure(f"{type(e).__name__}: {e}", KIND_EXCEPTION)
+            # omitted row is indistinguishable from a passing one downstream. A fit that raised
+            # carries the time it cost.
+            if isinstance(e, FitRaised):
+                update = _failure(
+                    f"{type(e.error).__name__}: {e.error}", KIND_EXCEPTION, grss_time_ms=e.time_ms
+                )
+            else:
+                update = _failure(f"{type(e).__name__}: {e}", KIND_EXCEPTION)
             print(
                 f"  {row.get('object')} {tt} dt={row.get('dt_days')} FAILED: "
                 f"{type(e).__name__}: {e}",
@@ -1751,9 +1800,9 @@ def main() -> int:
         "--tool-inputs",
         type=Path,
         default=None,
-        help="the tool-inputs sidecar strip-plan writes beside the plan: the NAMES of the "
-        "non-gravitational terms JPL estimated per object (no JPL value), which the fit "
-        "is told to estimate.",
+        help="the tool-inputs sidecar strip-plan writes beside the plan: the start each fit is "
+        "given (an IOD-sized offset of JPL's orbit). No non-gravitational term, not even a name, "
+        "is in it.",
     )
     p.add_argument(
         "--numeric-partials",
@@ -1786,7 +1835,6 @@ def main() -> int:
         return 1
     plan = json.loads(args.input.read_text())
     if args.tool_inputs is not None:
-        tool_inputs.attach_od_terms(plan, args.tool_inputs)
         tool_inputs.attach_od_start(plan, args.tool_inputs)
     if not plan:
         print(
@@ -1837,12 +1885,6 @@ def main() -> int:
         "trim": trim,
         "removed": set(),
         "model_notes": {},
-        # The NAMES JPL estimated, per object (no value): what each fit is told to estimate.
-        "od_terms": {
-            r["object"]: r["od_estimate_terms"]
-            for r in plan
-            if r.get("od_estimate_terms") is not None
-        },
         # The start each object's fit is given (or why it has none): see `fit_object`.
         "od_starts": tool_inputs.od_starts_by_object(plan),
         # The arguments each fit's worker process is started with: this run's own.

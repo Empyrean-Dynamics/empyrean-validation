@@ -99,6 +99,7 @@ import ades_psv
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "toolinputs"))
 import tool_inputs  # noqa: E402
+import warm_up  # noqa: E402
 
 # Bound by _load_kete(): importing kete runs its kernel loader, which downloads
 # whatever its cache lacks, so kete is imported only after the cache is staged.
@@ -365,14 +366,19 @@ def _propagate_with_kete(row: dict) -> dict | None:
     if ic_pos is None or ic_vel is None:
         return None
     target_jd = row["t_mjd_tdb"] + 2_400_000.5
-    t0 = time.perf_counter()
+    # The timer holds the propagate call and nothing else: the state and the options are built
+    # before it, and the process's first call is an untimed warm-up (the timing protocol: one
+    # warm-up per process and kind, then every call timed once).
     try:
         state = _kete_state(row["epoch_mjd_tdb"], ic_pos, ic_vel)
-        out = kete.propagate_n_body([state], target_jd, **_kete_prop_opts(row))
+        opts = _kete_prop_opts(row)
+        warm_up.once("propagation", lambda: kete.propagate_n_body([state], target_jd, **opts))
+        t0 = time.perf_counter()
+        out = kete.propagate_n_body([state], target_jd, **opts)
+        ms = (time.perf_counter() - t0) * 1000.0
     except Exception as e:
         print(f"  {row['object']} dt={row.get('dt_days', 0):+.0f} prop FAIL: {e}", file=sys.stderr)
         return None
-    ms = (time.perf_counter() - t0) * 1000.0
     if not out:
         return None
     final = out[0]
@@ -392,10 +398,19 @@ def _ephemeris_with_kete(row: dict) -> dict | None:
     if ic_pos is None or ic_vel is None or not obs_code:
         return None
     target_jd = row["t_mjd_tdb"] + 2_400_000.5
-    t0 = time.perf_counter()
     try:
         state = _kete_state(row["epoch_mjd_tdb"], ic_pos, ic_vel)
-        prop = kete.propagate_n_body([state], target_jd, **_kete_prop_opts(row))
+        opts = _kete_prop_opts(row)
+        # One untimed warm-up per process (the propagation and the observer-state lookup), then
+        # the ephemeris call is timed once: the propagation, the observer state and the light-time
+        # loop, from the state in to the sky position out.
+        warm_up.once(
+            "ephemeris",
+            lambda: (kete.propagate_n_body([state], target_jd, **opts),
+                     kete.spice.mpc_code_to_ecliptic(obs_code, target_jd)),
+        )
+        t0 = time.perf_counter()
+        prop = kete.propagate_n_body([state], target_jd, **opts)
         if not prop or not prop[0].is_finite:
             return None
         # Observer state at the target epoch — re-center to SSB (NAIF 0)
@@ -479,34 +494,6 @@ def _od_failure(row: dict, msg: str, extra: dict | None = None) -> dict:
     return {**(extra or {}), "kete_od_error": msg}
 
 
-# The g(r) constants of kete's `NonGravModel.new_comet`, as that function's defaults read in
-# kete 3.3.0's source (kete/rust/nongrav.rs, the `new_comet` signature): the Marsden
-# water-sublimation law, g(r) = alpha (r/r0)^-m (1 + (r/r0)^n)^-k, the form kete documents. They
-# are passed to `new_comet` explicitly so the row records what the runner told kete, and
-# `_fitted_nongrav` reads back what kete holds, which must equal them.
-KETE_COMET_G = {"alpha": 0.1112620426, "r_0": 2.808, "m": 2.15, "n": 5.093, "k": 4.6142}
-
-
-def _od_nongrav_model(terms):
-    """The NonGravModel an orbit-determination fit is told: the A terms among the NAMES JPL
-    estimated are FREE (NaN: kete fits them from zero), every other A term is held at 0.0, with
-    kete's own default g(r) law (`KETE_COMET_G`, `new_comet`'s defaults, passed explicitly).
-    `None` (gravity-only) when none of A1-A3 is named. DT, AMRAT and RHO cannot be estimated by
-    kete (its NonGravModel frees only the A terms) and are not used; the model's delay is 0.0.
-    No JPL value is in the model."""
-    free = {name: name in terms for name in ("A1", "A2", "A3")}
-    if not any(free.values()):
-        return None
-    nan = math.nan
-    return kete.propagation.NonGravModel.new_comet(
-        a1=nan if free["A1"] else 0.0,
-        a2=nan if free["A2"] else 0.0,
-        a3=nan if free["A3"] else 0.0,
-        dt=0.0,
-        **KETE_COMET_G,
-    )
-
-
 def _fitted_nongrav(told, result) -> dict:
     """The non-gravitational model the fit ended with, as `kete_od_nongrav_*` keys.
 
@@ -546,7 +533,6 @@ def _od_with_kete(row: dict, fixtures_dir: Path, debias) -> dict | None:
     psv_path = fixtures_dir / f"{row['object'].replace('/', '_')}.psv"
     if not psv_path.is_file():
         return _od_failure(row, f"no pinned PSV fixture at {psv_path}")
-    t0 = time.perf_counter()
     try:
         records = ades_psv.parse_psv(psv_path.read_text())
         ing = ades_psv.to_observations(records, debias)
@@ -563,27 +549,16 @@ def _od_with_kete(row: dict, fixtures_dir: Path, debias) -> dict | None:
             f"PSV rows not ingested: {dict(ing.dropped)}",
             file=sys.stderr,
         )
-    # The fit is told nothing of JPL's answer: no state, no non-gravitational value. It is told
-    # the NAMES of the terms JPL estimated for the object (the tool-inputs sidecar, attached as
-    # `od_estimate_terms`), and kete estimates those of A1, A2, A3 itself: a NaN in the
-    # NonGravModel frees the term, a 0.0 holds it out. kete cannot estimate DT, AMRAT or RHO (its
-    # NonGravModel frees only the A terms), so those names are not used. With no name of A1-A3
-    # the fit is gravity-only. The g(r) law is kete's own default (the Marsden water-sublimation
-    # constants, `new_comet`'s defaults); the sixteen asteroid masses are the force model. A row
-    # with no estimate record is refused by name, never run gravity-only by default.
-    terms = row.get("od_estimate_terms")
-    if terms is None:
-        return _od_failure(
-            row,
-            "the plan row carries no od_estimate_terms: run with --tool-inputs "
-            "(strip-plan writes the NAMES JPL estimated, beside the plan)",
-        )
+    # The fit is told nothing of JPL's answer: no state, and no non-gravitational term, not even
+    # the names of the terms JPL estimated. `fit_orbit` runs with kete's own default model
+    # (gravity-only, the sixteen asteroid masses): every tool picks its own model.
     fit_opts: dict = {"include_asteroids": True}
-    model = _od_nongrav_model(terms)
-    if model is not None:
-        fit_opts["non_grav"] = model
+    model = None
     target_jd = row["t_mjd_tdb"] + 2_400_000.5
-    try:
+    # The timer holds the fit (the initial orbit, the differential correction and the carry to the
+    # catalog epoch), from the ingested observations in to the orbit out; the PSV read and
+    # ingestion are before it. A failed fit is timed too: it cost time.
+    def fit_and_carry():
         iod = kete.orbit_fitting.initial_orbit_determination(ing.observations)
         if not iod:
             raise RuntimeError("initial_orbit_determination returned no candidate orbit")
@@ -595,19 +570,32 @@ def _od_with_kete(row: dict, fixtures_dir: Path, debias) -> dict | None:
         fitted_model = getattr(result, "non_grav", None)
         if fitted_model is not None:
             carry["non_gravs"] = [fitted_model]
-        at_epoch = kete.propagate_n_body([result.state], target_jd, **carry)[0]
+        return result, kete.propagate_n_body([result.state], target_jd, **carry)[0]
+
+    # The process's one untimed warm-up fit, on its first object. A fit that fails here fails again
+    # in the timed call below, which is where its failure row and its time come from.
+    try:
+        warm_up.once("od", fit_and_carry)
+    except Exception:  # noqa: BLE001
+        pass
+    t0 = time.perf_counter()
+    try:
+        result, at_epoch = fit_and_carry()
     except Exception as e:  # noqa: BLE001  (any cause becomes the row's kete_od_error)
-        return _od_failure(row, f"{type(e).__name__}: {e}", counts)
+        return _od_failure(
+            row, f"{type(e).__name__}: {e}",
+            {**counts, "kete_time_ms": (time.perf_counter() - t0) * 1000.0},
+        )
     ms = (time.perf_counter() - t0) * 1000.0
     native = _native_state(at_epoch)
     pos = native["pos"]
     residuals = result.residuals
     if not residuals:
-        return _od_failure(row, "fit kept no observations", counts)
+        return _od_failure(row, "fit kept no observations", {**counts, "kete_time_ms": ms})
     rms_ra = math.sqrt(sum(r[0] ** 2 for r in residuals) / len(residuals))
     rms_dec = math.sqrt(sum(r[1] ** 2 for r in residuals) / len(residuals))
     if not all(math.isfinite(v) for v in (*pos, rms_ra, rms_dec, result.rms)):
-        return _od_failure(row, f"kete returned a non-finite fit (pos={pos})", counts)
+        return _od_failure(row, f"kete returned a non-finite fit (pos={pos})", {**counts, "kete_time_ms": ms})
     return {
         **counts,
         "kete_native": native,
@@ -713,14 +701,6 @@ def main() -> int:
         "and the EFCC18 bias.dat OD debiases with",
     )
     p.add_argument(
-        "--tool-inputs",
-        type=Path,
-        default=None,
-        help="the tool-inputs sidecar strip-plan writes beside the plan: the NAMES of the "
-        "non-gravitational terms JPL estimated per object (no JPL value), which the fit "
-        "is told to estimate",
-    )
-    p.add_argument(
         "--only",
         help="comma-separated objects: replay only their rows (one object leg of "
         "the external schedule). No kete result depends on another object's rows, "
@@ -732,8 +712,6 @@ def main() -> int:
     if not plan:
         print("input plan empty", file=sys.stderr)
         return 1
-    if args.tool_inputs is not None:
-        tool_inputs.attach_od_terms(plan, args.tool_inputs)
     if args.only is not None:
         # Refused before kete is imported: a leg given the wrong objects fails
         # in a second, not after its kernels load.

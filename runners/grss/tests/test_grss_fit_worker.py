@@ -137,6 +137,7 @@ def test_a_fit_that_runs_past_the_limit_is_a_named_timeout_and_the_limit_is_600_
     assert got == {
         "grss_error": "GRSS timed out: the fit process ran past 600 s",
         "grss_error_kind": "timeout",
+        "grss_time_ms": 600000.0,  # a timed-out attempt cost the whole cap, and is timed
     }
 
 

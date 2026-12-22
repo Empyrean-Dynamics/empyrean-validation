@@ -29,7 +29,8 @@ def runners_that_attach():
 
 def test_the_runners_that_attach_the_sidecar_are_found():
     names = {p.parent.name for p in runners_that_attach()}
-    assert {"kete", "grss", "orbfit"} <= names, names
+    # kete no longer attaches the sidecar: it is told no non-grav term (OD ruling 2026-12-21).
+    assert {"grss", "orbfit"} <= names and "kete" not in names, names
 
 
 @pytest.mark.parametrize("path", runners_that_attach(), ids=lambda p: p.parent.name)

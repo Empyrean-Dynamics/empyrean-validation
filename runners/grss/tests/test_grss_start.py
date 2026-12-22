@@ -67,7 +67,7 @@ def test_the_seed_the_fit_integrates_is_the_start(runner, monkeypatch):
 
     monkeypatch.setattr(runner, "_seed_state", spy)
     monkeypatch.setattr(runner, "build_obs_df", lambda *a, **k: (None, 0, 0, 0, 0))
-    ctx = {"grss": None, "verbose": False, "od_terms": {"Eros": []}, "od_starts": {"Eros": _entry()}}
+    ctx = {"grss": None, "verbose": False, "od_starts": {"Eros": _entry()}}
     with pytest.raises(RuntimeError, match="stop after the seed"):
         runner.fit_object(ctx, "Eros", pathlib.Path("x.psv"), IC, 60000.0)
     assert seen["pos"] == [1.0001, 0.5002, 0.1003]
@@ -78,3 +78,45 @@ def test_the_seed_the_fit_integrates_is_the_start(runner, monkeypatch):
     # The reason begins with what it is (the card groups by that) and the kind says so.
     assert out["grss_error"].startswith("the tool-inputs sidecar carries no start")
     assert out["grss_error_kind"] == "no_start" and "pos" not in seen
+
+
+def test_a_fit_that_raises_carries_the_time_it_cost_and_the_row_keeps_it(runner, monkeypatch):
+    """A failed attempt is timed like a converged one: the exception carries the wall time from the
+    worker to the row. Mutation: raise the bare exception in `fit_object` and `grss_time_ms` is
+    missing from the failure row."""
+    class Boom(Exception):
+        pass
+
+    err = runner.FitRaised(Boom("SVD did not converge"), 123.5)
+    assert err.time_ms == 123.5 and isinstance(err.error, Boom)
+    src = open(runner.__file__).read()
+    assert src.count("raise FitRaised(e, (time.perf_counter() - t0) * 1000.0)") == 1
+    assert "grss_time_ms=e.time_ms" in src and "grss_time_ms=GRSS_FIT_TIMEOUT_S * 1000.0" in src
+    # The timer starts after the observation table and the start are built: nothing before it.
+    body = src.split("def fit_object")[1].split("def ")[0]
+    assert body.index("t0 = time.perf_counter()") > body.index("_seed_state(ctx") > body.index("build_obs_df")
+
+
+def test_the_propagation_timer_holds_only_the_integrate_call_after_one_warm_up_per_process(runner):
+    """The timing protocol on GRSS: the simulation is built before the timer; the timer wraps
+    `sim.integrate()` alone; the process's first call of the kind is warmed up by one untimed
+    integration, keyed by the kind and never by the object. Mutation: move `t0 = ...` back above
+    `make()` and the order assertion fails; drop the warm-up call and the count fails; key it by
+    object again and the key assertion fails."""
+    src = open(runner.__file__).read()
+    for fn, kind in (("def propagate_row", "propagation"), ("def ephemeris_row", "ephemeris")):
+        body = src.split(fn)[1].split("\ndef ")[0]
+        assert body.count("_warm_up_once(") == 1, fn
+        assert f'_warm_up_once(ctx, "{kind}", lambda:' in body, fn
+        assert body.index("sim, removed = make()") < body.index("t0 = time.perf_counter()") < body.index("sim.integrate()\n    ms"), fn
+
+
+def test_a_kind_is_warmed_up_once_per_process_whatever_the_object(runner):
+    """Behaviour: the second object of a kind makes no warm-up call. Mutation: put the object back
+    in the key and the second call runs."""
+    ctx: dict = {}
+    calls = []
+    runner._warm_up_once(ctx, "propagation", lambda: calls.append("A"))
+    runner._warm_up_once(ctx, "propagation", lambda: calls.append("B"))
+    runner._warm_up_once(ctx, "ephemeris", lambda: calls.append("E"))
+    assert calls == ["A", "E"]

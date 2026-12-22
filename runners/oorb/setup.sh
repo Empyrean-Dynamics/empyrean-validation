@@ -2,12 +2,15 @@
 # Build OpenOrb (Fortran) at a pinned commit, for propagation comparison.
 #
 # Clones and builds oorb (Granvik et al.'s Fortran orbit-computation
-# library) from source. The pip-installable Python wrapper (`pyoorb`)
-# is not used here — it requires the same Fortran build environment as
-# the upstream binary anyway, and its sdist build script breaks on
-# Python 3.12 / macOS arm64. Building the upstream `oorb` CLI directly
-# and invoking it as a subprocess is the find_orb pattern; same
-# isolation properties.
+# library) from source, then builds its Python module (pyoorb) PATCHED, in a private venv
+# (build_pyoorb.sh, patch in pyoorb_patch.py). The runner calls that module in process; the CLI
+# built here is the reference of the agreement check only (tests/test_agreement.py).
+#
+# Stock pyoorb never sets asteroid_perturbers and hard-codes integration_step 5.0, so it would
+# integrate another force model than the suite specifies. The build applies the two-line change
+# to a copy of the pinned source and FAILS BY NAME if it does not apply: this script stops there
+# and never falls back to stock pyoorb. The venv's interpreter must be Python 3.10 to 3.13
+# (OORB_PYTHON selects it; default python3).
 #
 # oorb is GPL-3.0 licensed and never linked into empyrean. This script
 # builds it as an external reference tool only.
@@ -75,9 +78,13 @@ make -j"$NPROC"
 # the perturbers from it, per row).
 cp "$BUILD_DIR/oorb/main/oorb" "$PREFIX/bin/oorb"
 cp "$BUILD_DIR/oorb/main/oorb.conf" "$PREFIX/oorb.conf"
+
+# The patched Python module the runner imports (a failed patch fails this script by name).
+"$SCRIPT_DIR/build_pyoorb.sh" "$BUILD_DIR/oorb" "$PREFIX" "$OORB_COMMIT"
 printf '%s\n' "$OORB_COMMIT" > "$PREFIX/COMMIT"
 
 echo
 echo "oorb built at $OORB_COMMIT."
 echo "  binary: $PREFIX/bin/oorb"
 echo "  conf:   $PREFIX/oorb.conf"
+echo "  module: $PREFIX/venv (pyoorb, patched)"

@@ -47,12 +47,9 @@ covariance; `src/od_start.rs`), never JPL's orbit and never a default:
      correction in the basin; the observations pin the orbit.
 
   2. **Fit** — `neofit2.x < input` (the `input` file holds the
-     designation) with the MPC's production option file:
-       - `neofit.nop.std` for gravity-only objects,
-       - `neofit.nop.ngr` (identical but `.ngr_opt=.T.`, which fits A2) when
-         the object's OD row names any of A1, A2, A3 among the terms JPL
-         estimated (`od_estimate_terms`, from the tool-inputs sidecar: names
-         only, never JPL's values) — e.g. Apophis, Phaethon, 2024 YR4.
+     designation) with the MPC's production option file `neofit.nop.std`:
+     gravity-only. OrbFit is told nothing of JPL's non-gravitational terms, not even their
+     names (its `.ngr` option file, which fits A2, is never used): every tool picks its own model.
      Observations come from `mpcobs/<desig>.psv` (the ADES PSV fixtures);
      `neofit2.x` ingests `.psv` directly and applies the `gaiaDR2_mix`
      error model + CMC2003 outlier rejection.
@@ -304,6 +301,22 @@ def write_eq0_seed(
 # ───────────────────────────────────────────────────────────────────
 
 
+NEOFIT_NS_MARKER = "NEOFIT2_WALL_NS="
+
+
+def neofit_ms_from_stderr(stderr: Optional[str]) -> Optional[float]:
+    """neofit2.x's own wall time (ms), from the marker the container's shell prints after it
+    ran: the time between the two `date` reads that wrap `./neofit2.x < input` and nothing else
+    (no docker spawn, no container start, no scratch setup). `None` when the marker is absent."""
+    for line in (stderr or "").splitlines()[::-1]:
+        if line.startswith(NEOFIT_NS_MARKER):
+            try:
+                return int(line[len(NEOFIT_NS_MARKER):]) / 1e6
+            except ValueError:
+                return None
+    return None
+
+
 def run_neofit_container(
     desig: str,
     obs_psv: str,
@@ -313,6 +326,7 @@ def run_neofit_container(
     platform: str,
     timeout_s: float,
     leave_out: str | None = None,
+    timing: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """Refit one OD case through `neofit2.x`.
 
@@ -368,7 +382,8 @@ def run_neofit_container(
                 f"ln -sf ../ast_files/AST17.bai AST17.bai && "
                 f"ln -sf ../ast_files/AST17.bep AST17.bep && "
                 f"ln -sf ../src/neodys/neofit2.x neofit2.x && "
-                f"./neofit2.x < input"
+                f"t0=$(date +%s%N); ./neofit2.x < input; rc=$?; t1=$(date +%s%N); "
+                f"echo {NEOFIT_NS_MARKER}$((t1-t0)) >&2; exit $rc"
             ),
         ]
         try:
@@ -380,6 +395,8 @@ def run_neofit_container(
             )
         except subprocess.TimeoutExpired:
             return None, f"neofit2.x timed out after {timeout_s:.0f}s"
+        if timing is not None:
+            timing["neofit_ms"] = neofit_ms_from_stderr(result.stderr)
 
         # The body the plan excludes is out of the forces only when neofit2.x
         # says so itself; anything else is a failure, never a silent full model.
@@ -584,22 +601,6 @@ def _lookup_ic(
     return ic
 
 
-def _estimate_terms(object_name: str, rows_by_object: Dict[str, List[Dict[str, Any]]]) -> Optional[List[str]]:
-    """The NAMES of the non-gravitational terms JPL estimated for the object (`A1`, `A2`, `A3`,
-    `DT`, `AMRAT`, `RHO`), attached from the tool-inputs sidecar to the object's OD rows; `None`
-    when the sidecar has no record for it. Names only: no JPL value reaches OrbFit."""
-    for row in rows_by_object.get(object_name, []):
-        if row.get("od_estimate_terms") is not None:
-            return list(row["od_estimate_terms"])
-    return None
-
-
-def _is_ngr(terms: List[str]) -> bool:
-    """Whether OrbFit's non-gravitational option file (`neofit.nop.ngr`, which fits A2) is used:
-    the fit is told to estimate when JPL estimated any of A1, A2, A3. OrbFit estimates A2 only."""
-    return any(t in terms for t in ("A1", "A2", "A3"))
-
-
 # ───────────────────────────────────────────────────────────────────
 # Row processing
 # ───────────────────────────────────────────────────────────────────
@@ -609,10 +610,12 @@ def _is_ngr(terms: List[str]) -> bool:
 # report's Configurations appendix).
 ORBFIT_SETTINGS = {
     "program": "neofit2.x from the minorplanetcenter/orbfit image",
-    "options": "the image's unit_tests neofit.nop.std (gravity) or neofit.nop.ngr "
-    "(non-grav objects)",
+    "options": "the image's unit_tests neofit.nop.std (gravity-only): the fit is told nothing "
+    "of JPL's non-gravitational terms",
     "rejection": "OrbFit's own CMC2003 outlier rejection",
-    "seed": "the catalog state made heliocentric (epoch in TT) by empyrean before the run",
+    "seed": "an IOD-sized random offset of JPL's orbit (never JPL's orbit), made heliocentric "
+    "(epoch in TT) by empyrean before the run; OrbFit refits a prior and cannot start from "
+    "observations alone, so it needed help to start",
     "perturbers": "the planets and the image's AST17 massive asteroids; a body the plan "
     "excludes is left out by neofit2.x's own self-perturbation check",
     "self_perturbers": "",  # the plan's excluded AST17 bodies, left out; set in main()
@@ -730,14 +733,13 @@ def process_od_row(
     out["orbfit_od_start"] = start_used
     seed_eq0 = write_eq0_seed(desig, start_in["pos"], start_in["vel"], start_in["epoch_mjd"])
 
-    terms = _estimate_terms(object_name, rows_by_object)
-    if terms is None:
-        return fail(
-            f"{object_name}: no od_estimate_terms: run with --tool-inputs (strip-plan writes the "
-            "NAMES JPL estimated beside the plan)"
-        )
-    is_ngr = _is_ngr(terms)
+    # Gravity-only, always: OrbFit is told nothing of JPL's terms.
+    is_ngr = False
 
+    # The timer is neofit2.x's own, read inside the container (see run_neofit_container): the
+    # docker process spawn and the container start are not in it. `timing` is filled for a failed
+    # attempt too.
+    timing: Dict[str, Any] = {}
     t0 = time.monotonic()
     res, err = run_neofit_container(
         desig=desig,
@@ -748,8 +750,16 @@ def process_od_row(
         platform=platform,
         timeout_s=timeout_s,
         leave_out=leave_out,
+        timing=timing,
     )
-    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    wall_ms = (time.monotonic() - t0) * 1000.0
+    elapsed_ms = timing.get("neofit_ms")
+    if elapsed_ms is None:
+        # The container never reported its own clock (it timed out or died before the fit
+        # ended): the docker wall time is what was spent, and the row says so.
+        elapsed_ms = wall_ms
+        print(f"  {object_name}: neofit2.x's own clock was not reported; the time is the docker wall",
+              file=sys.stderr)
 
     if res is None:
         return fail(err or "neofit2.x failed", t_ms=elapsed_ms)
@@ -874,7 +884,6 @@ def main() -> int:
         plan = json.load(f)
     rows = plan if isinstance(plan, list) else plan.get("rows", [])
     tool_inputs.attach(rows, args.tool_inputs)
-    tool_inputs.attach_od_terms(rows, args.tool_inputs)
     tool_inputs.attach_od_start(rows, args.tool_inputs)
 
     rows_by_object: Dict[str, List[Dict[str, Any]]] = {}

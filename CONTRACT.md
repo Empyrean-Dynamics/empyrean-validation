@@ -11,7 +11,7 @@ change only with the owner's approval.
 | 1 | Every row starts from JPL's catalog state at the catalog epoch (the SBDB covariance-block epoch); Horizons is the reference at catalog epoch + dt, never the start. | `runners/rust/src/runner.rs` `load_object_data`, `src/plan.rs`, `src/jpl_fit.rs` `catalog_state`; test `the_runner_starts_every_row_from_the_catalog_state`; the `catalog_vs_horizons` gate (`src/invariants.rs`: the bound in code is 10 m; the measured value on the 10-object run is 2.0 m, the 2 m figure the contract document quotes for the first ten objects). | enforced |
 | 2 | Runners convert nothing and compare nothing: they pass the prepared input through and write native, labelled results. | `scripts/lint_runner_conversions.py` (CI: `python-tests.yml`), tests `scripts/tests/test_lint_runner_conversions.py`; the merge refuses a runner-written comparison or raw position (`src/bin/cli.rs` `convert_native_results`). | enforced: the lint reports zero findings. One owner-approved exception (2026-12-15): `runners/jorbit/jorbit_input.py`, "Time(value, scale='tdb') labels an empyrean-prepared TDB value; converts nothing" (test: value in equals value out, bit for bit) |
 | 3 | Every tool has one adapter in the harness: a declared contract, `convert_inputs` and `convert_outputs` (either an explicit identity, a claim the known-answer tests cover), through the empyrean engine. | `src/adapter.rs` (`ToolContract`, `ToolAdapter`, `ADAPTERS`), tests `adapter::tests` (a registered tool or a `runners/` directory with no adapter fails; an identity claim on a non-catalog basis fails; labels that differ from the contract are refused by name). | enforced for ASSIST, find_orb, OpenOrb, OrbFit, layup, GRSS, adam-core (Python, Rust), kete, jorbit and the five empyrean channels |
-| 4 | Every comparison with Horizons is made by the harness, at the same instant: a native epoch (state or sky) more than the larger of 50 microseconds and half the tool's printed step from the reference refuses that row by name (the tool's other rows go on). A printed value rounds to within half its step, so half the step is the resolution the owner's ruling means: 438.21 us for OpenOrb's propagated epoch (half its 8-decimal print, 432 us, plus half the 10-decimal epoch the runner hands it, 4.32 us, plus three half-step f64 roundings at the coarser step above MJD 65536, 2^-36 d = 1.2573 us, so 1.5 x 1.2573 = 1.89 us; derived in `OORB_EPOCH_RESOLUTION_US`, owner's ruling 2026-12-20), 4.3 us for its UTC ephemeris epoch (10 decimals), under the floor for the rest. | `src/adapter.rs` `epoch_tolerance_us` and `sky_epoch_tolerance_us`, `src/bin/cli.rs` `convert_native_results` (refusals ride `ComparatorOutcome::refused`), the `native_epoch` gate; tests `every_converting_merge_refuses_...`, `sky_epochs_are_checked_...`, `every_tool_tolerance_is_max_50_us_and_half_the_printed_step`, `openorbs_epoch_tolerance_is_both_roundings`, `the_openorb_runner_writes_its_epochs_with_the_declared_input_decimals`. | enforced. Tools whose epoch is their own: ASSIST (the simulation clock, formed `epoch + (sim.t - t0)`), GRSS (`sim.t`, state only), kete (`state.jd`, 40 us step, state only), adam-core and adam-core-rust (the coordinates' time, state and sky), OpenOrb's propagated state (the printed MJD TT, 8 decimals). OpenOrb's SKY epoch is NOT independent: its ephemeris task prints the UTC instant it built from the `--start-mjd-utc` the harness sent (`oorb.f90:7111-7113`, printed at `7191-7195`), so the check is a round trip. It shows that the printed UTC survives OpenOrb's UTC to TT to UTC conversion and the engine's inverse (a leap-second or conversion disagreement between the two), to the 10-decimal print (8.6 us); it does not show that OpenOrb evaluated the geometry at that instant. The record is kept, marked unchecked and listed "not independently checkable" by ci-check, never passed; a printed epoch more than the tolerance from the reference still refuses the row. jorbit, and the sky of GRSS and kete, evaluate at the requested instant and report no independent epoch: listed "not independently checkable" by ci-check, never passed. |
+| 4 | Every comparison with Horizons is made by the harness, at the same instant: a native epoch (state or sky) more than the larger of 50 microseconds and half the tool's printed step from the reference refuses that row by name (the tool's other rows go on). A printed value rounds to within half its step, so half the step is the resolution the owner's ruling means: 438.21 us for OpenOrb's propagated epoch (half its 8-decimal print, 432 us, plus half the 10-decimal epoch the CLI was handed, 4.32 us (the in-process runner hands full doubles, inside that step; the bound stays the owner's 2026-12-20 ruling until it is re-ruled), plus three half-step f64 roundings at the coarser step above MJD 65536, 2^-36 d = 1.2573 us, so 1.5 x 1.2573 = 1.89 us; derived in `OORB_EPOCH_RESOLUTION_US`, owner's ruling 2026-12-20), 4.3 us for its UTC ephemeris epoch (10 decimals), under the floor for the rest. | `src/adapter.rs` `epoch_tolerance_us` and `sky_epoch_tolerance_us`, `src/bin/cli.rs` `convert_native_results` (refusals ride `ComparatorOutcome::refused`), the `native_epoch` gate; tests `every_converting_merge_refuses_...`, `sky_epochs_are_checked_...`, `every_tool_tolerance_is_max_50_us_and_half_the_printed_step`, `openorbs_epoch_tolerance_is_both_roundings`, `the_openorb_runner_hands_its_epochs_as_doubles_inside_the_declared_input_step`. | enforced. Tools whose epoch is their own: ASSIST (the simulation clock, formed `epoch + (sim.t - t0)`), GRSS (`sim.t`, state only), kete (`state.jd`, 40 us step, state only), adam-core and adam-core-rust (the coordinates' time, state and sky), OpenOrb's propagated state (the printed MJD TT, 8 decimals). OpenOrb's SKY epoch is NOT independent: its ephemeris task prints the UTC instant it built from the `--start-mjd-utc` the harness sent (`oorb.f90:7111-7113`, printed at `7191-7195`), so the check is a round trip. It shows that the printed UTC survives OpenOrb's UTC to TT to UTC conversion and the engine's inverse (a leap-second or conversion disagreement between the two), to the 10-decimal print (8.6 us); it does not show that OpenOrb evaluated the geometry at that instant. The record is kept, marked unchecked and listed "not independently checkable" by ci-check, never passed; a printed epoch more than the tolerance from the reference still refuses the row. jorbit, and the sky of GRSS and kete, evaluate at the requested instant and report no independent epoch: listed "not independently checkable" by ci-check, never passed. |
 | 5 | A tool is asked for its fit at the catalog epoch only where that costs it no convergence; otherwise the fit is carried and labelled with the days carried and the model. | `runners/grss/run_grss.py` `_fit_epoch`, `src/jpl_fit.rs` `fit_note`, test `a_carried_fit_says_how_far_...`. | enforced |
 | 6 | ci-check invariants on every run, each failure named by tool, object and value: at dt = 0 every tool equals the catalog state within conversion precision; the catalog state is within 10 m of Horizons at the catalog epoch; every native epoch matches its reference. | `src/invariants.rs`; `merge-external` writes `<merged>_invariants.json`, `ci-check --invariants` fails on any violated measurement and on a gate that measured nothing; tests plant a violation of each gate. | enforced |
 
@@ -38,7 +38,7 @@ echoes are accepted only while equal to the plan's value; a record no row took i
 Open: GRSS 4.6.0 (DT term; its macOS wheel does not load) and a newer OrbFit image (no changelog found)
 are not adopted. Several suites still have skip-conditional tests (the gate prints their skips with -rs).
 
-Owner-approved exemption (2026-12-15): `scripts/horizons_mint.py` is exempt from `test_no_upstream_fetch` (the suite's own Horizons client); the guard test `test_no_validation_job_invokes_the_horizons_mint_client` fails if any job outside `mint-inputs.yml` invokes it.
+Owner-approved exemption (2026-12-15): `scripts/horizons_mint.py` is exempt from `test_no_upstream_fetch` (the suite's own Horizons client); the guard test `test_no_validation_job_invokes_the_horizons_mint_client` fails if any job outside `mint-inputs.yml` invokes it. The same holds for `scripts/mpc_mint.py` (owner ruling 2026-12-21: the mint pulls the MPC observations and the radar astrometry on one date, by hand), and `scripts/tests/test_mint_manual_only.py` fails if `mint-inputs.yml` gains any trigger but `workflow_dispatch`, or any other path can mint or upload a snapshot.
 
 The Horizons mint uses the suite's own client (`scripts/horizons_mint.py`, tests
 `scripts/tests/test_horizons_mint.py`), never the engine under test.
@@ -166,15 +166,20 @@ writes that vector labelled `range_origin: observer` and the harness takes its l
 guard (`adapter::sky_outputs`) runs in the merge and refuses a row by name when the range and c times the
 light time differ by more than the Shapiro delay (41 km) or 1e-5 of the range (below rho_dot / c, 3e-5 at 9 km/s).
 
-Orbit determination (owner's ruling 2026-12-17: "no answers, sensible setup"). A tool is never given JPL's answer: no JPL
-orbit or catalog state as a fit's start, no JPL non-grav value held fixed; the NAMES of the terms JPL estimated (`model_pars`
-of kind EST) are allowed, carried in the tool-inputs sidecar (`od_estimate_terms`, written by `strip-plan --sbdb-dir`), and a
-tool without automatic model choice estimates those it can (kete: A1-A3, freed with NaN; GRSS: a1-a3 free parameters of its
-state; OrbFit: the `.ngr` option file, A2) and fits gravity-only where it cannot (find_orb: `fo` has no option or environ key
-that selects a non-gravitational model; adam-core and adam-core-rust: `CORE_OD_V1` has no non-grav fit parameter). empyrean
-and layup choose their model themselves (Auto). Each fit's start and model are declared in `ToolContract.od_setup` and shown
-on the card ("own IOD", "cannot start from observations without an initial orbit; started from an IOD-sized offset of JPL's orbit";
-"automatic", "told to estimate ...", "gravity-only"). Every fit is scored on every object. Two tools cannot start a fit from
+Orbit determination (owner's rulings 2026-12-17 "no answers, sensible setup" and 2026-12-21 "no fitter gets the terms"). A tool
+is never given JPL's answer: no JPL orbit or catalog state as a fit's start, no JPL non-grav value held fixed, and no JPL
+non-grav term, not even its name: the sidecar carries no `od_estimate_terms`, and every fitter picks its own model. empyrean
+and layup choose theirs (Auto); kete, GRSS and OrbFit run their default fit, which estimates no non-grav term (kete's
+`fit_orbit` with no `non_grav` model, GRSS with no a1-a3 free parameter, OrbFit's `neofit.nop.std`); find_orb (`fo` has no
+option or environ key that selects a non-gravitational model) and adam-core and adam-core-rust (`CORE_OD_V1` has no non-grav fit
+parameter) fit gravity-only. Each fit's start and model are declared in `ToolContract.od_setup` and shown on the card ("own
+IOD", "cannot start from observations without an initial orbit; started from an IOD-sized offset of JPL's orbit"; "automatic",
+"gravity-only"). Every tool's observations are cut to JPL's solution arc, once, for every tool, optical and radar: the first
+to last observation DAY of the object's SBDB record (`empyrean-validation trim-psv`, from the pinned snapshot; `src/jpl_arc.rs`),
+and never before the first day the registered Earth-orientation file serves (owner, 2026-12-22): that floor is read from the file,
+is the same for every tool, and is named once in the orbit-determination details.
+Where the pinned file does not reach JPL's arc the tools fit a shorter arc than JPL's and the arc ledger
+(`results/od-arcs.json`, `covers_jpl_arc: false`) names the object (rule 5: never silent); the report reads the ledger and its orbit-determination details name each such object once, with the pinned and the JPL date ranges. Every fit is scored on every object. Two tools cannot start a fit from
 observations alone: GRSS has no IOD and OrbFit's `neofit2.x` never does blind IOD, and the engine returns no IOD state
 (`determine` with `max_iterations: 0` returns a converged fit, `tests/od_iod_route.rs`, bead empyrean-g5w9c). They are never started
 from JPL's orbit; they are given an IOD-sized random start (`src/od_start.rs`), the same start for both:
@@ -250,6 +255,20 @@ Engineering review fixes (owner's rulings 2026-12-17, independent review at b903
   any other host, or an address directly, is not stopped. It keeps the validation jobs off JPL, NAIF and the MPC (the three sources of the
   inputs the suite pins); it does not prove a tool talks to nobody else. No egress firewall is built (owner's ruling).
 
+Summary cards (owner, 2026-12-21; `src/report/cards.rs`, `src/report/summary.rs`): a row prints the
+tool's median and, beside it, empyrean's median on the same objects; p90 is the tick and is in the
+row's disclosure. empyrean's headline leaves out the objects the run's merged rows mark unsupported
+for empyrean (read off the rows, never named in code), and the Details name them. A cell whose two
+values differ by under 5% of the larger is a tie; closer counts show closer, tie and farther. One
+σ_eq on every surface: the Cartesian combined score at JPL's epoch the orbit-determination card
+reads (`unify_sigma_eq`); a run with none shows no σ_eq and s12 says why, an object with none has none. It is
+the same 6-degree-of-freedom √(d²/6) under Σ_fit + Σ_JPL, so the χ(6)/√6 expectations and the
+99.73% bound (σ_eq ≤ 1.83) apply to it unchanged. σ_eq is withheld, with the run's radar counts as
+the reason, on objects whose JPL fit used radar. Each tool's gravity model is declared once
+(`GRAVITY_MODELS`, held to the registry by a test) and printed against JPL's in the s02 Details.
+Rule 5 holds for every fact the summary dropped: each is on a card row, in a Details section or in a
+cell's hover below Part 1.
+
 ## Core runner refs whose `od_converged` is the acceptance verdict
 
 Owner's ruling of 2026-12-20. The core channel's `od_converged` is written by the `validate-core` runner, and
@@ -276,6 +295,8 @@ skip not listed here (path and reason). Each named skip runs un-skipped where it
 that tool's leg (`make test-runner`, which fails a leg that skips), `runners/sunstate` and `runners/rust` kernel tests in `prep`.
 
 - `runners/oorb/tests/test_run_oorb.py`: "set OORB_DATA_DIR and FIXTURES_PSV" (runs in the oorb leg)
+- `runners/oorb/tests/test_agreement.py`: "set OORB_DATA_DIR; build the CLI and the patched pyoorb" (runs in the oorb leg, where setup.sh builds both)
+- `runners/oorb/tests/test_pyoorb_patch.py`: "oorb source not built (make setup-oorb)" (runs in the oorb leg, against the pinned source)
 - `runners/findorb/tests/test_findorb_common.py`: "find_orb source not built" (runs in the findorb leg, where setup.sh builds the source)
 - `runners/layup/tests/test_run_layup.py`: "could not import 'pandas'" (runs in the layup leg)
 - `runners/kete/tests/test_ades_psv.py`: "set KETE_DATA_DIR" (runs in the kete leg)

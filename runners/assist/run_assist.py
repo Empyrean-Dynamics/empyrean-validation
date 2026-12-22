@@ -27,12 +27,16 @@ Setup:
 import argparse
 import json
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
 from snapshot_inputs import MissingInputError, missing_input_message
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "toolinputs"))
+import warm_up  # noqa: E402
 
 try:
     import assist
@@ -46,6 +50,42 @@ except ImportError:
 
 MJD_TO_JD = 2_400_000.5
 J2000_JD = 2_451_545.0
+
+
+class Watchdog:
+    """Stops an integration that outlives its wall-clock cap, at no cost to the timed call.
+
+    One thread for the whole process, started by the untimed warm-up call and asleep
+    except for a look at the clock every `POLL_S`. A row arms it by setting a deadline:
+    no thread starts and nothing waits next to a timed call. REBOUND's C loop runs
+    without the GIL, so the thread can stop it. A REBOUND heartbeat would do the same
+    from inside the loop, but it calls Python on every step and costs about 1 percent.
+    """
+
+    POLL_S = 0.5
+
+    def __init__(self):
+        self.armed = None  # (deadline, simulation), or None between rows
+        self.thread = None
+
+    def arm(self, sim, cap_s):
+        if self.thread is None:
+            self.thread = threading.Thread(target=self._watch, daemon=True)
+            self.thread.start()
+        self.armed = (time.perf_counter() + cap_s, sim)
+
+    def disarm(self):
+        self.armed = None
+
+    def _watch(self):
+        while True:
+            time.sleep(self.POLL_S)
+            armed = self.armed
+            if armed is not None and time.perf_counter() > armed[0]:
+                armed[1].stop()
+
+
+WATCHDOG = Watchdog()
 
 
 class WalltimeExceeded(Exception):
@@ -272,14 +312,12 @@ def propagate_assist(
     with_stm : bool
         Adds 6 first-order variational particles for the STM.
     walltime_cap_s : float or None
-        When set, install a REBOUND heartbeat that calls ``sim.stop()`` once the
-        call's wall-clock exceeds this many seconds; if the integration is
-        stopped short of the target epoch, raise :class:`WalltimeExceeded`. The
-        heartbeat fires every timestep and adds a per-step Python-callback cost,
-        so the caller uses it ONLY on the untimed warm-up call and leaves the
-        timed best-of-N runs uncapped (a warm-up that finished within the cap
-        proves the same deterministic integration cannot hang when repeated).
-        ``None`` (default) installs no heartbeat and no cap.
+        When set, the process's :class:`Watchdog` calls ``sim.stop()`` once the
+        integration outlives this many seconds; if the integration is stopped short of the target
+        epoch, raise :class:`WalltimeExceeded`. The cap rides the timed call (and
+        the process's one warm-up call), so a row that cannot finish is timed at
+        the cap and marked capped, as GRSS's and layup's timeouts are.
+        ``None`` (default) sets no cap.
 
     config : str
         Name of the configuration in :data:`ASSIST_CONFIGS` to apply AFTER
@@ -301,15 +339,6 @@ def propagate_assist(
     sim = rebound.Simulation()
     sim.t = t0_sim
     # No integrator overrides: run at rebound + assist library defaults.
-    if walltime_cap_s is not None:
-        # Heartbeat runs in-process every timestep; when the wall-clock cap is
-        # exceeded it asks REBOUND to stop cleanly (ret_value 5, no exception
-        # from integrate). We then detect the short stop below and raise.
-        def _heartbeat(_sim_ptr, _cap=walltime_cap_s, _start=t_call0):
-            if time.perf_counter() - _start > _cap:
-                sim.stop()
-
-        sim.heartbeat = _heartbeat
     sim.add(
         x=pos_ssb[0], y=pos_ssb[1], z=pos_ssb[2],
         vx=vel_ssb[0], vy=vel_ssb[1], vz=vel_ssb[2],
@@ -375,13 +404,20 @@ def propagate_assist(
             vp.vz = 1.0 if k == 5 else 0.0
             first_order.append(v)
 
-    t0 = time.perf_counter()
-    sim.integrate(tmax)
-    _t_after_integrate = time.perf_counter()
+    # The cap: the watchdog asks REBOUND to stop cleanly at its next step (no
+    # exception from integrate); the short stop is detected below.
+    if walltime_cap_s is not None:
+        WATCHDOG.arm(sim, walltime_cap_s)
+    try:
+        t0 = time.perf_counter()
+        sim.integrate(tmax)
+        _t_after_integrate = time.perf_counter()
+    finally:
+        WATCHDOG.disarm()
     elapsed_ms = (_t_after_integrate - t0) * 1000.0
     call_ms = (_t_after_integrate - t_call0) * 1000.0
 
-    # Cap hit: the heartbeat stopped the integration short of the target epoch.
+    # Cap hit: the watchdog stopped the integration short of the target epoch.
     # Fail loudly with the elapsed time; never return a partial state as if it
     # reached the requested epoch.
     if walltime_cap_s is not None and abs(sim.t - tmax) > 1e-6:
@@ -544,8 +580,9 @@ def main():
         help="Output JSON file path",
     )
     parser.add_argument(
-        "--n-timing-runs", type=int, default=3,
-        help="Number of timing runs (reports best-of-N)",
+        "--n-timing-runs", type=int, default=1, choices=[1],
+        help="Timed calls per row. The timing protocol times every call once, after one untimed "
+             "warm-up call (no best-of-N), so 1 is the only value.",
     )
     parser.add_argument(
         "--prev-timings", type=str, default=None,
@@ -769,19 +806,23 @@ def main():
             # approximation of empyrean's full-Jacobian outputs.
             for config, with_stm, arm in ASSIST_ARMS:
                 # Per-row wall-clock cap, seeded from the stored single-particle
-                # timing for this (object, dt). Applied only to the untimed
-                # warm-up call; the timed best-of-N runs are uncapped so the
-                # heartbeat's per-step cost never enters the reported time.
+                # timing for this (object, dt). It rides the timed call (and the
+                # process's one warm-up call): a row that hits it is timed at the cap.
                 cap = cap_for(name, dt)
                 try:
-                    # warmup (carries the wall-clock cap)
-                    propagate_assist(
-                        pos0, vel0, epoch, target, ephem,
+                    call_kw = dict(
                         a1=a1, a2=a2, a3=a3,
                         gr_alpha=gr_alpha, gr_nk=gr_nk, gr_nm=gr_nm,
                         gr_nn=gr_nn, gr_r0=gr_r0,
                         with_stm=with_stm, config=config,
                         walltime_cap_s=cap,
+                    )
+                    # The timing protocol: ONE untimed warm-up per process and call kind, made
+                    # on the first row, never per row or per arm (a warm-up per arm lets the
+                    # timed call reuse caches warmed for that very row).
+                    warm_up.once(
+                        "propagation",
+                        lambda: propagate_assist(pos0, vel0, epoch, target, ephem, **call_kw),
                     )
 
                     ast_times = []
@@ -790,11 +831,7 @@ def main():
                     ast_stm = None
                     for _ in range(n_runs):
                         ast_pos, ast_vel, ms, call_ms, ast_stm, sim_elapsed_d = propagate_assist(
-                            pos0, vel0, epoch, target, ephem,
-                            a1=a1, a2=a2, a3=a3,
-                            gr_alpha=gr_alpha, gr_nk=gr_nk, gr_nm=gr_nm,
-                            gr_nn=gr_nn, gr_r0=gr_r0,
-                            with_stm=with_stm, config=config,
+                            pos0, vel0, epoch, target, ephem, **call_kw,
                         )
                         ast_times.append(ms)
                         ast_call_times.append(call_ms)
@@ -865,8 +902,9 @@ def main():
                         "assist_config": config,
                         "variational": with_stm,
                         "status": "FAIL",
-                        "assist_time_ms": None,
-                        "assist_call_time_ms": None,
+                        # Timed at the cap, as a GRSS or layup timeout is: the attempt cost it.
+                        "assist_time_ms": e.cap_s * 1000.0,
+                        "assist_call_time_ms": e.cap_s * 1000.0,
                         "has_nongrav": has_ng,
                         "a1": a1,
                         "a2": a2,

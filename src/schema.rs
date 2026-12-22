@@ -663,7 +663,8 @@ pub mod uncertainty_modes {
     /// Per-step event detection (and dense output) OFF. The propagated state is
     /// bit-identical to the method's `detection_on` arm; only the wall-clock
     /// differs, so the measured cost is attributable to the detection pass
-    /// alone. Derived by `arm-plan` from the `detection_on` grid.
+    /// alone. Run by the rust reference runner on the `none` method's propagation rows
+    /// (never on the plan, so no replay channel runs it); the propagation timing card reads it.
     pub const DETECTION_OFF: &str = "detection_off";
     /// ASSIST-matched barebones arm: [`DETECTION_OFF`] on a force-model handle
     /// built ONCE per object outside the timer (only the propagate call timed —

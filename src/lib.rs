@@ -39,6 +39,7 @@ pub mod debias;
 pub mod horizons_ref;
 pub mod inputs;
 pub mod invariants;
+pub mod jpl_arc;
 pub mod jpl_fit;
 pub mod obs_times;
 pub mod od_start;

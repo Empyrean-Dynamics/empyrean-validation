@@ -224,6 +224,7 @@ def settings_record(data_dir: Path, *, debiasing: bool, pert_list: str = "") -> 
     reasons, the data files by hash, and the model differences from the other tools."""
     data_dir = Path(data_dir)
     rec = {
+        "timer": "the whole find_orb process, program start-up included (no library interface)",
         "integrator": "Cowell (ENCKE=0; environ.def advises leaving it at zero)",
         "asteroid_perturbers": (
             "BC-405, 300 bodies, culled by proximity (ASTEROID_THRESH=10); "

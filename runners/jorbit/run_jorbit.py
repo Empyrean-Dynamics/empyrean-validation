@@ -76,6 +76,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from jorbit_input import jorbit_time  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "toolinputs"))
+import warm_up  # noqa: E402
+
 # Bound by _load_jorbit_offline(); importing jorbit any earlier would run its
 # import-time initializer, which downloads kernels when they are not cached.
 jnp = None
@@ -174,6 +177,14 @@ def _load_jorbit_offline(data_dir: Path) -> None:
     import numpy as _np
 
     jnp, np = _jnp, _np
+
+
+def _block(result):
+    """Wait for a JAX result (it dispatches asynchronously), so a timer around the call that made
+    it measures the computation and not the dispatch."""
+    import jax
+
+    return jax.block_until_ready(result)
 
 
 def _build_particle(
@@ -319,21 +330,27 @@ def _propagate_with_jorbit(row: dict) -> dict | None:
     if ic_pos is None or ic_vel is None:
         return None
 
-    t0 = time.perf_counter()
+    # The timer holds `Particle.integrate` and nothing else. The particle is built before it, and
+    # the process's first propagation runs one untimed integration (the warm-up that takes JAX's
+    # tracing and compilation out of the timed call: one per process and kind, never per object);
+    # every call is then timed once and waited for (`block_until_ready`: JAX dispatches
+    # asynchronously).
     try:
         particle = _build_particle(
             row["epoch_mjd_tdb"], ic_pos, ic_vel, name=row["object"],
             gravity=_row_gravity(row),
         )
         target_jd = jnp.asarray([float(row["t_mjd_tdb"]) + _MJD_TO_JD])
-        positions, _velocities = particle.integrate(times=target_jd)
+        warm_up.once("propagation", lambda: _block(particle.integrate(times=target_jd)))
+        t0 = time.perf_counter()
+        positions, _velocities = _block(particle.integrate(times=target_jd))
+        ms = (time.perf_counter() - t0) * 1000.0
     except Exception as e:  # noqa: BLE001
         print(
             f"  {row['object']} dt={row.get('dt_days', 0):+.0f} prop FAIL: {e}",
             file=sys.stderr,
         )
         return None
-    ms = (time.perf_counter() - t0) * 1000.0
 
     # `integrate` returns positions of shape (n_times, 3) in AU.
     arr = np.asarray(positions)
@@ -372,7 +389,6 @@ def _ephemeris_with_jorbit(row: dict, geocenter: _Geocenter) -> dict | None:
     if ic_pos is None or ic_vel is None or row.get("observer") != GEOCENTER:
         return None
 
-    t0 = time.perf_counter()
     try:
         particle = _build_particle(
             row["epoch_mjd_tdb"], ic_pos, ic_vel, name=row["object"],
@@ -387,7 +403,13 @@ def _ephemeris_with_jorbit(row: dict, geocenter: _Geocenter) -> dict | None:
         # string-observer path (a live Horizons query) is never taken.
         target_t = jorbit_time([float(row["t_mjd_tdb"]) + _MJD_TO_JD])
         obs_pos = geocenter.position_au(target_t)
+        # The timer holds `Particle.ephemeris` and nothing else (the particle, the time and the
+        # observer position are built before it); the process's first ephemeris call runs once
+        # untimed first, the warm-up that takes JAX's tracing and compilation out of the timed call.
+        warm_up.once("ephemeris", lambda: particle.ephemeris(times=target_t, observer=obs_pos))
+        t0 = time.perf_counter()
         sky = particle.ephemeris(times=target_t, observer=obs_pos)
+        ms = (time.perf_counter() - t0) * 1000.0
         # SkyCoord.ra / .dec are astropy Longitude / Latitude objects;
         # `.rad` extracts the radian-scaled float. Use the first (and only) entry.
         ra_rad = float(sky.ra.rad[0]) if sky.ra.shape else float(sky.ra.rad)
@@ -410,7 +432,6 @@ def _ephemeris_with_jorbit(row: dict, geocenter: _Geocenter) -> dict | None:
             file=sys.stderr,
         )
         return None
-    ms = (time.perf_counter() - t0) * 1000.0
 
     sky: dict = {
         "frame": "icrf",

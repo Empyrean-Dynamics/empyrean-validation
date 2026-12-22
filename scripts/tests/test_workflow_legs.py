@@ -172,21 +172,50 @@ def test_the_mint_workflow_takes_horizons_from_the_suites_own_client_not_the_eng
     client is never run in the mint (the legs call `plan --sbdb-only`); the assemble job seals the
     job before the all-cache-hits re-plan and fails on any new or changed file."""
     mint = (ROOT / ".github" / "workflows" / "mint-inputs.yml").read_text()
-    body = code(mint)
+    # The pull steps live in scripts/mint_steps.sh, sourced by the workflow and by the local mint.
+    steps = code((ROOT / "scripts" / "mint_steps.sh").read_text())
+    body = code(mint) + "\n" + steps
     assert "scripts/horizons_mint.py mint --mint-list" in body
     assert "--only-object" in body
     # The legs fetch SBDB only through the engine: no `plan` without --sbdb-only runs in a leg.
     leg = body[body.index("Mint SBDB"):body.index("Mint Horizons")]
-    assert "--sbdb-only" in leg and "--output" not in leg
+    assert "mint_sbdb " in leg and "--output" not in leg
+    assert "--sbdb-only" in steps and "--output" not in steps.split("mint_horizons()")[0]
     # The suite's client runs in the leg, before the shard is uploaded; the assemble job no longer
     # mints Horizons.
-    assert body.index("horizons_mint.py mint") < body.index("Upload input shard")
-    assem = body[body.index("Seal the job from JPL"):]
+    wf = code(mint)
+    assert wf.index("mint_horizons ") < wf.index("Upload input shard")
+    assem = wf[wf.index("Seal the job from JPL"):]
     assert "horizons_mint.py" not in assem
     # Sealed, then the re-plan, then the before/after comparison of the tree.
-    assert body.index("seal-upstream.sh") < body.index("Verify the plan builds from the merged tree")
-    assert "tree-before.sha" in body and "tree-after.sha" in body and "diff " in body
+    assert wf.index("seal-upstream.sh") < wf.index("Verify the plan builds from the merged tree")
+    assert "tree-before.sha" in wf and "tree-after.sha" in wf and "diff " in wf
     # pyerfa is installed from the pinned requirements.
-    assert "pip install -r scripts/requirements-mint.txt" in body
+    assert "pip install -r scripts/requirements-mint.txt" in wf
     # Throughput: at most 3 legs at once (Horizons asks for no parallel hammering).
-    assert "max-parallel: 3" in body
+    assert "max-parallel: 3" in wf
+
+
+def test_the_oorb_leg_builds_the_patched_module_and_never_the_stock_one():
+    """OpenOrb runs in process on a pyoorb built from the pinned source with the two-line patch
+    (asteroid perturbers on, step 1.0). The leg's setup is the one `make setup-oorb`, which runs
+    build_pyoorb.sh and fails by name when the patch does not apply; the tool-build cache is keyed
+    on the build script and the patch, so a changed patch rebuilds; the run and the suite use the
+    module's own venv, not the ASSIST one. Mutation: restore `findorb|oorb` to the assist case,
+    drop the patch from the cache key, or point the Makefile at the ASSIST interpreter."""
+    legs = VALIDATION
+    assert "findorb) make setup-assist setup-${{ matrix.tool }}" in legs
+    assert "findorb|oorb)" not in legs
+    assert "runners/{0}/pyoorb_patch.py" in legs and "runners/{0}/build_pyoorb.sh" in legs
+    setup = (ROOT / "runners" / "oorb" / "setup.sh").read_text()
+    assert 'build_pyoorb.sh" "$BUILD_DIR/oorb"' in setup
+    build = (ROOT / "runners" / "oorb" / "build_pyoorb.sh").read_text()
+    assert "pyoorb_patch.py" in build and "exit 1" in build and "stock pyoorb is NOT used" in build
+    # no path from a failed patch to an install of the stock module
+    assert "pip install --quiet --no-build-isolation \"$SRC_COPY\"" in build
+    assert "pip install pyoorb" not in build and "pip install --quiet pyoorb" not in build
+    make = (ROOT / "Makefile").read_text()
+    assert "OORB_PY := $(EMP_VAL_RUNNERS)/oorb/install/venv/bin/python" in make
+    assert "@$(OORB_PY) $(EMP_VAL_RUNNERS)/oorb/run_oorb.py" in make
+    assert "$(if $(filter oorb,$(TOOL)),$(OORB_PY)" in make
+    assert "$(ASSIST_PY) $(EMP_VAL_RUNNERS)/oorb/run_oorb.py" not in make

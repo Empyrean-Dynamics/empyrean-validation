@@ -155,6 +155,24 @@ fn timeout_reason(timeout_min: f64) -> String {
     format!("timed out after {timeout_min} min")
 }
 
+/// The timing protocol's warm-up: the first call of a kind (`propagation`, `ephemeris`) in the
+/// process runs once, untimed, before the timer starts, on the first object; every call is then
+/// timed once. One warm-up per process and kind, never per object: a per-object warm-up lets the
+/// timed call reuse caches warmed for that object, which no other tool gets.
+fn warm_up_once(kind: &str, call: impl FnOnce()) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static WARMED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let first = WARMED
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .expect("warm-up set")
+        .insert(kind.to_string());
+    if first {
+        call();
+    }
+}
+
 fn ms(t0: Instant) -> Value {
     json!(t0.elapsed().as_secs_f64() * 1e3)
 }
@@ -252,11 +270,17 @@ fn propagation(row: &Value, assist: &AssistPropagator) -> Map<String, Value> {
         };
         let request =
             PropagationRequest::new(&orbits, &times, options).map_err(|e| e.to_string())?;
+        // One untimed warm-up per process (the first object), then the propagate call alone is
+        // timed once (the request is built before the timer).
+        warm_up_once("propagation", || {
+            let _ = assist.propagate(&request, &NoUt1OrGps);
+        });
         let t0 = Instant::now();
-        let res = assist
-            .propagate(&request, &NoUt1OrGps)
-            .map_err(|e| e.to_string())?;
-        out.insert("time_ms".into(), ms(t0));
+        let res = assist.propagate(&request, &NoUt1OrGps);
+        let elapsed = ms(t0);
+        // A failed call is timed too: its time is on the row beside the refusal.
+        out.insert("time_ms".into(), elapsed);
+        let res = res.map_err(|e| e.to_string())?;
         let c = &res.orbits.coordinates;
         if c.frame != DataFrame::Equatorial
             || c.origins.origins[0] != OriginId::SolarSystemBarycenter
@@ -342,17 +366,27 @@ fn ephemeris(
             .map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
-        let t0 = Instant::now();
-        let res = assist
-            .generate_ephemeris(
+        // One untimed warm-up per process (the first object); the observer states are inputs built
+        // before the timer, and the generate call alone is timed once.
+        warm_up_once("ephemeris", || {
+            let _ = assist.generate_ephemeris(
                 &orbits,
                 &observers,
                 &EphemerisOptions::default(),
                 &NoUt1OrGps,
                 backend,
-            )
-            .map_err(|e| e.to_string())?;
+            );
+        });
+        let t0 = Instant::now();
+        let res = assist.generate_ephemeris(
+            &orbits,
+            &observers,
+            &EphemerisOptions::default(),
+            &NoUt1OrGps,
+            backend,
+        );
         out.insert("time_ms".into(), ms(t0));
+        let res = res.map_err(|e| e.to_string())?;
         let sph = res
             .ephemeris
             .coordinates
@@ -1032,5 +1066,55 @@ mod tests {
         assert!(err.contains("furnsh"), "{err}");
         assert!(global_backend().try_write().is_ok(), "write guard leaked");
         assert!(global_backend().read().is_ok());
+    }
+
+    /// The timing protocol: the first call of a kind in the process is warmed up once, untimed;
+    /// every later call of that kind is not, whatever the object. Mutation: make `warm_up_once`
+    /// always call and the second assertion fails; never call and the first does; key it by
+    /// object again and the last one does.
+    #[test]
+    fn a_kind_is_warmed_up_once_per_process_whatever_the_object() {
+        use std::cell::Cell;
+        let n = Cell::new(0);
+        warm_up_once("warm-test-propagation", || n.set(n.get() + 1));
+        assert_eq!(n.get(), 1);
+        warm_up_once("warm-test-propagation", || n.set(n.get() + 1));
+        assert_eq!(n.get(), 1, "the process is warm");
+        warm_up_once("warm-test-ephemeris", || n.set(n.get() + 1));
+        assert_eq!(n.get(), 2, "a kind warms up on its own");
+        warm_up_once("warm-test-propagation", || n.set(n.get() + 1));
+        assert_eq!(n.get(), 2, "a second object does not warm up again");
+        let src = include_str!("main.rs");
+        let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        assert!(
+            !prod.contains("fn warm_up_once(kind: &str, object"),
+            "the warm-up is keyed by the kind alone"
+        );
+    }
+
+    /// The timer holds the engine call alone, after the warm-up, and a failed call keeps its time:
+    /// in source order the warm-up precedes `Instant::now()`, which precedes the `?` on the result.
+    #[test]
+    fn the_timer_wraps_the_call_after_the_warm_up_and_a_failure_keeps_its_time() {
+        let src = include_str!("main.rs");
+        let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let flat: String = prod.split_whitespace().collect();
+        for (warm, call) in [
+            (
+                "warm_up_once(\"propagation\"",
+                "letres=assist.propagate(&request,&NoUt1OrGps);",
+            ),
+            (
+                "warm_up_once(\"ephemeris\"",
+                "letres=assist.generate_ephemeris(",
+            ),
+        ] {
+            let w = flat.find(warm).expect(warm);
+            let t = w + flat[w..].find("lett0=Instant::now();").unwrap();
+            let c = t + flat[t..].find(call).expect(call);
+            let rec = c + flat[c..].find("out.insert(\"time_ms\"").unwrap();
+            let q = rec + flat[rec..].find(".map_err(|e|e.to_string())?").unwrap();
+            assert!(w < t && t < c && c < rec && rec < q, "{warm}");
+        }
     }
 }

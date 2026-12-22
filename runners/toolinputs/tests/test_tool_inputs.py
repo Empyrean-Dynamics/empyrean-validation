@@ -39,32 +39,20 @@ def test_a_missing_sidecar_is_an_error_naming_the_file(tmp_path):
         T.attach([], tmp_path / "validation_tool_inputs.json")
 
 
-def test_od_estimate_terms_attach_names_only_to_od_rows_and_never_to_the_prepared_inputs(tmp_path):
+def test_no_non_grav_term_is_attached_to_any_row_not_even_a_name(tmp_path):
+    """No fitter is told which terms JPL estimated: the helper that attached the names is gone,
+    an od record carries no terms key, and the prepared-input attach ignores od records.
+    Mutation: bring `attach_od_terms` back and the first assertion fails."""
+    assert not hasattr(T, "attach_od_terms")
+    assert "od_estimate_terms" not in T.SIDECAR_ROW_KEYS
     p = _sidecar(tmp_path, [
         {"object": "Apophis", "test_type": "orbit_determination", "dt_days": 0.0, "observer": None,
-         "tool_inputs": {}, "od_estimate_terms": ["A1", "A2"]},
-        {"object": "Bennu", "test_type": "orbit_determination", "dt_days": 0.0, "observer": None,
-         "tool_inputs": {}, "od_estimate_terms": ["AMRAT", "RHO"]},
-        {"object": "Eros", "test_type": "orbit_determination", "dt_days": 0.0, "observer": None,
-         "tool_inputs": {}, "od_estimate_terms": []},
+         "tool_inputs": {}},
     ])
-    rows = [
-        {"object": "Apophis", "test_type": "orbit_determination"},
-        {"object": "Apophis", "test_type": "orbit_determination_radar"},
-        {"object": "Bennu", "test_type": "orbit_determination"},
-        {"object": "Eros", "test_type": "orbit_determination"},
-        {"object": "Duende", "test_type": "orbit_determination"},
-        {"object": "Apophis", "test_type": "propagation", "dt_days": 0.0},
-    ]
-    assert T.attach_od_terms(rows, p) == 4
-    assert rows[0]["od_estimate_terms"] == ["A1", "A2"] and rows[1]["od_estimate_terms"] == ["A1", "A2"]
-    assert rows[2]["od_estimate_terms"] == ["AMRAT", "RHO"]
-    assert rows[3]["od_estimate_terms"] == []  # JPL estimated none: told to estimate none
-    # A row the sidecar does not cover has NO key: a runner refuses it, never defaults it.
-    assert "od_estimate_terms" not in rows[4]
-    assert "od_estimate_terms" not in rows[5]
-    # The prepared-input attach ignores the od records (they carry no tool input).
+    rows = [{"object": "Apophis", "test_type": "orbit_determination"},
+            {"object": "Apophis", "test_type": "propagation", "dt_days": 0.0}]
     assert T.attach(rows, p) == 0
+    assert all("od_estimate_terms" not in r for r in rows)
 
 
 BASIS = {"frame": "icrf", "origin": "ssb", "time_scale": "tdb", "distance_unit": "au"}
@@ -81,9 +69,9 @@ def _start(km=1234.0, pos=(1.001, 0.5, 0.1), vel=(0.0, 0.015, 0.001)):
 def test_attach_od_start_sets_the_start_or_the_reason_on_od_rows_only(tmp_path):
     p = _sidecar(tmp_path, [
         {"object": "Eros", "test_type": "orbit_determination", "dt_days": 0.0, "observer": None,
-         "od_estimate_terms": [], "od_start": _start()},
+         "od_start": _start()},
         {"object": "Bennu", "test_type": "orbit_determination", "dt_days": 0.0, "observer": None,
-         "od_estimate_terms": [], "od_start_error": "no measured IOD scale"},
+         "od_start_error": "no measured IOD scale"},
     ])
     rows = [
         {"object": "Eros", "test_type": "orbit_determination"},
