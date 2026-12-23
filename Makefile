@@ -1302,8 +1302,10 @@ OORB_BIN := $(EMP_VAL_RUNNERS)/oorb/install/bin/oorb
 OORB_PY := $(EMP_VAL_RUNNERS)/oorb/install/venv/bin/python
 OORB_DATA_DIR ?= $(DATA_DIR)/third-party/oorb
 
-setup-oorb: $(OORB_BIN)
-$(OORB_BIN):
+# The venv is the target, not the CLI: setup.sh builds the CLI first and the patched module last, so
+# a CLI left by an older build, or by a build that stopped at the patch, never passes for a setup.
+setup-oorb: $(OORB_PY)
+$(OORB_PY):
 	@echo "──── Building OpenOrb from source ──────────────────────"
 	@cd $(EMP_VAL_RUNNERS)/oorb && ./setup.sh
 

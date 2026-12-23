@@ -6,8 +6,10 @@ out the initial orbit empyrean starts from (bead empyrean-g5w9c; `tests/od_iod_r
 started from an IOD-sized random offset of JPL's orbit instead (`src/od_start.rs`). This script
 measures the size.
 
-For every optical OD fixture of the pinned snapshot (`fixtures/psv`), on the SAME observations the
-suite gives the OD tools (kete's own ADES ingestion rules and EFCC18 debiasing, `runners/kete`):
+For every optical OD fixture, on the SAME observations the suite gives the OD tools: the pinned
+snapshot's files cut to JPL's arc and the observation floor (`results/psv-od`, made by
+`make od-fixtures`), never the whole history in `fixtures/psv`, read by kete's own ADES ingestion
+rules with EFCC18 debiasing (`runners/kete`):
 
 1. kete's `initial_orbit_determination` (kete 3.3.0, offline) makes an initial orbit;
 2. the engine (`empyrean-validation od-start-scale`, offline) propagates JPL's catalog state to the
@@ -18,7 +20,7 @@ An object where kete's IOD fails is written with its failure. The result is the 
 (`scripts/tests/test_od_start_scale.py`, `src/od_start.rs`) checks its provenance against the pinned
 snapshot.
 
-Run it with the kete venv's Python, offline, after `cargo build`:
+Run it with the kete venv's Python, offline, after `cargo build` and `make od-fixtures`:
 
     EMPYREAN_OFFLINE=1 runners/kete/.venv/bin/python scripts/measure_od_start_scale.py \\
         --data-dir <registered data dir>/third-party/kete
@@ -68,7 +70,7 @@ def iod_of_fixture(rk, psv_path: Path, debias) -> dict:
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--data-dir", type=Path, required=True, help="the kete folder of the registered data (kernels and bias.dat)")
-    p.add_argument("--fixtures-dir", type=Path, default=ROOT / "fixtures" / "psv")
+    p.add_argument("--fixtures-dir", type=Path, default=ROOT / "results" / "psv-od", help="the cut fixtures the OD tools read (`make od-fixtures`)")
     p.add_argument("--output", type=Path, default=ROOT / "fixtures" / "od-start-scale.json")
     p.add_argument("--kete-iod", type=Path, default=ROOT / "results" / "od-start-kete-iod.json", help="the intermediate file the engine step reads")
     p.add_argument("--bin", type=Path, default=ROOT / "target" / "debug" / "empyrean-validation", help="the built empyrean-validation binary")
@@ -78,6 +80,9 @@ def main() -> int:
 
     if os.environ.get("EMPYREAN_OFFLINE") != "1":
         print("ERROR: EMPYREAN_OFFLINE=1 is not set; the measurement is offline.", file=sys.stderr)
+        return 2
+    if not any(args.fixtures_dir.glob("*.psv")):
+        print(f"ERROR: no cut fixtures in {args.fixtures_dir}; run `make od-fixtures` first.", file=sys.stderr)
         return 2
     import run_kete as rk  # kete's runner: its ingestion rules and its cache staging
 

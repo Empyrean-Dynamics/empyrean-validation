@@ -306,15 +306,48 @@ def test_a_shard_holds_one_objects_requests_and_the_sun_at_its_epochs_only():
     assert {q["key"] for n in ("Bennu", "Eros") for q in H.requests_for(named, n)} == whole
 
 
-# ── the resolution canary, on the live probe's recorded responses (real Horizons output) ──────
+# ── short Horizons responses: the header lines the client checks, and hardcoded table rows ──────
 
-PROBE = ROOT / "fixtures" / "known-answers" / "horizons-probe"
+
+def vector_table(target, rows, units="AU-D"):
+    """A vector response: the header lines `check_header` reads and the given table rows."""
+    return (
+        f"Target body name: {target} {{source: DE441}}\n"
+        "Center body name: Solar System Barycenter (0)     {source: DE441}\n"
+        f"Output units    : {units}\n"
+        "Output format   : 2 (position and velocity)\n"
+        "Reference frame : ICRF\n"
+        "JDTDB\n"
+        f"$$SOE\n{rows}\n$$EOE\n"
+    )
+
+
+# ── the resolution canary, on five rows Horizons returned to a live probe (2026-12-16) ──────────
+# Earth about the SSB (km, km/s) at five instants 8.0, 8.6, 8.65, 8.6504 and 9.0 e-9 d after MJD 60652.0,
+# sent once as MJD and once as the same instants as Julian dates.
+
+PROBE_SENT_MJD = "'60652.000000008' '60652.0000000086' '60652.000000009' '60652.00000000865' '60652.0000000086504'"
+PROBE_ROWS = {
+    "V_MJD": """\
+2460652.500000008, A.D. 2024-Dec-08 00:00:00.0007,  3.466439313031014E+07,  1.305418650849698E+08,  5.661772373966477E+07, -2.938620304286897E+01,  6.474513962805028E+00,  2.805455635598990E+00,
+2460652.500000008, A.D. 2024-Dec-08 00:00:00.0007,  3.466439312879679E+07,  1.305418650853032E+08,  5.661772373980925E+07, -2.938620304294320E+01,  6.474513962524213E+00,  2.805455635477187E+00,
+2460652.500000009, A.D. 2024-Dec-08 00:00:00.0007,  3.466439312865667E+07,  1.305418650853341E+08,  5.661772373982263E+07, -2.938620304295008E+01,  6.474513962498212E+00,  2.805455635465909E+00,
+2460652.500000009, A.D. 2024-Dec-08 00:00:00.0007,  3.466439312865667E+07,  1.305418650853341E+08,  5.661772373982263E+07, -2.938620304295008E+01,  6.474513962498212E+00,  2.805455635465909E+00,
+2460652.500000009, A.D. 2024-Dec-08 00:00:00.0008,  3.466439312778790E+07,  1.305418650855255E+08,  5.661772373990557E+07, -2.938620304299270E+01,  6.474513962337004E+00,  2.805455635395984E+00,""",
+    "V_JD": """\
+2460652.500000008, A.D. 2024-Dec-08 00:00:00.0007,  3.466439313052733E+07,  1.305418650849220E+08,  5.661772373964404E+07, -2.938620304285831E+01,  6.474513962845330E+00,  2.805455635616472E+00,
+2460652.500000008, A.D. 2024-Dec-08 00:00:00.0007,  3.466439312934678E+07,  1.305418650851821E+08,  5.661772373975674E+07, -2.938620304291623E+01,  6.474513962626269E+00,  2.805455635521453E+00,
+2460652.500000009, A.D. 2024-Dec-08 00:00:00.0008,  3.466439312816624E+07,  1.305418650854422E+08,  5.661772373986945E+07, -2.938620304297414E+01,  6.474513962407208E+00,  2.805455635426435E+00,
+2460652.500000009, A.D. 2024-Dec-08 00:00:00.0008,  3.466439312816624E+07,  1.305418650854422E+08,  5.661772373986945E+07, -2.938620304297414E+01,  6.474513962407208E+00,  2.805455635426435E+00,
+2460652.500000009, A.D. 2024-Dec-08 00:00:00.0008,  3.466439312816624E+07,  1.305418650854422E+08,  5.661772373986945E+07, -2.938620304297414E+01,  6.474513962407208E+00,  2.805455635426435E+00,""",
+}
 
 
 def probe(name):
-    """(params, result text) of a recorded probe response."""
-    doc = json.loads((PROBE / f"{name}.json").read_text())
-    return doc["params"], json.loads(doc["body"])["result"]
+    """(params, result text) of a probe response."""
+    vec = H.vectors_request("399", Decimal("60652.0"))
+    params = dict(vec, COMMAND="'399'", OUT_UNITS="KM-S", CSV_FORMAT="YES", TLIST_TYPE="MJD", TLIST=PROBE_SENT_MJD)
+    return params, vector_table("Earth (399)", PROBE_ROWS[name], units="KM-S")
 
 
 def probe_pair(name, i, j):
@@ -338,9 +371,8 @@ PROBE_PAIR = (2, 4)
 
 def test_the_probe_responses_are_what_the_tests_assume():
     mjd, res = probe("V_MJD")
-    jd, _ = probe("V_JD")
-    assert mjd["TLIST_TYPE"] == "MJD" and jd["TLIST_TYPE"] == "JD" and probe("V0_anchor")[0]["TLIST"] == "'60652.0'"
-    assert len(H.table_rows(res)) == 5
+    assert mjd["TLIST_TYPE"] == "MJD"
+    assert len(H.table_rows(res)) == len(H.table_rows(probe("V_JD")[1])) == 5
     # Spacing of the instants sent, from the strings: rows 2 and 4 are 30.24 us apart.
     sent = sorted(Decimal(x.strip("'")) for x in mjd["TLIST"].split())
     assert float((sent[4] - sent[2]) * 86400 * 10**6) == pytest.approx(30.24, abs=1e-3)
@@ -463,17 +495,40 @@ def test_run_canary_sends_the_request_and_reports_the_measured_value():
 
 
 # ── Horizons declining an ephemeris before the start of an object's span ───────────────────
-# Real responses for 2020 CD3 (JPL began restricting its span after the first mint): refusals for the
-# -15 y rung (vectors, TDB label; observer tables, TT label) and normal tables on both sides of the
-# boundary's end. See fixtures/known-answers/README.md.
+# JPL restricts 2020 CD3's span at its start: a refusal for the -15 y rung (vectors, TDB label; observer
+# tables, TT label), written here in full, and normal tables after it (2015 and 2099).
 
-SPAN = ROOT / "fixtures" / "known-answers" / "horizons-span"
 CD3 = "DES=2020 CD3;"
-SPAN_VEC_REFUSED = SPAN / "DES_2020_CD3__53439.00000000.json"
-SPAN_EPH_REFUSED = SPAN / "DES_2020_CD3__W84_2453439.5000000000.json"
-SPAN_EPH_REFUSED_500 = SPAN / "DES_2020_CD3__500_2455264.5000000000.json"
-SPAN_VEC_2015 = SPAN / "DES_2020_CD3__57089.00000000.json"
-SPAN_VEC_2099 = SPAN / "DES_2020_CD3__88000.00000000.json"
+
+
+def entry(key, result):
+    """A response as the snapshot holds it, under its key."""
+    return {"key": key, "response": {"result": result, "signature": {"source": "NASA/JPL Horizons API", "version": "1.2"}}}
+
+
+SPAN_VEC_REFUSED = entry(
+    f"{CD3}|53439.00000000",
+    '\nNo ephemeris for target "(2020 CD3)" prior to A.D. 2014-DEC-31 23:59:07.1839 TDB\n',
+)
+SPAN_EPH_REFUSED = entry(
+    f"{CD3}|W84|2453439.5000000000",
+    '\nNo ephemeris for target "(2020 CD3)" prior to A.D. 2014-DEC-31 23:59:07.1840 TT\n',
+)
+SPAN_EPH_REFUSED_500 = entry(f"{CD3}|500|2455264.5000000000", SPAN_EPH_REFUSED["response"]["result"])
+SPAN_VEC_2015 = entry(
+    f"{CD3}|57089.00000000",
+    vector_table("(2020 CD3)", """\
+2457089.500000000 = A.D. 2015-Mar-08 00:00:00.0000 TDB
+ X =-7.020415691765686E-01 Y = 6.045647048829761E-01 Z = 2.456051108885881E-01
+ VX=-1.203205068811139E-02 VY=-1.199558799207478E-02 VZ=-4.969260211051642E-03"""),
+)
+SPAN_VEC_2099 = entry(
+    f"{CD3}|88000.00000000",
+    vector_table("(2020 CD3)", """\
+2488000.500000000 = A.D. 2099-Oct-24 00:00:00.0000 TDB
+ X = 9.549748933945279E-01 Y =-2.463087486954575E-01 Z =-9.329140175271035E-02
+ VX= 4.087213788662641E-03 VY= 1.532910014557455E-02 VZ= 6.665725902402282E-03"""),
+)
 
 
 def span_req(kind, mjd, observer="W84", command=CD3):
@@ -486,34 +541,34 @@ def span_req(kind, mjd, observer="W84", command=CD3):
     return {"kind": kind, "key": key, "params": params, "sent_mjd": params["TLIST"].strip("'")}
 
 
-def span_text(path):
-    return recorded(path)["response"]["result"]
+def span_text(rec):
+    return rec["response"]["result"]
 
 
-def test_the_real_span_refusals_are_accepted_and_sealed_as_entries(tmp_path):
-    for path, req in (
+def test_the_span_refusals_are_accepted_and_sealed_as_entries(tmp_path):
+    for i, (rec, req) in enumerate((
         (SPAN_VEC_REFUSED, span_req("vectors", "53439.0")),
         (SPAN_EPH_REFUSED, span_req("ephemeris", "53439.0", "W84")),
         (SPAN_EPH_REFUSED_500, span_req("ephemeris", "55264.0", "500")),
-    ):
-        rec = recorded(path)
-        assert rec["key"] == req["key"], "the fixture is under the key the client asks for"
+    )):
+        assert rec["key"] == req["key"], "the response is under the key the client asks for"
         sealed = H.span_refusal(req, rec["response"]["result"])
         assert sealed["target"] == "2020 CD3" and sealed["scale"] == req["params"]["TIME_TYPE"]
         assert sealed["boundary"].startswith("2014-DEC-31 23:59:07.18")
-        out = tmp_path / path.stem
+        out = tmp_path / str(i)
         out.mkdir()
         p = H.write_entry(out, req, rec["response"])
         # The unchanged file format, holding Horizons' full response.
         assert json.loads(p.read_text()) == {"key": req["key"], "response": rec["response"]}
-        assert p.name == path.name
+        assert p.name == H.cache_file_name(req["key"])
         assert H.sealed_refusal(req, rec["response"]["result"]) == sealed
 
 
 def test_the_normal_tables_around_the_span_still_pass_the_table_checks(tmp_path):
-    for path, mjd in ((SPAN_VEC_2015, "57089.0"), (SPAN_VEC_2099, "88000.0")):
-        req, rec = span_req("vectors", mjd), recorded(path)
-        assert H.write_entry(tmp_path, req, rec["response"]).name == path.name
+    for rec, mjd in ((SPAN_VEC_2015, "57089.0"), (SPAN_VEC_2099, "88000.0")):
+        req = span_req("vectors", mjd)
+        assert rec["key"] == req["key"]
+        assert H.write_entry(tmp_path, req, rec["response"]).name == H.cache_file_name(req["key"])
         assert H.sealed_refusal(req, rec["response"]["result"]) is None, "a table is never a sealed refusal"
 
 
@@ -581,9 +636,9 @@ def test_the_mint_report_lists_every_sealed_entry_by_key_with_its_boundary(tmp_p
         "sun_vectors": [],
     }
     answers = {
-        f"{CD3}|53439.00000000": recorded(SPAN_VEC_REFUSED)["response"],
-        f"{CD3}|57089.00000000": recorded(SPAN_VEC_2015)["response"],
-        f"{CD3}|W84|2453439.5000000000": recorded(SPAN_EPH_REFUSED)["response"],
+        f"{CD3}|53439.00000000": SPAN_VEC_REFUSED["response"],
+        f"{CD3}|57089.00000000": SPAN_VEC_2015["response"],
+        f"{CD3}|W84|2453439.5000000000": SPAN_EPH_REFUSED["response"],
     }
     monkeypatch.setattr(H, "run_canary", lambda t0, send=None: dict(CANARY_OK))
     monkeypatch.setattr(H, "fetch", lambda q: answers[q["key"]])

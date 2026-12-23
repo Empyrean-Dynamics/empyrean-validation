@@ -89,8 +89,7 @@ fn ulp(x: f64) -> f64 {
 /// Total 63.7 us at JD 2.46e6. The spacings are computed from the numbers (`ulp`), never a hand
 /// constant. Evidence: rehearsal 2 (run 49902876909) refused JD 2460652.500000008 for a JD sent as
 /// 2460652.5000000086 (-51.8 us), which is 18.8 us of quantization plus 33 us of print rounding; a
-/// live probe (`fixtures/known-answers/horizons-probe/`) held the model on 10 of 10 rows in both
-/// input modes. The mint client's `epoch_bound_days` is the same derivation in Python.
+/// live probe (2026-12-16) held the model on 10 of 10 rows in both input modes. The mint client's `epoch_bound_days` is the same derivation in Python.
 pub fn epoch_bound_days(printed_jd: f64, requested_mjd: f64) -> f64 {
     0.5 * PRINT_STEP_DAYS
         + 0.5 * ulp(printed_jd)
@@ -1004,19 +1003,143 @@ pub fn parse_observer(
     })
 }
 
+/// Short Horizons responses for the tests here and in `plan.rs`: the header lines the reader checks
+/// and hardcoded table rows. No response file is kept in the repository.
+#[cfg(test)]
+pub(crate) mod test_tables {
+    use super::*;
+
+    pub(crate) const APOPHIS: &str = "99942 Apophis (2004 MN4)";
+    pub(crate) const BENNU: &str = "101955 Bennu (1999 RQ36) (2101955)";
+    pub(crate) const CD3: &str = "DES=2020 CD3;";
+    /// Horizons' two refusals of 2020 CD3 before the start of its span, in full.
+    pub(crate) const VECTORS_REFUSED: &str =
+        "\nNo ephemeris for target \"(2020 CD3)\" prior to A.D. 2014-DEC-31 23:59:07.1839 TDB\n";
+    pub(crate) const OBSERVER_REFUSED: &str =
+        "\nNo ephemeris for target \"(2020 CD3)\" prior to A.D. 2014-DEC-31 23:59:07.1840 TT\n";
+
+    /// A vector response: `rows` is the epoch line and the two state lines.
+    pub(crate) fn vectors(target: &str, rows: &str) -> String {
+        format!(
+            "Target body name: {target} {{source: x}}
+Center body name: Solar System Barycenter (0)     {{source: DE441}}
+Output units    : AU-D
+Output format   : 2 (position and velocity)
+Reference frame : ICRF
+JDTDB
+   X     Y     Z
+   VX    VY    VZ
+$$SOE
+{rows}
+$$EOE
+"
+        )
+    }
+
+    /// An observer response with the mint's columns (quantities 1,3,9,19,20,21,23,24): one row.
+    pub(crate) fn observer(target: &str, row: &str) -> String {
+        format!(
+            "Target body name: {target} {{source: x}}
+Center body name: Earth (399)                     {{source: DE441}}
+RA format       : DEG
+Time format     : JD  
+Table format    : Comma Separated Values (spreadsheet)
+Date_________JDTT, , , R.A.___(ICRF), DEC____(ICRF),  dRA*cosD, d(DEC)/dt,    APmag,  S-brt,                r,       rdot,             delta,     deldot,  1-way_down_LT,     S-O-T,/r,     S-T-O,
+$$SOE
+{row}
+$$EOE
+"
+        )
+    }
+
+    pub(crate) fn apophis_vectors() -> String {
+        vectors(
+            APOPHIS,
+            "2459215.500000000 = A.D. 2021-Jan-01 00:00:00.0000 TDB
+ X =-4.165050169281967E-01 Y = 9.124859996925246E-01 Z = 3.292770802687382E-01
+ VX=-1.508236398588084E-02 VY=-3.718932686925958E-03 VZ=-1.763962053488466E-03",
+        )
+    }
+
+    pub(crate) fn bennu_vectors() -> String {
+        vectors(
+            BENNU,
+            "2455562.500000000 = A.D. 2011-Jan-01 00:00:00.0000 TDB
+ X =-1.195135849744062E+00 Y =-2.072616974022383E-01 Z =-1.120167136703053E-01
+ VX= 8.881468276052700E-05 VY=-1.305628762521305E-02 VZ=-7.377625524271536E-03",
+        )
+    }
+
+    pub(crate) fn bennu_observer_500() -> String {
+        observer(
+            BENNU,
+            "2455562.500000001, , , 227.079068407, -18.380339388,  107.1034,  -39.1142,   23.567,  6.650,   1.214152290407,  4.9014068,  1.57736326829336, -3.6889692,    13.11853028,   50.3147,/L,   38.5585,",
+        )
+    }
+
+    pub(crate) fn bennu_observer_w84() -> String {
+        observer(
+            BENNU,
+            "2455562.500000001,C, , 227.078632414, -18.379201826,  108.3061,  -38.9898,   23.567,  6.650,   1.214152289973,  4.9014068,  1.57738982771444, -3.5713095,    13.11875117,   50.3135,/L,   38.5577,",
+        )
+    }
+
+    /// Writes one response as the snapshot holds it, under the file name of its key.
+    pub(crate) fn write(dir: &Path, key: &str, result: &str) {
+        let doc =
+            serde_json::json!({"key": key, "response": {"result": result, "signature": null}});
+        std::fs::write(dir.join(cache_file_name(key)), doc.to_string()).unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_tables as tt;
     use super::*;
     use crate::adapter::{Engine, NoEngine};
     use crate::catalog::filter_by_name;
     use crate::jpl_fit::{FitFrame, FitOrigin};
 
-    /// Copies, key for key, of the pinned snapshot `2026-12-17-c3f7d9c4ccea` (the full mint, which
-    /// sent every epoch as a modified Julian date: MJD input; see
-    /// `fixtures/known-answers/README.md`). The 2P/Encke entries are at MJD 60742.0, the SBDB
-    /// epoch of that snapshot.
-    const KNOWN: &str = "fixtures/known-answers/horizons";
-    const OLD: &str = "fixtures/known-answers/horizons-old-engine";
+    /// The tables the reader accepts, written as the snapshot holds them.
+    fn known() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        let w = |key: &str, text: &str| tt::write(d.path(), key, text);
+        w("99942;|59215.00000000", &tt::apophis_vectors());
+        w(
+            "99942;|W84|2459215.5000000000",
+            &tt::observer(
+                tt::APOPHIS,
+                "2459215.500000001,C, , 175.057464796, -13.993154920,  28.38833,  -37.2330,   18.278,  4.074,   1.047593149632,  3.6936113,  0.23869286197216, -3.6694437,     1.98514800,   99.0224,/L,   67.9726,",
+            ),
+        );
+        w("101955;|55562.00000000", &tt::bennu_vectors());
+        w("101955;|500|2455562.5000000000", &tt::bennu_observer_500());
+        w("101955;|W84|2455562.5000000000", &tt::bennu_observer_w84());
+        w(
+            "DES=2P;CAP;NOFRAG|500|2460742.5000000000",
+            &tt::observer(
+                "2P/Encke",
+                "2460742.499999983, , , 340.101122623,  -7.962753268,  32.11877,  14.25217,   22.214,   n.a.,   4.020707575093,  2.6398644,  4.99904871824157, -1.2486463,    41.57582042,    8.6956,/L,    2.1343,",
+            ),
+        );
+        d
+    }
+
+    /// The same Bennu entries as a client that labels a TDB value TT gets them: the printed JDTT is
+    /// the TDB instant.
+    fn mislabelled() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        for (key, text) in [
+            ("101955;|500|2455562.5000000000", tt::bennu_observer_500()),
+            ("101955;|W84|2455562.5000000000", tt::bennu_observer_w84()),
+        ] {
+            let old = text.replacen("2455562.500000001,", "2455562.500000000,", 1);
+            assert_ne!(old, text);
+            tt::write(d.path(), key, &old);
+        }
+        tt::write(d.path(), "101955;|55562.00000000", &tt::bennu_vectors());
+        d
+    }
 
     fn dir(rel: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)
@@ -1026,15 +1149,12 @@ mod tests {
         filter_by_name(&[name])[0].horizons_command
     }
 
-    /// The `result` text of a snapshot file, by its file name.
-    fn result_text(rel: &str, file: &str) -> (String, String) {
-        let text =
-            std::fs::read_to_string(dir(rel).join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
-        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
-        (
-            doc["key"].as_str().unwrap().to_string(),
-            doc["response"]["result"].as_str().unwrap().to_string(),
-        )
+    /// The epoch of an object's catalog state in the pinned snapshot.
+    fn catalog_epoch(name: &str) -> f64 {
+        crate::seed::load(filter_by_name(&[name])[0].sbdb_query, &dir("fixtures/sbdb"))
+            .unwrap()
+            .expect("a covariance")
+            .epoch_mjd_tdb
     }
 
     /// TDB - TT in seconds, fixed: stands in for the engine in the tests that need no kernel set.
@@ -1187,12 +1307,10 @@ mod tests {
     /// A response for another body is refused as a `Target body name` mismatch naming file and key.
     #[test]
     fn a_response_for_another_body_is_refused_by_name() {
-        let d = dir(KNOWN);
-        let cmd = command_of("Apophis");
         let mjd = 59215.0;
-        let key = vectors_key(cmd, mjd);
+        let key = vectors_key(command_of("Apophis"), mjd);
         let file = cache_file_name(&key);
-        let (_, result) = result_text(KNOWN, &file);
+        let result = tt::apophis_vectors();
         assert!(result.contains("99942 Apophis (2004 MN4)"));
         let wrong = result.replacen("99942 Apophis (2004 MN4)", "101955 Bennu (1999 RQ36)", 1);
         let e = parse_vectors(&file, &key, &wrong, mjd)
@@ -1203,20 +1321,20 @@ mod tests {
             "{e}"
         );
         assert!(parse_vectors(&file, &key, &result, mjd).is_ok());
-        let _ = d;
     }
 
-    /// The reader's barycentric states of two objects, minus the Sun's, are the heliocentric
-    /// ICRF state the same Horizons response prints in its own header, to 1e-15 au: the parse is
-    /// right to the digit, and the check does not use the reader's own output to judge itself.
+    /// The reader's barycentric states of two objects at their catalog epochs, minus the Sun's, are
+    /// the heliocentric ICRF state the same Horizons response prints in its own header, to 1e-15 au:
+    /// the parse is right to the digit, and the check does not use the reader's own output to judge
+    /// itself. Read from the pinned snapshot, so it holds for whatever is minted.
     #[test]
     fn real_vectors_equal_the_state_in_their_own_header() {
-        let d = dir(KNOWN);
-        for (name, mjd) in [("Apophis", 59215.0), ("2P/Encke", 60742.0)] {
-            let cmd = command_of(name);
+        let d = dir("fixtures/horizons");
+        for name in ["Apophis", "2P/Encke"] {
+            let (cmd, mjd) = (command_of(name), catalog_epoch(name));
             let obj = read_vectors(&d, cmd, mjd).unwrap();
             let sun = read_vectors(&d, "10", mjd).unwrap();
-            let (_, result) = result_text(KNOWN, &cache_file_name(&vectors_key(cmd, mjd)));
+            let (_, result) = open_entry(&d, &vectors_key(cmd, mjd)).unwrap();
             let after = result
                 .split_once("Equivalent ICRF heliocentric cartesian")
                 .unwrap()
@@ -1245,12 +1363,11 @@ mod tests {
         }
     }
 
-    /// Mutations of a real response: each header and table check names its field.
+    /// Mutations of an accepted response: each header and table check names its field.
     #[test]
     fn a_vector_response_that_is_not_the_reference_asked_for_is_refused_by_name() {
         let file = "99942__59215.00000000.json";
-        let (key, result) = result_text(KNOWN, file);
-        assert_eq!(key, "99942;|59215.00000000");
+        let (key, result) = ("99942;|59215.00000000".to_string(), tt::apophis_vectors());
         let sent = 59215.0;
         assert!(parse_vectors(file, &key, &result, sent).is_ok());
         for (from, to, field) in [
@@ -1298,12 +1415,11 @@ mod tests {
         assert!(e.to_string().contains("field `epoch`"), "{e}");
     }
 
-    /// The three objects' observer tables parse: RA, Dec, range, light time. The values are
-    /// those printed in the files (checked by eye against the response rows), and the epoch is
-    /// within the derived bound of the TT instant the mint asked for.
+    /// The three objects' observer tables parse to the printed RA, Dec, range and light time, and
+    /// the epoch is within the derived bound of the TT instant the mint asked for.
     #[test]
-    fn real_observer_tables_parse_to_the_printed_values() {
-        let d = dir(KNOWN);
+    fn observer_tables_parse_to_the_printed_values() {
+        let d = known();
         // (object, station, mjd tdb, TDB - TT in s from the SOFA series, ra, dec, delta, LT min)
         for (name, obs, mjd, tdb_tt, ra, dec, delta, lt_min) in [
             (
@@ -1337,7 +1453,7 @@ mod tests {
                 41.57582042,
             ),
         ] {
-            let r = read_observer(&FixedOffset(tdb_tt), &d, command_of(name), obs, mjd)
+            let r = read_observer(&FixedOffset(tdb_tt), d.path(), command_of(name), obs, mjd)
                 .unwrap_or_else(|e| panic!("{name} {obs}: {e}"));
             assert_eq!(
                 (r.ra_deg, r.dec_deg, r.rho_au),
@@ -1357,12 +1473,12 @@ mod tests {
     }
 
     /// A table is refused when the instant it carries is not the TT instant of the TDB epoch:
-    /// the same real file read with a TDB - TT of the wrong size.
+    /// the same table read with a TDB - TT of the wrong size.
     #[test]
-    fn a_real_observer_table_at_another_instant_is_refused() {
+    fn an_observer_table_at_another_instant_is_refused() {
         let e = read_observer(
             &FixedOffset(5.0e-3),
-            &dir(KNOWN),
+            known().path(),
             command_of("2P/Encke"),
             "500",
             60742.0,
@@ -1376,11 +1492,12 @@ mod tests {
         assert!(!e.contains("equals the TDB value"), "{e}");
     }
 
-    /// Mutations of a real observer response: each check names its field.
+    /// Mutations of an accepted observer response: each check names its field.
     #[test]
     fn an_observer_response_that_is_not_the_reference_asked_for_is_refused_by_name() {
         let file = "101955__W84_2455562.5000000000.json";
-        let (key, result) = result_text(KNOWN, file);
+        let key = "101955;|W84|2455562.5000000000".to_string();
+        let result = tt::bennu_observer_w84();
         let (tdb, tt) = (55562.0, 55562.0 + 8.1e-5 / 86_400.0);
         assert!(parse_observer(file, &key, &result, tdb, tt).is_ok());
         for (from, to, field) in [
@@ -1434,17 +1551,18 @@ mod tests {
         assert!(e.contains("field `table`"), "{e}");
     }
 
-    /// The old engine-minted snapshot's observer tables (a TDB value labelled TT, bead
-    /// empyrean-uod9g) are refused by name, never read: the same object, instant and station as a
-    /// table the reader accepts.
+    /// Observer tables minted with a TDB value labelled TT (as the engine's own client did) are
+    /// refused by name, never read: the same object, instant and station as a table the reader
+    /// accepts.
     #[test]
-    fn the_old_engine_minted_observer_tables_are_refused_as_an_epoch_scale_mismatch() {
+    fn observer_tables_minted_with_a_tdb_value_labelled_tt_are_refused() {
         let engine = FixedOffset(-8.1e-5);
+        let (good, bad) = (known(), mislabelled());
         for obs in ["500", "W84"] {
-            let new = read_observer(&engine, &dir(KNOWN), command_of("Bennu"), obs, 55562.0);
+            let new = read_observer(&engine, good.path(), command_of("Bennu"), obs, 55562.0);
             assert!(new.is_ok(), "the new table at {obs} reads: {new:?}");
             let e =
-                read_observer(&engine, &dir(OLD), command_of("Bennu"), obs, 55562.0).unwrap_err();
+                read_observer(&engine, bad.path(), command_of("Bennu"), obs, 55562.0).unwrap_err();
             let msg = e.to_string();
             assert!(
                 msg.contains("epoch scale mismatch: printed JDTT equals the TDB value"),
@@ -1467,19 +1585,19 @@ mod tests {
                 "{msg}"
             );
         }
-        // The old snapshot's vectors are TDB all along and read.
-        assert!(read_vectors(&dir(OLD), command_of("Bennu"), 55562.0).is_ok());
+        // Vectors are TDB all along and read.
+        assert!(read_vectors(bad.path(), command_of("Bennu"), 55562.0).is_ok());
     }
 
     #[test]
     fn a_missing_file_is_a_gap_in_the_pinned_inputs_and_a_refusal_is_not() {
-        let e = read_vectors(&dir(KNOWN), "99942;", 1.0).unwrap_err();
+        let e = read_vectors(known().path(), "99942;", 1.0).unwrap_err();
         assert!(matches!(e, RefError::Missing { .. }), "{e}");
         let msg = e.for_object("Apophis", InputProduct::HorizonsVectors);
         assert!(msg.contains("not in the pinned inputs snapshot"), "{msg}");
         let e = read_observer(
             &FixedOffset(-8.1e-5),
-            &dir(OLD),
+            mislabelled().path(),
             command_of("Bennu"),
             "500",
             55562.0,
@@ -1514,9 +1632,37 @@ mod tests {
 
     // ── Horizons declining an ephemeris before the start of an object's span ───────────────
 
-    /// Real Horizons responses for 2020 CD3 (see `fixtures/known-answers/README.md`).
-    const SPAN: &str = "fixtures/known-answers/horizons-span";
-    const CD3: &str = "DES=2020 CD3;";
+    use tt::{CD3, OBSERVER_REFUSED, VECTORS_REFUSED};
+    const KEY_V: &str = "DES=2020 CD3;|53439.00000000";
+    const KEY_E: &str = "DES=2020 CD3;|W84|2453439.5000000000";
+
+    /// 2020 CD3 around the start of its span: refused before it, tables after it (2015, 2099).
+    fn span() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        let w = |key: &str, text: &str| tt::write(d.path(), key, text);
+        w(KEY_V, VECTORS_REFUSED);
+        w(KEY_E, OBSERVER_REFUSED);
+        w("DES=2020 CD3;|500|2455264.5000000000", OBSERVER_REFUSED);
+        w(
+            "DES=2020 CD3;|57089.00000000",
+            &tt::vectors(
+                "(2020 CD3)",
+                "2457089.500000000 = A.D. 2015-Mar-08 00:00:00.0000 TDB
+ X =-7.020415691765686E-01 Y = 6.045647048829761E-01 Z = 2.456051108885881E-01
+ VX=-1.203205068811139E-02 VY=-1.199558799207478E-02 VZ=-4.969260211051642E-03",
+            ),
+        );
+        w(
+            "DES=2020 CD3;|88000.00000000",
+            &tt::vectors(
+                "(2020 CD3)",
+                "2488000.500000000 = A.D. 2099-Oct-24 00:00:00.0000 TDB
+ X = 9.549748933945279E-01 Y =-2.463087486954575E-01 Z =-9.329140175271035E-02
+ VX= 4.087213788662641E-03 VY= 1.532910014557455E-02 VZ= 6.665725902402282E-03",
+            ),
+        );
+        d
+    }
 
     /// The reader's TT offset for these reads: TT - TDB in days is -1.75e-8 near 2004 (the sent
     /// instant of the real request was MJD 53438.999999982496).
@@ -1544,9 +1690,10 @@ mod tests {
     }
 
     #[test]
-    fn the_real_span_refusals_are_outside_span_and_the_tables_parse() {
-        let d = dir(SPAN);
-        let v = read_vectors(&d, CD3, 53439.0).unwrap_err();
+    fn the_span_refusals_are_outside_span_and_the_tables_parse() {
+        let tmp = span();
+        let d = tmp.path();
+        let v = read_vectors(d, CD3, 53439.0).unwrap_err();
         assert_eq!(
             outside(v.clone()),
             ("2020 CD3".into(), "2014-DEC-31 23:59:07.1839".into(), "TDB")
@@ -1556,7 +1703,7 @@ mod tests {
             "no JPL reference: Horizons has no ephemeris for 2020 CD3 before 2014-12-31 23:59:07 TDB"
         );
         for (obs, mjd) in [("W84", 53439.0), ("500", 55264.0)] {
-            let e = read_observer(&tt_engine(), &d, CD3, obs, mjd).unwrap_err();
+            let e = read_observer(&tt_engine(), d, CD3, obs, mjd).unwrap_err();
             let (t, b, s) = outside(e);
             assert_eq!(
                 (t.as_str(), b.as_str(), s),
@@ -1571,7 +1718,7 @@ mod tests {
         ));
         // The tables on the other side of the boundary parse as before (2015 and 2099).
         for mjd in [57089.0, 88000.0] {
-            let r = read_vectors(&d, CD3, mjd).unwrap();
+            let r = read_vectors(d, CD3, mjd).unwrap();
             assert!(r.pos_au.iter().all(|x| x.is_finite()), "{mjd}");
         }
         // The plan's error for an initial state that is outside the span names the boundary.
@@ -1584,13 +1731,13 @@ mod tests {
         );
     }
 
-    /// Each check on its own, by mutating the real refusal: the scale label, the instant, the
+    /// Each check on its own, by mutating the refusal: the scale label, the instant, the
     /// target, and a message in another form. Each must be refused by name, and the unmutated
-    /// real refusal is accepted (so the checks can fail).
+    /// refusal is accepted (so the checks can fail).
     #[test]
     fn a_span_refusal_failing_any_check_is_refused_by_name() {
-        let (key_v, vec_text) = result_text(SPAN, "DES_2020_CD3__53439.00000000.json");
-        let (key_e, eph_text) = result_text(SPAN, "DES_2020_CD3__W84_2453439.5000000000.json");
+        let (key_v, vec_text) = (KEY_V.to_string(), VECTORS_REFUSED.to_string());
+        let (key_e, eph_text) = (KEY_E.to_string(), OBSERVER_REFUSED.to_string());
         let tt = 53439.0 - 1.75e-8;
         // The unmutated pair is accepted.
         assert!(matches!(
@@ -1682,8 +1829,14 @@ mod tests {
     /// `NoEngine` has no time conversion: the reader names the failure, it does not fall back.
     #[test]
     fn an_engine_without_time_conversion_fails_the_observer_read_by_name() {
-        let e =
-            read_observer(&NoEngine, &dir(KNOWN), command_of("Bennu"), "500", 55562.0).unwrap_err();
+        let e = read_observer(
+            &NoEngine,
+            known().path(),
+            command_of("Bennu"),
+            "500",
+            55562.0,
+        )
+        .unwrap_err();
         assert!(e.to_string().contains("field `TT instant`"), "{e}");
     }
 
@@ -1729,17 +1882,24 @@ mod tests {
             let ctx = ctx();
             let engine = ContextEngine(&ctx);
             let mut worst = 0.0f64;
+            let encke = catalog_epoch("2P/Encke");
             for (name, obs, mjd) in [
                 ("Apophis", "W84", 59215.0),
                 ("Apophis", "500", 59215.0),
                 ("Apophis", "W84", 53740.0),
                 ("Bennu", "W84", 55562.0),
                 ("Bennu", "500", 55562.0),
-                ("2P/Encke", "W84", 60742.0),
-                ("2P/Encke", "500", 60742.0),
+                ("2P/Encke", "W84", encke),
+                ("2P/Encke", "500", encke),
             ] {
-                let r = read_observer(&engine, &dir(KNOWN), command_of(name), obs, mjd)
-                    .unwrap_or_else(|e| panic!("{name} {obs} {mjd}: {e}"));
+                let r = read_observer(
+                    &engine,
+                    &dir("fixtures/horizons"),
+                    command_of(name),
+                    obs,
+                    mjd,
+                )
+                .unwrap_or_else(|e| panic!("{name} {obs} {mjd}: {e}"));
                 worst = worst.max(r.epoch_offset_us.abs());
             }
             let limit = epoch_bound_days(2_460_000.0, 60_000.0) * 86_400.0e6;
@@ -1749,13 +1909,14 @@ mod tests {
             assert!(worst < limit, "{worst} us");
         }
 
-        /// The old engine-minted tables are refused with the registered engine too.
+        /// The mislabelled tables are refused with the registered engine too.
         #[test]
-        fn the_old_snapshot_is_refused_with_the_registered_engine() {
+        fn mislabelled_tables_are_refused_with_the_registered_engine() {
             let ctx = ctx();
             let engine = ContextEngine(&ctx);
             for obs in ["500", "W84"] {
-                let e = read_observer(&engine, &dir(OLD), command_of("Bennu"), obs, 55562.0)
+                let bad = mislabelled();
+                let e = read_observer(&engine, bad.path(), command_of("Bennu"), obs, 55562.0)
                     .unwrap_err()
                     .to_string();
                 assert!(
@@ -1799,12 +1960,12 @@ mod tests {
             }
         }
 
-        /// The rehearsal's vectors at each object's catalog epoch agree with the catalog state
-        /// (SBDB's state converted by the engine) within the suite's 10 m bound.
+        /// The snapshot's vectors at each object's catalog epoch agree with the catalog state
+        /// (SBDB's state converted by the engine) within the suite's 10 m bound. Both come from one
+        /// mint, so they are a pair whatever is pinned.
         #[test]
-        fn rehearsal_vectors_at_the_catalog_epoch_agree_with_the_catalog_state_within_10_m() {
+        fn snapshot_vectors_at_the_catalog_epoch_agree_with_the_catalog_state_within_10_m() {
             let ctx = ctx();
-            // The pinned snapshot's SBDB records, whose catalog epochs the known answers are keyed at.
             let sbdb = dir("fixtures/sbdb");
             for name in ["Apophis", "Bennu", "2P/Encke"] {
                 let obj = filter_by_name(&[name])[0];
@@ -1820,8 +1981,12 @@ mod tests {
                 let mut plan = vec![row];
                 let done = crate::jpl_fit::apply_catalog_state(&ctx, &mut plan, &sbdb).unwrap();
                 assert_eq!(done.rows_set, 1, "{name}");
-                let h = read_vectors(&dir(KNOWN), obj.horizons_command, seed.epoch_mjd_tdb)
-                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                let h = read_vectors(
+                    &dir("fixtures/horizons"),
+                    obj.horizons_command,
+                    seed.epoch_mjd_tdb,
+                )
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
                 let ic = plan[0].ic_pos_au.unwrap();
                 let km = ((ic[0] - h.pos_au[0]).powi(2)
                     + (ic[1] - h.pos_au[1]).powi(2)

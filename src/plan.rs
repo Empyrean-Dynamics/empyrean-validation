@@ -1154,7 +1154,7 @@ mod tests {
     /// 2020 CD3 with Horizons declining its two earliest horizons (the real refusals, sealed in the
     /// snapshot): for EVERY tool, no row at those horizons is planned, each is named with Horizons'
     /// boundary, and every other horizon and the object's orbit-determination rows are planned as
-    /// usual. The references of the other horizons are synthesized from real tables with the
+    /// usual. The references of the other horizons are synthesized from hardcoded tables with the
     /// printed epoch set to each key's own, in a temporary snapshot.
     #[cfg(feature = "distribution")]
     #[test]
@@ -1166,17 +1166,11 @@ mod tests {
             .unwrap()
             .unwrap()
             .epoch_mjd_tdb;
-        let text = |rel: &str| -> String {
-            let raw = std::fs::read_to_string(root.join(rel)).unwrap();
-            let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
-            doc["response"]["result"].as_str().unwrap().to_string()
-        };
-        let vec_table = text("fixtures/known-answers/horizons/101955__55562.00000000.json");
-        let obs_table = text("fixtures/known-answers/horizons/101955__500_2455562.5000000000.json");
-        let vec_refusal =
-            text("fixtures/known-answers/horizons-span/DES_2020_CD3__53439.00000000.json");
-        let obs_refusal =
-            text("fixtures/known-answers/horizons-span/DES_2020_CD3__W84_2453439.5000000000.json");
+        use crate::horizons_ref::test_tables as tables;
+        let vec_table = tables::bennu_vectors();
+        let obs_table = tables::bennu_observer_500();
+        let vec_refusal = tables::VECTORS_REFUSED.to_string();
+        let obs_refusal = tables::OBSERVER_REFUSED.to_string();
         let engine = FixedOffset(1.5e-3);
         let outside = [-5475.0, -3650.0];
         let tmp = tempfile::tempdir().unwrap();

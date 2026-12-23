@@ -222,11 +222,12 @@ def test_the_runner_no_longer_carries_a_sun_state_a_rotation_or_a_leap_table(run
 
 @pytest.mark.skipif(not (DATA and FIXTURES and BIN.exists() and HAVE_PYOORB),
                     reason="set OORB_DATA_DIR and FIXTURES_PSV; build oorb (make setup-oorb)")
-def test_main_propagates_with_the_registered_data(runner, tmp_path, monkeypatch):
+def test_main_propagates_with_the_registered_data(runner, tmp_path):
     """A real oorb run: Apophis (not a BC430 body) runs with the asteroids, Eros
-    (BC430 number 433) is a named unsupported row; every row is stamped. Run in this process
+    (BC430 number 433) is a named unsupported row; every row is stamped. Run in one process
     and in two spawned workers: the same numbers."""
     import json
+    import subprocess
 
     def prop(obj):
         return {"object": obj, "test_type": "propagation", "epoch_mjd_tdb": 60000.0,
@@ -246,14 +247,10 @@ def test_main_propagates_with_the_registered_data(runner, tmp_path, monkeypatch)
         argv = ["--input", str(plan), "--tool-inputs", str(inputs), "--output", str(out),
                 "--prefix", str(HERE / "install"), "--jobs", str(jobs),
                 "--data-dir", DATA, "--fixtures-dir", FIXTURES]
-        if jobs == 1:  # in this process
-            monkeypatch.setattr(sys, "argv", ["run_oorb.py", *argv])
-            assert runner.main() == 0
-        else:  # the script itself: its workers are spawned and import it by path
-            import subprocess
-
-            r = subprocess.run([sys.executable, str(RUNNER), *argv], capture_output=True, text=True)
-            assert r.returncode == 0, r.stderr
+        # The script itself, in a process of its own: `oorb_init` answers an error the second time a
+        # process calls it, and the agreement test has already called it in this one.
+        r = subprocess.run([sys.executable, str(RUNNER), *argv], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
         return json.loads(out.read_text())
 
     one = run(1, "o1.json")
@@ -332,6 +329,15 @@ def test_the_timed_rows_run_one_at_a_time():
     makefile = (HERE.parents[1] / "Makefile").read_text()
     recipe = makefile.split("\nrun-oorb:", 1)[1].split("\n\n", 1)[0]
     assert "run_oorb.py" in recipe and "--jobs" not in recipe
+
+
+def test_setup_is_done_only_when_the_patched_module_is_built():
+    """The setup target is the module's interpreter, never the CLI, which setup.sh builds first.
+    Mutation: make `setup-oorb` depend on `$(OORB_BIN)` again."""
+    makefile = (HERE.parents[1] / "Makefile").read_text()
+    assert "\nsetup-oorb: $(OORB_PY)\n$(OORB_PY):\n" in makefile
+    setup = (HERE / "setup.sh").read_text()
+    assert setup.rindex("build_pyoorb.sh") > setup.rindex("cp "), "the module is built last"
 
 
 def test_a_module_error_code_is_a_failed_row_not_a_number(runner, fake):

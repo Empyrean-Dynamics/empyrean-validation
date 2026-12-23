@@ -47,7 +47,7 @@ Horizons input and printed epochs (owner's ruling 2026-12-16, after rehearsal 2 
 of 119 Encke entries). Horizons parses a Julian-date TLIST into a binary64 float and computes at the
 nearest double, which lies on a 40.23 microsecond grid at JD 2.46e6, so a JD input is computed up to 20.1
 microseconds from the instant sent. A modified-Julian-date input is not quantized so (measured within
-0.7 microseconds, live probe 2026-12-16; recorded in `fixtures/known-answers/horizons-probe/`). So the mint
+0.7 microseconds, live probe 2026-12-16; its rows are in `scripts/tests/test_horizons_mint.py`). So the mint
 client sends EVERY epoch as an MJD (`TLIST_TYPE=MJD`) written from the exact decimal to 12 decimals (86 ns):
 the TDB epoch for vectors (`TIME_TYPE=TDB`), the TT instant of the TDB epoch (pyerfa) for observer tables
 (`TIME_TYPE=TT`). The snapshot keys and file names still name the logical TDB epoch. There is no MJD output
@@ -75,9 +75,9 @@ time and the printed epoch cannot tell the two apart), and requires it within 1 
 the leg fails by name: "Horizons does not resolve MJD input below 1 us: measured ... for 30 us sent". The
 measured value is printed in the leg's log and written to its canary report (`--canary-report`, uploaded as
 `canary-<slug>` and gathered into the mint report). The canary's evaluation is unit-tested on the probe's
-recorded responses: the MJD rows pass and the same instants as Julian dates (30.24 us apart, measured 0.000 us)
-fail by name. The fixtures in `fixtures/known-answers/horizons/` are copies, key for key, of the pinned MJD-input
-snapshot `2026-12-17-c3f7d9c4ccea` (run 49969898821); the rehearsal-1 JD-input files they replaced are gone.
+rows: the MJD rows pass and the same instants as Julian dates (30.24 us apart, measured 0.000 us) fail by name.
+The repository holds no JPL or MPC file: the unit tests hardcode the few table rows they need, and a test that
+compares JPL with JPL reads the pinned snapshot.
 
 A reference may be absent, and only in one way (owner's ruling 2026-12-16: "We still want to compare what we can
 for 2020 CD3"). Horizons can decline an ephemeris before the start of an object's span, as it now does for
@@ -97,7 +97,7 @@ initial state at the catalog epoch and its orbit-determination rows included, is
 cards and in the summary, counted against no tool, and `ci-check` counts and names them as a note, not an
 invariant failure. The mint report lists every sealed refusal by key with its boundary (`--sealed-report`).
 Tests: `scripts/tests/test_horizons_mint.py`, `src/horizons_ref.rs`, `src/plan.rs`, `src/report.rs`,
-`src/report/cards.rs`, `src/bin/cli.rs`; real responses in `fixtures/known-answers/horizons-span/`.
+`src/report/cards.rs`, `src/bin/cli.rs`.
 
 TT and TDB (owner's list 2026-12-15): the harness holds no series. A TT or UTC epoch is moved to TDB by the
 engine (`Engine::tdb_minus_tt_seconds`: the engine's UTC-TDB minus the exact TAI offset and 32.184 s, the

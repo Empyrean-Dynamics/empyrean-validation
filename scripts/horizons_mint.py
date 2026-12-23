@@ -10,7 +10,7 @@ tool the suite is validating. This client forms its own requests:
   to 12 decimals (86 ns), never through a float. Horizons parses a Julian-date TLIST into a binary64
   float and computes at the nearest double, which lies on a 40.2 us grid at JD 2.46e6 (the instant
   computed is up to 20.1 us from the one sent); an MJD input is not quantized that way (a live probe
-  measured it within 0.7 us, see `fixtures/known-answers/horizons-probe/`). Vectors: the TDB epoch,
+  measured it within 0.7 us; its rows are in the tests). Vectors: the TDB epoch,
   `TIME_TYPE=TDB`; `REF_PLANE=FRAME` (the Horizons default is the ecliptic) with `REF_SYSTEM=ICRF`;
 - observer ephemerides: the epoch is converted from TDB to TT with the IAU SOFA `erfa.dtdb` (pyerfa,
   pinned in `scripts/requirements-mint.txt`; independent of the engine and of the harness's own
@@ -92,7 +92,7 @@ def epoch_bound_days(printed_jd: Decimal, sent_decimals: int = SENT_MJD_DECIMALS
     Total 63.4 us at JD 2.46e6. The spacing is `math.ulp` of the printed JD, never a constant.
     Evidence: rehearsal 2 (run 49902876909) printed JD 2460652.500000008 for a JD sent as
     2460652.5000000086, 51.8 us off, which is 18.8 us of binary64 quantization plus 33 us of print
-    rounding; the live probe in `fixtures/known-answers/horizons-probe/` held the model on 10 of 10
+    rounding; the live probe (its rows are in the tests) held the model on 10 of 10
     rows, in both input modes."""
     print_half = Decimal(10) ** -PRINTED_JD_DECIMALS / 2
     spacing_half = Decimal(math.ulp(float(printed_jd))) / 2  # a float's decimal expansion is exact

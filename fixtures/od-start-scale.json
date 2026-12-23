@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "kete_version": "3.3.0",
-  "snapshot_id": "2026-12-17-c3f7d9c4ccea",
-  "measured_utc": "2026-12-17",
+  "snapshot_id": "2026-12-22-ccf863b4fa47",
+  "measured_utc": "2026-12-22",
   "script": "scripts/measure_od_start_scale.py",
   "objects": {
     "103P/Hartley 2": {
@@ -10,7 +10,7 @@
       "iod_epoch_mjd_tdb": 60793.330893350765,
       "position_offset_km": 23790690.184843916,
       "velocity_offset_km_s": 0.7547104590157627,
-      "n_observations": 9764
+      "n_observations": 9031
     },
     "1I/'Oumuamua": {
       "status": "measured",
@@ -66,7 +66,7 @@
       "iod_epoch_mjd_tdb": 58271.57417841302,
       "position_offset_km": 283.5453002194851,
       "velocity_offset_km_s": 0.07078443434520841,
-      "n_observations": 18
+      "n_observations": 17
     },
     "2020 AV2": {
       "status": "measured",
@@ -91,10 +91,10 @@
     },
     "2021 PH27": {
       "status": "measured",
-      "iod_epoch_mjd_tdb": 60502.9617607384,
-      "position_offset_km": 45850485.522602536,
-      "velocity_offset_km_s": 21.39110836290575,
-      "n_observations": 105
+      "iod_epoch_mjd_tdb": 61288.75043035345,
+      "position_offset_km": 16267807.501955593,
+      "velocity_offset_km_s": 7.877463920914703,
+      "n_observations": 107
     },
     "2023 CX1": {
       "status": "measured",
@@ -140,94 +140,94 @@
     },
     "2026 FQ12": {
       "status": "measured",
-      "iod_epoch_mjd_tdb": 61137.07810076,
-      "position_offset_km": 1768167.4426655541,
-      "velocity_offset_km_s": 1.6851960074994514,
-      "n_observations": 137
+      "iod_epoch_mjd_tdb": 61140.056250759866,
+      "position_offset_km": 2203554.6267038193,
+      "velocity_offset_km_s": 1.710267174584574,
+      "n_observations": 142
     },
     "2I/Borisov": {
       "status": "measured",
       "iod_epoch_mjd_tdb": 59122.27054772386,
       "position_offset_km": 239967.0480493903,
       "velocity_offset_km_s": 0.02242702582617484,
-      "n_observations": 3350
+      "n_observations": 3349
     },
     "2P/Encke": {
       "status": "measured",
-      "iod_epoch_mjd_tdb": 60973.28593382472,
-      "position_offset_km": 1061587.894562789,
-      "velocity_offset_km_s": 0.01665619708131719,
-      "n_observations": 5860
+      "iod_epoch_mjd_tdb": 61392.82027990185,
+      "position_offset_km": 2326974.2634210247,
+      "velocity_offset_km_s": 0.2648379765080334,
+      "n_observations": 2385
     },
     "3I/ATLAS": {
       "status": "measured",
-      "iod_epoch_mjd_tdb": 61144.97396974126,
-      "position_offset_km": 194818232.53780004,
-      "velocity_offset_km_s": 19.01579250279268,
-      "n_observations": 8421
+      "iod_epoch_mjd_tdb": 61175.275167074986,
+      "position_offset_km": 304828674.9648465,
+      "velocity_offset_km_s": 23.09247780848804,
+      "n_observations": 4182
     },
     "46P/Wirtanen": {
       "status": "measured",
       "iod_epoch_mjd_tdb": 60288.8000407326,
       "position_offset_km": 55004919.0944944,
       "velocity_offset_km_s": 3.1593562835776594,
-      "n_observations": 7492
+      "n_observations": 5507
     },
     "67P": {
       "status": "measured",
-      "iod_epoch_mjd_tdb": 60060.125470758416,
-      "position_offset_km": 18953193.240321957,
-      "velocity_offset_km_s": 0.6557618287214858,
-      "n_observations": 11134
+      "iod_epoch_mjd_tdb": 60847.22072920576,
+      "position_offset_km": 78580674.4711177,
+      "velocity_offset_km_s": 1.501867577498393,
+      "n_observations": 9800
     },
     "96P/Machholz": {
       "status": "measured",
       "iod_epoch_mjd_tdb": 60505.23071971908,
       "position_offset_km": 13929167.891694251,
       "velocity_offset_km_s": 0.4250165507142759,
-      "n_observations": 1483
+      "n_observations": 688
     },
     "Achilles": {
       "status": "measured",
-      "iod_epoch_mjd_tdb": 61137.93542900076,
-      "position_offset_km": 531760.1600997356,
-      "velocity_offset_km_s": 0.014096537400753959,
-      "n_observations": 5150
+      "iod_epoch_mjd_tdb": 61144.095361407846,
+      "position_offset_km": 539041.3547845085,
+      "velocity_offset_km_s": 0.01419504849935636,
+      "n_observations": 5196
     },
     "Apophis": {
       "status": "measured",
       "iod_epoch_mjd_tdb": 59354.79208075395,
       "position_offset_km": 34534971.25085817,
       "velocity_offset_km_s": 2.545897094170028,
-      "n_observations": 9520
+      "n_observations": 9519
     },
     "Bennu": {
       "status": "measured",
-      "iod_epoch_mjd_tdb": 60793.855700758286,
-      "position_offset_km": 42253559.31739911,
-      "velocity_offset_km_s": 7.4408416371155965,
-      "n_observations": 603
+      "iod_epoch_mjd_tdb": 58253.78935075505,
+      "position_offset_km": 1069148.4275657344,
+      "velocity_offset_km_s": 0.17375821429414065,
+      "n_observations": 580
     },
     "C/2023 A3": {
       "status": "measured",
-      "iod_epoch_mjd_tdb": 61207.02885630261,
-      "position_offset_km": 2846414.161719872,
-      "velocity_offset_km_s": 0.03937890165326637,
-      "n_observations": 9467
+      "iod_epoch_mjd_tdb": 61187.03128686361,
+      "position_offset_km": 2779831.9948153384,
+      "velocity_offset_km_s": 0.03936537356547372,
+      "n_observations": 9534
     },
     "Chiron": {
       "status": "measured",
       "iod_epoch_mjd_tdb": 61077.29159936262,
-      "position_offset_km": 877571.8232543842,
-      "velocity_offset_km_s": 0.014144928251563505,
-      "n_observations": 5588
+      "position_offset_km": 10812723.698997213,
+      "velocity_offset_km_s": 0.15546177806191322,
+      "n_observations": 5628
     },
     "Didymos": {
       "status": "measured",
       "iod_epoch_mjd_tdb": 60733.11804007366,
-      "position_offset_km": 3835014.4289928335,
-      "velocity_offset_km_s": 0.47799139997157886,
-      "n_observations": 6034
+      "position_offset_km": 124792890.30032855,
+      "velocity_offset_km_s": 28.071707635259415,
+      "n_observations": 2080
     },
     "Duende": {
       "status": "measured",
@@ -241,91 +241,91 @@
       "iod_epoch_mjd_tdb": 61077.29021498747,
       "position_offset_km": 8727929.462588664,
       "velocity_offset_km_s": 0.29850107051607033,
-      "n_observations": 3394
+      "n_observations": 3405
     },
     "Eros": {
       "status": "measured",
-      "iod_epoch_mjd_tdb": 61137.06175400084,
-      "position_offset_km": 479498.03507140634,
-      "velocity_offset_km_s": 0.09008650697052585,
-      "n_observations": 13150
+      "iod_epoch_mjd_tdb": 59347.61448466778,
+      "position_offset_km": 30717842.754902463,
+      "velocity_offset_km_s": 3.357458638409105,
+      "n_observations": 7302
     },
     "Farnocchia": {
       "status": "measured",
       "iod_epoch_mjd_tdb": 61115.12082160404,
       "position_offset_km": 12106542.873562336,
       "velocity_offset_km_s": 0.701206016724974,
-      "n_observations": 1119
+      "n_observations": 1123
     },
     "Hektor": {
       "status": "measured",
-      "iod_epoch_mjd_tdb": 61137.97614763491,
-      "position_offset_km": 78213.79293910292,
-      "velocity_offset_km_s": 0.005718353093521411,
-      "n_observations": 6691
+      "iod_epoch_mjd_tdb": 61143.9946353659,
+      "position_offset_km": 84806.98613887139,
+      "velocity_offset_km_s": 0.006416339221200631,
+      "n_observations": 6917
     },
     "Holman": {
       "status": "measured",
       "iod_epoch_mjd_tdb": 61053.26879009558,
       "position_offset_km": 2536453.3217384266,
       "velocity_offset_km_s": 0.06829791131517182,
-      "n_observations": 4722
+      "n_observations": 4751
     },
     "Lutetia": {
       "status": "measured",
       "iod_epoch_mjd_tdb": 61129.55359856086,
       "position_offset_km": 222074.2708524812,
       "velocity_offset_km_s": 0.01680726526505148,
-      "n_observations": 6461
+      "n_observations": 6562
     },
     "Makemake": {
       "status": "measured",
       "iod_epoch_mjd_tdb": 61135.50598501926,
       "position_offset_km": 1715919.7333800765,
       "velocity_offset_km_s": 0.03175781149311555,
-      "n_observations": 5784
+      "n_observations": 5788
     },
     "Nysa": {
       "status": "measured",
       "iod_epoch_mjd_tdb": 61121.51840045862,
       "position_offset_km": 434668.67295806255,
       "velocity_offset_km_s": 0.04563179325371281,
-      "n_observations": 8300
+      "n_observations": 8424
     },
     "Parijskij": {
       "status": "measured",
-      "iod_epoch_mjd_tdb": 61134.40654751938,
-      "position_offset_km": 562835.9939199367,
-      "velocity_offset_km_s": 0.02608818760652782,
-      "n_observations": 4970
+      "iod_epoch_mjd_tdb": 61140.379507241305,
+      "position_offset_km": 554768.8308239124,
+      "velocity_offset_km_s": 0.025767977927957084,
+      "n_observations": 5010
     },
     "Patroclus": {
       "status": "measured",
       "iod_epoch_mjd_tdb": 61118.12509307405,
-      "position_offset_km": 209202.31417802034,
-      "velocity_offset_km_s": 0.013889691387125357,
-      "n_observations": 6860
+      "position_offset_km": 189746.24795517436,
+      "velocity_offset_km_s": 0.012503524795012374,
+      "n_observations": 6930
     },
     "Phaethon": {
       "status": "measured",
-      "iod_epoch_mjd_tdb": 61102.81793075707,
-      "position_offset_km": 2399175.3262618543,
-      "velocity_offset_km_s": 0.22473626548496234,
-      "n_observations": 9017
+      "iod_epoch_mjd_tdb": 61394.28507770365,
+      "position_offset_km": 1003016.919775242,
+      "velocity_offset_km_s": 0.06670211788204107,
+      "n_observations": 9561
     },
     "Toutatis": {
       "status": "measured",
       "iod_epoch_mjd_tdb": 61176.24354497949,
       "position_offset_km": 4957706.686655187,
       "velocity_offset_km_s": 0.20941498551458793,
-      "n_observations": 7122
+      "n_observations": 7155
     },
     "Varuna": {
       "status": "measured",
-      "iod_epoch_mjd_tdb": 61108.54437381355,
-      "position_offset_km": 3133987.429718843,
-      "velocity_offset_km_s": 0.1337819375072069,
-      "n_observations": 940
+      "iod_epoch_mjd_tdb": 61108.59124057274,
+      "position_offset_km": 5575.957649999736,
+      "velocity_offset_km_s": 0.009783705216492996,
+      "n_observations": 942
     }
   }
 }

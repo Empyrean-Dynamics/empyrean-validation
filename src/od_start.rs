@@ -976,6 +976,50 @@ mod tests {
         );
     }
 
+    /// The start's size is measured on the observations the OD tools get: the pinned files cut to
+    /// JPL's arc and the observation floor, never the whole history. kete's ingestion leaves out a
+    /// few rows of the cut (at most 1 percent), and can add none. Mutation: point
+    /// `measure_od_start_scale.py` back at `fixtures/psv` and re-measure (Eros: 18,670 against 7,302).
+    #[cfg(feature = "kernel-tests")]
+    #[test]
+    fn the_scale_was_measured_on_the_cut_observations_the_tools_get() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let f = ScaleFixture::load(&root.join(FIXTURE_PATH)).expect("fixtures/od-start-scale.json");
+        let floor = crate::jpl_arc::obs_floor_day(None).expect("the registered kernel set");
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        let ledger = crate::jpl_arc::trim_dirs(
+            &root.join("fixtures/psv"),
+            &out.join("psv"),
+            &root.join("fixtures/psv-radar"),
+            &out.join("psv-radar"),
+            &root.join("fixtures/sbdb"),
+            &floor.day,
+        )
+        .expect("the pinned fixtures cut");
+        let mut wrong = Vec::new();
+        let mut checked = 0;
+        for row in ledger.iter().filter(|r| r.kind == "optical") {
+            let Some(n) = f.objects.get(&row.object).and_then(|e| e.n_observations) else {
+                continue;
+            };
+            checked += 1;
+            let (n, cut) = (n as usize, row.n_after);
+            if n > cut || n * 100 < cut * 99 {
+                wrong.push(format!(
+                    "{}: measured on {n}, the tools get {cut}",
+                    row.object
+                ));
+            }
+        }
+        assert!(checked >= 40, "only {checked} objects checked");
+        assert!(
+            wrong.is_empty(),
+            "rerun `make od-fixtures` and scripts/measure_od_start_scale.py:\n{}",
+            wrong.join("\n")
+        );
+    }
+
     /// With the engine and the registered kernel set: every OD catalog object that has a measured
     /// scale and a covariance gets a start whose position offset from JPL's catalog state equals
     /// the fixture's measured IOD offset (to the scale tolerance), that is not JPL's state, that

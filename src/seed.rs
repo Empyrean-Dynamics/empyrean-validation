@@ -982,13 +982,51 @@ mod tests {
         let e = solution_pair(&rec).unwrap_err();
         assert!(e.contains("cannot be formed"), "{e}");
     }
-    /// JPL's model is read raw: the numbers below were read from the snapshot's JSON text with
-    /// Python's `json` and `float`, independently of this module and of the engine. 2P lists A1
-    /// and A2 only, so every g(r) parameter takes the Marsden water-sublimation constant; Apophis lists the
+    /// JPL's model is read raw, to the digit, from the parameters a record lists. 2P lists A1 and A2
+    /// only, so every g(r) parameter takes the Marsden water-sublimation constant; Apophis lists the
     /// inverse-square law explicitly; 2I lists DT and the law; Bennu lists AMRAT and RHO.
     #[test]
     fn jpl_nongrav_is_read_raw_from_the_record() {
-        let dir = snapshot_dir();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let inverse_square = [("ALN", "1."), ("R0", "1."), ("NM", "2."), ("NK", "0.")];
+        let write = |name: &str, own: &[(&str, &str)], law: &[(&str, &str)]| {
+            let pars: Vec<Value> = own
+                .iter()
+                .chain(law)
+                .map(|(n, v)| serde_json::json!({"name": n, "value": v}))
+                .collect();
+            let rec = serde_json::json!({"response": {"orbit": {"model_pars": pars}}});
+            std::fs::write(dir.join(cache_file_name(name)), rec.to_string()).unwrap();
+        };
+        write(
+            "2P",
+            &[
+                ("A1", "8.314699827708934E-11"),
+                ("A2", "3.273863603934421E-12"),
+            ],
+            &[],
+        );
+        write(
+            "Apophis",
+            &[("A1", "5.E-13"), ("A2", "-2.901766637153165E-14")],
+            &inverse_square,
+        );
+        write(
+            "2I",
+            &[
+                ("A1", "4.859588264027485E-8"),
+                ("A2", "1.879898690951361E-8"),
+                ("A3", "2.835503220128475E-9"),
+                ("DT", "-65.13009704907404"),
+            ],
+            &inverse_square,
+        );
+        write(
+            "Bennu",
+            &[("AMRAT", "2.635943157E-6"), ("RHO", "1191.534909615045")],
+            &[],
+        );
         let p = load_nongrav("2P", &dir).unwrap();
         assert_eq!(
             (p.a1, p.a2, p.a3),
