@@ -33,7 +33,7 @@ from pathlib import Path
 
 import pytest
 import run
-from golden import apophis_input_cov, with_seed
+from golden import apophis_input_cov, vesta_sigma_point_row, with_seed
 
 _REPO = Path(__file__).resolve().parents[3]
 # The registered kernel set (CI and every gate set EMPYREAN_DATA_DIR); never a developer's own path.
@@ -434,27 +434,6 @@ def test_a_covariance_row_with_no_seed_is_refused_by_name() -> None:
 
 # ── Perturber exclusions and declined orbits ─────────────────────────────────
 
-_PLAN = _REPO / "results" / "validation_plan.json"
-
-
-def _vesta_eph_row(tag: str) -> dict | None:
-    """Vesta's F51 dt=+365 ephemeris plan row under ``tag`` (a self-perturber
-    row: ``excluded_perturbers_naif`` names Vesta itself), read off the staged
-    plan; ``None`` when no plan is staged."""
-    if not _PLAN.exists():
-        return None
-    for r in json.loads(_PLAN.read_text()):
-        if (
-            r.get("object") == "Vesta"
-            and r.get("test_type") == "ephemeris"
-            and r.get("observer") == "F51"
-            and r.get("dt_days") == 365.0
-            and r.get("propagation_uncertainty") == tag
-        ):
-            return r
-    return None
-
-
 def test_write_declined_records_the_refusal_without_residuals() -> None:
     """A declined orbit is recorded on its row by name — ``orbit_delivered``
     false, the ``failed:<variant>`` status, the engine's text in ``notes`` — and
@@ -469,9 +448,6 @@ def test_write_declined_records_the_refusal_without_residuals() -> None:
     assert row["d_ra_arcsec"] is None
 
 
-@pytest.mark.skipif(
-    _vesta_eph_row("sigma_point_detection_on") is None, reason="no staged plan"
-)
 def test_vesta_exclusion_delivers_and_its_absence_is_a_declined_row(tmp_path, capsys) -> None:
     """From-engine, on Vesta's own self-perturber row: with the plan's exclusion
     the sigma-point ephemeris DELIVERS (the core channel's request), with a finite
@@ -479,7 +455,7 @@ def test_vesta_exclusion_delivers_and_its_absence_is_a_declined_row(tmp_path, ca
     the orbit, and the runner writes ONE declined row naming the engine's text
     (never a skip, never a NaN). Neither row carries a difference with Horizons:
     the harness derives every one (contract rule 5, no runner-computed comparison)."""
-    r = _vesta_eph_row("sigma_point_detection_on")
+    r = vesta_sigma_point_row()
     forced = dict(r, excluded_perturbers_naif=[], notes="forced")
     rows = _run([r, forced], tmp_path)
     assert len(rows) == 2, "a declined orbit is a row, not a skip"

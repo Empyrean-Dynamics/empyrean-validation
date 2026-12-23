@@ -109,17 +109,19 @@ CACHE_DIR ?= $(ROOT)/fixtures
 RESULTS_DIR := $(ROOT)/results
 # The pinned observation fixtures hold each object's whole history. The orbit-determination
 # consumers never read them: every OD tool reads the same files cut to JPL's solution arc
-# (`od-fixtures`, `empyrean-validation trim-psv`), $(FIXTURES_PSV) and $(FIXTURES_PSV_RADAR).
+# (`od-fixtures`, `empyrean-validation trim-psv`), $(FIXTURES_PSV) and $(FIXTURES_PSV_RADAR). The two are
+# siblings named `psv` and `psv-radar`, like the pinned pair: the rust, python and cli runners are handed
+# the first and read the second as `../psv-radar`.
 # The walk-forward arms (windows, walk, synthesize) read the whole history, $(PINNED_PSV), through the
 # same observation floor `trim-psv` applies (read from the kernel set's Earth-orientation file).
 # The mint keeps the whole history in the snapshot.
 PINNED_PSV := $(ROOT)/fixtures/psv
 PINNED_PSV_RADAR := $(ROOT)/fixtures/psv-radar
-FIXTURES_PSV := $(RESULTS_DIR)/psv-od
+FIXTURES_PSV := $(RESULTS_DIR)/od-inputs/psv
 OD_ARCS := $(RESULTS_DIR)/od-arcs.json
 # Radar-augmented fixtures (optical + ADES <radar> table) for the objects with
 # radar astrometry; drives the find_orb radar-OD reference pass.
-FIXTURES_PSV_RADAR := $(RESULTS_DIR)/psv-radar-od
+FIXTURES_PSV_RADAR := $(RESULTS_DIR)/od-inputs/psv-radar
 # The inputs snapshot (SBDB, Horizons, ADES PSVs) is not in git:
 # fixtures/manifest.json (tracked) pins one immutable snapshot in the suite's
 # public validation bucket (gs://empyrean-validation/inputs/<id>/), and
@@ -1288,7 +1290,7 @@ run-findorb: $(ASSIST_PY) check-plan fixtures od-fixtures check-data-dir
 	@echo "──── find_orb: radar-augmented OD reference (psv-radar) ─"
 	@$(ASSIST_PY) $(EMP_VAL_RUNNERS)/findorb/run_findorb.py $(FIXTURES_PSV_RADAR) \
 	    --output $(FINDORB_RADAR_OUT) --fo-binary $(FO_BIN) \
-	    --data-dir $(FINDORB_DATA_DIR) --test-type orbit_determination_radar
+	    --data-dir $(FINDORB_DATA_DIR) --plan $(PLAN) --test-type orbit_determination_radar
 
 # ── OpenOrb (oorb) external comparison — propagation + ephemeris ─
 # Independent Fortran implementation (Granvik et al., University of

@@ -2326,6 +2326,35 @@ fn od_failure_row(
     row
 }
 
+/// The radar-augmented fixture of `obj`: a file in `psv-radar`, the sibling of the optical
+/// `fixtures_dir`. `None` for an object with no radar astrometry; an error naming the path when the
+/// catalog lists the object as having some and no file is there.
+fn radar_fixture(
+    fixtures_dir: &std::path::Path,
+    obj: &ValidationObject,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let dir = fixtures_dir
+        .parent()
+        .map(|p| p.join("psv-radar"))
+        .ok_or_else(|| format!("{} has no parent directory", fixtures_dir.display()))?;
+    let found = [
+        obj.name.to_string(),
+        obj.name.replace('/', "_"),
+        obj.mpc_designation.to_string(),
+    ]
+    .into_iter()
+    .map(|stem| dir.join(format!("{stem}.psv")))
+    .find(|p| p.exists());
+    if found.is_none() && empyrean_validation::catalog::has_radar_fixture(obj.name) {
+        return Err(format!(
+            "{}: the catalog lists radar astrometry for this object and there is no file at {}",
+            obj.name,
+            dir.join(format!("{}.psv", obj.name)).display()
+        ));
+    }
+    Ok(found)
+}
+
 /// Second OD pass: **optical + radar**, for the objects that have a
 /// radar-augmented fixture in `fixtures/psv-radar/`.
 ///
@@ -2343,10 +2372,11 @@ fn od_failure_row(
 /// onto rows that could not exist. Reachability is the whole point of pulling
 /// it out here.
 ///
-/// Objects with no radar fixture (45 of 50) return no rows — that is an
-/// absence, not a failure. Every other outcome is a row: a fixture present but
-/// unreadable, unparseable, carrying no radar records, or failing to converge
-/// is a failure with a reason, never a log line.
+/// Objects with no radar astrometry (45 of 50) return no rows. An object on the
+/// catalog's radar list whose fixture is absent is an error naming the path: the
+/// input is missing, and the run stops. Every other outcome is a row: a fixture
+/// present but unreadable, unparseable, carrying no radar records, or failing to
+/// converge is a failure with a reason, never a log line.
 #[allow(clippy::too_many_arguments)]
 fn run_radar_od(
     ctx: &Context,
@@ -2357,7 +2387,7 @@ fn run_radar_od(
     tier_str: &str,
     engine_version: Option<String>,
     timestamp: &str,
-) -> Vec<ValidationResult> {
+) -> Result<Vec<ValidationResult>, String> {
     let mut results: Vec<ValidationResult> = Vec::new();
     let excluded_naif_r: Vec<i32> = od_config
         .excluded_perturbers
@@ -2377,22 +2407,10 @@ fn run_radar_od(
         )
     };
 
-    let Some(radar_psv) = fixtures_dir
-        .parent()
-        .map(|p| p.join("psv-radar"))
-        .into_iter()
-        .flat_map(|d| {
-            [
-                d.join(format!("{}.psv", obj.name)),
-                d.join(format!("{}.psv", obj.name.replace('/', "_"))),
-                d.join(format!("{}.psv", obj.mpc_designation)),
-            ]
-        })
-        .find(|p| p.exists())
-    else {
-        // No radar fixture for this object — the normal case for the bulk of
+    let Some(radar_psv) = radar_fixture(fixtures_dir, obj)? else {
+        // No radar astrometry for this object — the normal case for the bulk of
         // the catalog. Nothing to report.
-        return results;
+        return Ok(results);
     };
 
     let psv_r = match std::fs::read_to_string(&radar_psv) {
@@ -2406,7 +2424,7 @@ fn run_radar_od(
                 "read radar PSV {}: {e}",
                 radar_psv.display()
             )));
-            return results;
+            return Ok(results);
         }
     };
     let obs_r = match ctx.read_ades(&psv_r) {
@@ -2420,7 +2438,7 @@ fn run_radar_od(
                 "parse radar PSV {}: {e}",
                 radar_psv.display()
             )));
-            return results;
+            return Ok(results);
         }
     };
     if obs_r.radar_len() == 0 {
@@ -2435,7 +2453,7 @@ fn run_radar_od(
         ));
         row.n_obs_used = Some(obs_r.len() as u32);
         results.push(row);
-        return results;
+        return Ok(results);
     }
 
     eprintln!(
@@ -2480,7 +2498,7 @@ fn run_radar_od(
             // alongside it.
             row.emp_time_ms = Some(ms_fail);
             results.push(row);
-            return results;
+            return Ok(results);
         }
     };
     let ms_r = t0r.elapsed().as_secs_f64() * 1000.0;
@@ -2707,7 +2725,7 @@ fn run_radar_od(
         notes: format!("optical+radar ({} radar obs)", obs_r.radar_len()),
         ..ValidationResult::empty()
     });
-    results
+    Ok(results)
 }
 
 /// The note every `orbit_determination_transport` row carries. The plan row
@@ -3159,7 +3177,7 @@ pub fn run_od_validation(
                 &tier_str,
                 engine_version.clone(),
                 &timestamp,
-            ));
+            )?);
 
             // Emit a failure row for any way the optical fixture fails to become
             // observations. See `od_failure_row` for why these are rows and not
@@ -3955,6 +3973,32 @@ pub(crate) fn capture_orbit(
 
 #[cfg(test)]
 mod tests {
+    /// The radar fixture is `psv-radar/<object>.psv` beside the optical folder. A listed radar
+    /// object without its file is an error naming the path (hosted run 51205567358 returned no
+    /// radar rows and no error); an object with no radar astrometry is `None`. Mutation: return
+    /// `Ok(None)` for a listed object and the first assertion fails.
+    #[test]
+    fn a_listed_radar_object_without_its_fixture_is_an_error_naming_the_path() {
+        let objs = empyrean_validation::catalog::filter_by_name(&["Apophis", "2018 LA"]);
+        let get = |name: &str| {
+            *objs
+                .iter()
+                .find(|o| o.name == name)
+                .expect("in the catalog")
+        };
+        let tmp = std::env::temp_dir().join(format!("radar-fixture-{}", std::process::id()));
+        let optical = tmp.join("psv");
+        std::fs::create_dir_all(&optical).unwrap();
+        let e = radar_fixture(&optical, get("Apophis")).unwrap_err();
+        assert!(e.contains("Apophis") && e.contains("psv-radar"), "{e}");
+        assert_eq!(radar_fixture(&optical, get("2018 LA")).unwrap(), None);
+        let file = tmp.join("psv-radar/Apophis.psv");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(radar_fixture(&optical, get("Apophis")).unwrap(), Some(file));
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
     /// An object with no reference in the pinned snapshot is named and the run continues with
     /// the others; two failures are two names. Mutation: return the first error and the second
     /// object is never loaded.

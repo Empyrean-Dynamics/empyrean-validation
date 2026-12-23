@@ -304,7 +304,6 @@ that tool's leg (`make test-runner`, which fails a leg that skips), `runners/sun
 - `runners/kete/tests/test_run_kete.py`: "set KETE_DATA_DIR" (runs in the kete leg)
 - `runners/jorbit/tests/test_jorbit_offline.py`: "jorbit not installed" (runs in the jorbit leg)
 - `runners/jorbit/tests/test_run_jorbit.py`: "set JORBIT_DATA_DIR" (runs in the jorbit leg)
-- `runners/cli/tests/test_drive_products.py`: "cli runner, data dir or staged plan unavailable" (runs in the cli channel leg, `make test-channel-runner`)
 - `runners/cli/tests/test_drive_products.py`: "cli binary or data dir unavailable (offline unit tests still run)" (runs in the cli channel leg, `make test-channel-runner`)
 - `runners/cli/tests/test_drive_products.py`: "cli binary / data dir / 2018 LA fixture unavailable" (runs in the cli channel leg, `make test-channel-runner`)
 - `runners/cli/tests/test_drive_products.py`: "cli binary or data dir unavailable" (runs in the cli channel leg, `make test-channel-runner`)

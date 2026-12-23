@@ -63,6 +63,7 @@ import statistics
 import sys
 import tempfile
 import time
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -488,8 +489,8 @@ def main() -> int:
             n_unsupported += 1
             continue
         jobs.append((r, new))
-    if n_unsupported:
-        print(f"{n_unsupported} rows named unsupported: {SELF_PERTURBER_UNSUPPORTED}", file=sys.stderr)
+    for reason, n in Counter(r["oorb_unsupported"] for r in out_rows if r.get("oorb_unsupported")).items():
+        print(f"{n} rows named unsupported: {reason}", file=sys.stderr)
 
     work_items = [(r.get("test_type"), r) for r, _new in jobs]
     if args.jobs <= 1:

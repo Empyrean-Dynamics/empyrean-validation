@@ -7,7 +7,7 @@ started from an IOD-sized random offset of JPL's orbit instead (`src/od_start.rs
 measures the size.
 
 For every optical OD fixture, on the SAME observations the suite gives the OD tools: the pinned
-snapshot's files cut to JPL's arc and the observation floor (`results/psv-od`, made by
+snapshot's files cut to JPL's arc and the observation floor (`results/od-inputs/psv`, made by
 `make od-fixtures`), never the whole history in `fixtures/psv`, read by kete's own ADES ingestion
 rules with EFCC18 debiasing (`runners/kete`):
 
@@ -70,7 +70,7 @@ def iod_of_fixture(rk, psv_path: Path, debias) -> dict:
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--data-dir", type=Path, required=True, help="the kete folder of the registered data (kernels and bias.dat)")
-    p.add_argument("--fixtures-dir", type=Path, default=ROOT / "results" / "psv-od", help="the cut fixtures the OD tools read (`make od-fixtures`)")
+    p.add_argument("--fixtures-dir", type=Path, default=ROOT / "results" / "od-inputs" / "psv", help="the cut fixtures the OD tools read (`make od-fixtures`)")
     p.add_argument("--output", type=Path, default=ROOT / "fixtures" / "od-start-scale.json")
     p.add_argument("--kete-iod", type=Path, default=ROOT / "results" / "od-start-kete-iod.json", help="the intermediate file the engine step reads")
     p.add_argument("--bin", type=Path, default=ROOT / "target" / "debug" / "empyrean-validation", help="the built empyrean-validation binary")

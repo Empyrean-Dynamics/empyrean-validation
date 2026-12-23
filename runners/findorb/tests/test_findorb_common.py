@@ -519,3 +519,22 @@ def test_the_settings_state_that_the_timer_includes_program_start_up(tmp_path):
     say so in one line. Mutation: drop the `timer` key and this fails."""
     rec = FC.settings_record(_data_dir(tmp_path), debiasing=True)
     assert "program start-up included" in rec["timer"] and "\n" not in rec["timer"]
+
+
+def test_only_the_objects_the_plan_fits_are_fitted() -> None:
+    """A run over a few objects fits those only: hosted run 51205567358 asked for two objects and
+    find_orb fitted all 50, which `ci-check` names UNMATCHED and fails. Both passes read the plan.
+    Mutation: return every file, or drop `--plan` from the radar pass, and this fails."""
+    plan = [
+        {"object": "Apophis", "test_type": "orbit_determination"},
+        {"object": "Apophis", "test_type": "orbit_determination_radar"},
+        {"object": "2P/Encke", "test_type": "orbit_determination"},
+        {"object": "Eros", "test_type": "propagation"},
+    ]
+    files = [Path(f"{n}.psv") for n in ("2P_Encke", "Apophis", "Bennu", "Eros")]
+    fitted = lambda tt: [p.stem for p in OD.fixtures_the_plan_asks_for(files, plan, tt)]  # noqa: E731
+    assert fitted("orbit_determination") == ["2P_Encke", "Apophis"]
+    assert fitted("orbit_determination_radar") == ["Apophis"]
+    recipe = (REPO / "Makefile").read_text().split("\nrun-findorb:")[1].split("\n\n")[0]
+    calls = recipe.split("run_findorb.py")[1:]
+    assert len(calls) == 2 and all("--plan $(PLAN)" in c for c in calls)

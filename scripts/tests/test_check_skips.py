@@ -67,7 +67,6 @@ SKIPPED [1] runners/cli/tests/test_drive_products.py:321: cli binary / data dir 
 SKIPPED [1] runners/cli/tests/test_drive_products.py:409: cli binary or data dir unavailable
 SKIPPED [1] runners/cli/tests/test_drive_products.py:768: c runner or data dir unavailable
 SKIPPED [1] runners/cli/tests/test_reps_override.py:152: daemon binary or data dir unavailable
-SKIPPED [1] runners/cli/tests/test_drive_products.py:644: cli runner, data dir or staged plan unavailable
 SKIPPED [1] runners/sunstate/tests/test_de440_sun.py:39: set DE440_BSP to a de440.bsp
 """
     assert cs.unnamed(today, NAMED) == []

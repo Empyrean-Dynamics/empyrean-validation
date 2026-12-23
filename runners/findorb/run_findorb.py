@@ -485,6 +485,13 @@ def plan_spec(plan_rows: list) -> tuple:
     return planned, epochs, {k: sorted(v) for k, v in dts.items()}, sorted(codes)
 
 
+def fixtures_the_plan_asks_for(psv_files: list, plan_rows: list, test_type: str) -> list:
+    """The fixtures of the objects the plan has a ``test_type`` row for, in the given order: a run
+    over a few objects fits those and nothing else (a fit no plan row takes fails the gate by name)."""
+    wanted = {r.get("object") for r in plan_rows if r.get("test_type") == test_type}
+    return [p for p in psv_files if p.stem.replace("_", "/") in wanted]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Run find_orb OD on PSV observation files"
@@ -514,9 +521,10 @@ def main() -> int:
     )
     parser.add_argument(
         "--plan", type=str, default=None,
-        help="Validation plan JSON. When given, each fitted orbit is also "
-             "propagated by find_orb to the plan's epochs: geocentric state "
-             "vectors (propagation axis) and per-site RA/Dec (ephemeris axis) "
+        help="Validation plan JSON. When given, only the objects the plan has a "
+             "--test-type row for are fitted, and in the optical pass each fitted "
+             "orbit is also propagated by find_orb to the plan's epochs: geocentric "
+             "state vectors (propagation axis) and per-site RA/Dec (ephemeris axis) "
              "are emitted alongside the OD row.",
     )
     args = parser.parse_args()
@@ -562,6 +570,16 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+
+    if args.plan:
+        n_all = len(psv_files)
+        psv_files = fixtures_the_plan_asks_for(psv_files, plan_rows, args.test_type)
+        print(f"  {len(psv_files)} of {n_all} fixtures have a planned {args.test_type} row")
+        # A run over objects without radar astrometry has no radar fit to make; an optical pass
+        # with nothing to fit is a failure.
+        if not psv_files and args.test_type == "orbit_determination":
+            print(f"ERROR: no fixture in {psv_dir} is of an object the plan fits.", file=sys.stderr)
+            return 1
 
     print(f"find_orb OD Validation")
     print(f"  Binary: {fo_binary}")

@@ -14,8 +14,8 @@ MAKEFILE = (ROOT / "Makefile").read_text()
 
 
 def test_the_od_consumers_read_the_cut_fixtures_and_the_pinned_ones_stay_pinned():
-    assert "FIXTURES_PSV := $(RESULTS_DIR)/psv-od" in MAKEFILE
-    assert "FIXTURES_PSV_RADAR := $(RESULTS_DIR)/psv-radar-od" in MAKEFILE
+    assert "FIXTURES_PSV := $(RESULTS_DIR)/od-inputs/psv\n" in MAKEFILE
+    assert "FIXTURES_PSV_RADAR := $(RESULTS_DIR)/od-inputs/psv-radar\n" in MAKEFILE
     assert "PINNED_PSV := $(ROOT)/fixtures/psv\n" in MAKEFILE
     # The history readers: windows, walk and synth use the pinned files (there is no local mint).
     for pattern in (
@@ -23,6 +23,27 @@ def test_the_od_consumers_read_the_cut_fixtures_and_the_pinned_ones_stay_pinned(
         r"walk --manifest \$\(WALK_MANIFEST\)[^\n]*--fixtures-dir \$\(PINNED_PSV\)",
     ):
         assert re.search(pattern, MAKEFILE), pattern
+
+
+def test_the_cut_radar_folder_is_where_the_channel_runners_look_for_it():
+    """The rust, python and cli runners take the optical folder and read the radar one as its
+    sibling `psv-radar`. The first cut layout named it `psv-radar-od`: no runner found it, and the
+    channels' radar fits were gone (hosted run 51205567358). Mutation: rename either folder, or
+    leave one out of the plan artifact the legs download, and this fails."""
+    def var(name):
+        return pathlib.PurePosixPath(re.search(rf"^{name} := (\S+)$", MAKEFILE, re.M).group(1))
+
+    optical, radar = var("FIXTURES_PSV"), var("FIXTURES_PSV_RADAR")
+    assert radar == optical.parent / "psv-radar"
+    for rel, look in {
+        "runners/rust/src/runner.rs": '.map(|p| p.join("psv-radar"))',
+        "runners/python/run.py": 'args.fixtures_dir.parent / "psv-radar"',
+        "runners/cli/drive.py": 'args.fixtures_dir.parent / "psv-radar"',
+    }.items():
+        assert look in _src(rel), rel
+    workflow = _src(".github/workflows/validation.yml")
+    for d in (optical, radar):
+        assert f"empyrean-validation/{str(d).replace('$(RESULTS_DIR)', 'results')}/*\n" in workflow, d
 
 
 def test_every_od_entry_point_builds_or_checks_the_cut_fixtures_first():
