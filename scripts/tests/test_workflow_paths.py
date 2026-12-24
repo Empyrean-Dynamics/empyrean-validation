@@ -70,3 +70,31 @@ def test_the_script_names_every_missing_path_and_passes_when_all_exist(tmp_path)
     assert "b.json" in r.stderr and "c.json" in r.stderr and "a.json was not" not in r.stderr
     assert run().returncode == 2
     assert run(str(tmp_path)).returncode == 1, "a directory is not a file the leg wrote"
+
+
+# What the reduce job makes itself, or stages from the channel artifacts under a checked name
+# (scripts/stage_channels.py). Every other results file its recipe reads must come with an artifact.
+STAGED = {f"validation_{c}{r}.json" for r in ("", "_radar") for c in (
+    "python", "c", "cli", "core", "assist", "findorb", "oorb", "kete", "jorbit", "grss", "orbfit",
+    "layup", "adam-core", "adam-core-rust")}
+MADE_BY_REDUCE = {"validation_core_merged.json", "validation_rust_merged.json",
+                  "validation_catalog_od_compare.jsonl", "validation_summary.json"}
+
+
+def test_every_results_file_reduce_reads_is_in_the_artifact_it_downloads():
+    """`report --od-arcs` read a ledger only the `plan` artifact carried, and reduce downloads
+    `prep-plan-and-rust`: hosted run 51298704815 failed at its last job. The recipe is expanded by
+    make itself, so a new input is seen without editing this test. Mutation: take od-arcs.json out of
+    the prep-plan-and-rust upload, or add an input to the recipe, and this fails."""
+    dry = subprocess.run(
+        ["make", "-n", "reduce", "PREBUILT_BIN=1", "PLAN_PREBUILT=1", "WITH_CORE=1",
+         f"EMPYREAN_DATA_DIR={ROOT}", f"DATA_DIR={ROOT}"],
+        cwd=ROOT, capture_output=True, text=True)
+    assert dry.returncode == 0, dry.stderr
+    named = set(re.findall(r"/results/([\w.-]+\.jsonl?)\b", dry.stdout))
+    assert {"od-arcs.json", "validation_rust_dropped.json"} <= named, named
+    needed = named - STAGED - MADE_BY_REDUCE
+    _, uploads = multi_path_uploads()
+    prep = next(paths for _, n, paths in uploads if n == "Upload plan + rust reference")
+    carried = {p.removeprefix("empyrean-validation/results/") for p in prep}
+    assert not needed - carried, f"reduce reads {sorted(needed - carried)}, which no artifact it downloads carries"

@@ -62,6 +62,23 @@ def test_every_od_entry_point_builds_or_checks_the_cut_fixtures_first():
     assert "OD_ARCS" in prebuilt and "carries no cut OD fixtures" in prebuilt
 
 
+def test_every_job_that_replays_a_plan_has_the_cut_fixtures_first():
+    """A leg with PLAN_PREBUILT=1 refuses to run without the cut observations. The channel and
+    external legs get them with the `plan` artifact; the heavy channel legs start before it exists
+    and must cut their own. Mutation: drop the heavy legs' cut step and this fails."""
+    jobs = re.split(r"^  (?=[a-z][a-z-]*:\n)", _src(".github/workflows/validation.yml").split("\njobs:\n")[1], flags=re.M)
+    replaying = {}
+    for job in jobs:
+        m = re.search(r"^\s+(?:run: )?make run-", job, re.M)
+        if m:
+            before = job[: m.start()]
+            replaying[job.split(":")[0]] = (
+                re.search(r"download-artifact@\S+\n\s+with:\n\s+name: plan\n", before) is not None
+                or re.search(r"run: make od-fixtures\b(?!.*PLAN_PREBUILT)", before) is not None)
+    assert set(replaying) == {"empyrean", "empyrean-heavy", "external"}, replaying
+    assert all(replaying.values()), replaying
+
+
 def test_kete_is_not_handed_the_tool_inputs_sidecar_for_terms():
     kete = MAKEFILE.split("$(KETE_OUT): $(PLAN)")[1].split("\n\n")[0]
     assert "--tool-inputs" not in kete

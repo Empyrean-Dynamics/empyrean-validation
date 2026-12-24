@@ -1079,7 +1079,8 @@ jobs:
             empyrean-validation/results/external-schedule.json \
             empyrean-validation/results/heavy.json \
             empyrean-validation/results/heavy-plan.json \
-            empyrean-validation/results/schedule-heavy.json
+            empyrean-validation/results/schedule-heavy.json \
+            empyrean-validation/results/od-arcs.json
       - name: Upload plan + rust reference
         uses: actions/upload-artifact@v4
         with:
@@ -1100,6 +1101,7 @@ jobs:
             empyrean-validation/results/heavy.json
             empyrean-validation/results/heavy-plan.json
             empyrean-validation/results/schedule-heavy.json
+            empyrean-validation/results/od-arcs.json
           retention-days: 30
           if-no-files-found: error
 
@@ -1346,6 +1348,11 @@ jobs:
       - name: Unpack the prebuilt binaries
         working-directory: empyrean-validation
         run: python3 scripts/prebuilt.py unpack --from prebuilt
+      # These legs start from prep, before assemble publishes the plan artifact that carries the cut
+      # observations, so each makes its own with the same function, as a reference leg does.
+      - name: Cut the OD fixtures
+        working-directory: empyrean-validation
+        run: make od-fixtures INPUTS_OFFLINE=1
       - name: Assert the prebuilt ${{ matrix.channel }} artifacts
         working-directory: empyrean-validation
         env:
