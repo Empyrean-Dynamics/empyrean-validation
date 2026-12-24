@@ -101,9 +101,11 @@ channels reproduce every way the engine propagates uncertainty. Each row's
 engine resolves the method per epoch), sigma point, seeded Monte Carlo (100
 samples) and, on the close-approach objects, a Gaussian mixture; the arm is a
 detection or timing arm. Every propagation and ephemeris row is emitted under
-every method's `detection_on` arm, and the `detection_off` and
-prebuilt-system timing arms are derived from that grid (for the `none` and
-first-order methods) by the `arm-plan` command. Orbit determination carries
+every method's `detection_on` arm. The reference runner also times the `none`
+method's propagation rows with per-step close-approach detection off
+(`none_detection_off`): the plain flight every other tool times, the arm the
+propagation timing card reads for empyrean. Its state is bit-identical to the
+`detection_on` row's, it never reaches the plan, and no other channel runs it. Orbit determination carries
 the axis on two row kinds, the fit and the post-fit transport of its
 covariance, under the same methods. The plan is the contract the channels
 consume; the external tools stay first-order comparators.
@@ -255,9 +257,11 @@ The JPL and MPC inputs (SBDB, Horizons vectors and ephemerides, ADES
 astrometry) are never queried during a run: `fixtures/manifest.json` pins one
 immutable snapshot in the suite's public bucket, and `make fixtures` fetches
 it over plain HTTPS and verifies every sha256. `make plan` strips the rust
-reference run over that snapshot into the canonical plan, and
-`make mint-inputs` mints a new snapshot into a local scratch tree (it queries
-JPL and the MPC; nothing is uploaded).
+reference run over that snapshot into the canonical plan. A snapshot is minted
+only by the manual [`mint-inputs`](.github/workflows/mint-inputs.yml) workflow
+(`workflow_dispatch`, nothing else), which pulls every product on one date:
+the MPC's whole observation history of every catalog object, the radar
+astrometry, the SBDB records and the Horizons references. There is no local mint.
 
 `cargo test` covers the schema, the catalog, the plan, the comparison kernel,
 the report renderer and the gate; it reads the fixture snapshot, so run
@@ -270,8 +274,9 @@ self-contained (read the plan JSON, emit rows in the shared schema), and the
 eight existing ones are working templates.
 
 The harness itself consumes only **public crates**: the published `empyrean`
-wrapper supplies the SBDB and Horizons query clients the plan generator uses,
-and `hyperjet` supplies the linear-algebra kernels the covariance comparison
+wrapper supplies the SBDB query client the plan generator uses (the sealed
+Horizons references are read by the suite's own reader, `src/horizons_ref.rs`,
+never through the engine), and `hyperjet` supplies the linear-algebra kernels the covariance comparison
 uses. It has no private dependencies; the private repositories enter only as
 the optional `core` reference channel (built from a sibling `empyrean-core`
 checkout when present) and as the things being validated. The distribution
@@ -288,7 +293,7 @@ badge above moves with the same pin bump, so it always states the published
 release the committed manifests point at. The committed manifests pin only
 published, tagged artifacts: the runners consume `empyrean` from crates.io
 (whose `empyrean-sys` downloads the checksum-pinned engine of that release),
-and the plan generator's JPL query clients come from the same published
+and the plan generator's SBDB client comes from the same published
 crate. The core reference channel (`validate-core`) builds from the
 `empyrean-core` ref the manifest names as `reference-core-ref`.
 

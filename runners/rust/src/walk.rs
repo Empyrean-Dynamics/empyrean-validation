@@ -1142,6 +1142,9 @@ pub struct WalkArgsResolved<'a> {
     pub arms: Vec<ArmSpec>,
     pub only: Vec<String>,
     pub fixtures_dir: PathBuf,
+    /// The observation floor (`jpl_arc::obs_floor_day`): the fixtures are read through it, the
+    /// same cut the window manifest was generated with.
+    pub obs_floor: String,
     pub tier: empyrean::ForceModelTier,
     /// Uncertainty-transport modes for the prediction step. `Linear` is
     /// the base series; each additional mode multiplies the prediction
@@ -1281,7 +1284,7 @@ pub fn run_walk(
     for obj in &selected {
         per_object.insert(
             obj.object.as_str(),
-            load_fit_observations(ctx, obj, &args.fixtures_dir)?,
+            load_fit_observations(ctx, obj, &args.fixtures_dir, &args.obs_floor)?,
         );
         let ex = excluded_perturbers_for(&obj.object)?;
         if !ex.is_empty() {
@@ -1364,6 +1367,7 @@ fn load_fit_observations(
     ctx: &Context,
     obj: &ObjectWindows,
     fixtures_dir: &Path,
+    obs_floor: &str,
 ) -> Result<Vec<empyrean::Observation>, String> {
     let candidates = [
         fixtures_dir.join(format!("{}.psv", obj.object)),
@@ -1374,8 +1378,7 @@ fn load_fit_observations(
         .iter()
         .find(|p| p.exists())
         .ok_or_else(|| format!("{}: no PSV fixture found", obj.object))?;
-    let text =
-        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let text = empyrean_validation::jpl_arc::read_floored_psv(path, obs_floor)?;
     let parsed = ctx
         .read_ades(&text)
         .map_err(|e| format!("{}: read_ades: {e}", obj.object))?;
@@ -1516,6 +1519,9 @@ fn run_shard(
                     chi2: Some(r.summary.chi2),
                     reduced_chi2: Some(r.summary.reduced_chi2),
                     fit_epoch_mjd_tdb: Some(w.cut_mjd_tdb),
+                    fit_epoch: None,
+                    fit_epoch_scale: None,
+                    fit_epoch_format: None,
                     warm_start: warm.is_some(),
                     seed_source: if warm.is_some() {
                         seed_sources::WARM_PREVIOUS.into()
@@ -1550,6 +1556,9 @@ fn run_shard(
                     chi2: None,
                     reduced_chi2: None,
                     fit_epoch_mjd_tdb: Some(w.cut_mjd_tdb),
+                    fit_epoch: None,
+                    fit_epoch_scale: None,
+                    fit_epoch_format: None,
                     warm_start: warm.is_some(),
                     seed_source: if warm.is_some() {
                         seed_sources::WARM_PREVIOUS.into()
@@ -2319,20 +2328,27 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "kernel-tests")]
     /// The suite's `2008 TC3` optical fixture (883 rows, ≥ 25 stations),
     /// loaded + fit through the same wrapper → C-ABI → core path as the suite.
-    /// Skips only if the ephemeris data tier is unavailable.
+    /// Fails by name if the ephemeris data tier is unavailable.
     fn tc3_fit(
         arm: &ArmSpec,
         preset: empyrean::WeightingPreset,
     ) -> Option<empyrean::DetermineResult> {
-        let ctx = match empyrean::Context::from_data_dir(None) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("SKIP: ephemeris data tier unavailable ({e})");
-                return None;
-            }
-        };
+        assert_eq!(
+            std::env::var("EMPYREAN_OFFLINE").as_deref(),
+            Ok("1"),
+            "EMPYREAN_OFFLINE=1 is required: this test builds an engine context"
+        );
+        let ctx = empyrean::Context::from_data_dir_with(
+            None,
+            empyrean::DataDirOptions {
+                refresh: false,
+                ..empyrean::DataDirOptions::default()
+            },
+        )
+        .expect("the registered kernel set (EMPYREAN_DATA_DIR), strict offline");
         let psv = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../fixtures/psv/2008 TC3.psv"
@@ -2349,6 +2365,7 @@ mod tests {
         Some(r)
     }
 
+    #[cfg(feature = "kernel-tests")]
     /// The delivered (law, σ-source, n) for one station's SELECTED rows,
     /// requiring the station to resolve uniformly (what the per-station
     /// provenance rollup records).
@@ -2381,6 +2398,7 @@ mod tests {
     /// This is the test the layer-build mutations trip (drop the build → the
     /// listed stations fall to the global law; swap the two laws → the per-
     /// station laws disagree).
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn mixed_law_per_station_resolution_lands_without_a_preset() {
         let arm = mixed_law_arm(vec![
@@ -2437,6 +2455,7 @@ mod tests {
     /// so a regression BACK to preset-first is exactly what flips this test.
     /// The per-station LAW lands regardless of preset (the law resolves on a
     /// pass separate from σ).
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn with_a_preset_a_user_rule_wins_its_station_layer_first() {
         let arm = mixed_law_arm(vec![
@@ -2490,6 +2509,7 @@ mod tests {
     /// taking the first. The bound is the median of the station's own
     /// selected-row epochs (measured from a prior unbounded fit), so the split
     /// is guaranteed to land on both sides.
+    #[cfg(feature = "kernel-tests")]
     #[test]
     fn a_time_split_station_resolution_fails_loudly() {
         // Unbounded fit first: learn 084's selected-row epoch span.
@@ -2603,6 +2623,7 @@ mod tests {
             index: 7,
             cut_night: 60_000,
             cut_utc: "2023-02-25T00:00:00.000Z".into(),
+            cut_mjd_utc: 60_000.0,
             cut_mjd_tt: 60_001.000_8,
             cut_mjd_tdb: 60_001.000_8,
             intra_night: false,
@@ -2646,6 +2667,9 @@ mod tests {
             chi2: None,
             reduced_chi2: None,
             fit_epoch_mjd_tdb: Some(w.cut_mjd_tdb),
+            fit_epoch: None,
+            fit_epoch_scale: None,
+            fit_epoch_format: None,
             warm_start: false,
             seed_source: "own_iod".into(),
             covariance_trust: None,

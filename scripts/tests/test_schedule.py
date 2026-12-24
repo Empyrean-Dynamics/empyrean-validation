@@ -144,7 +144,7 @@ def test_repetitions_follow_the_channel_rules(sc):
     p_fo = row("A", "propagation", "first_order_detection_on")
     p_mc = row("A", "propagation", "monte_carlo_detection_on")
     e_mc = row("A", "ephemeris", "monte_carlo_detection_on")
-    assert [sc.reps(c, p_fo) for c in ("rust", "python", "c", "cli", "core")] == [3, 3, 3, 3, 3]
+    assert [sc.reps(c, p_fo) for c in ("rust", "python", "c", "cli", "core")] == [1, 3, 3, 3, 3]
     assert [sc.reps(c, p_mc) for c in ("rust", "python", "c", "cli", "core")] == [1, 1, 3, 3, 1]
     assert [sc.reps(c, e_mc) for c in ("rust", "python", "c", "cli", "core")] == [1, 3, 3, 3, 1]
     assert sc.reps("python", row("A", "orbit_determination")) == 1
@@ -415,7 +415,12 @@ def heavy_table(sc, plan, heavy, mark=True, minutes=45.0):
 def test_a_heavy_row_runs_once_in_each_of_its_replica_legs_priced_at_one_run(sc):
     plan, heavy = heavy_plan()
     table = heavy_table(sc, plan, heavy)
-    for ch in ("python", "c", "cli", "core", "rust"):
+    # The rust reference times every call once (the protocol every tool shares): a heavy row there
+    # is one run on one leg, never three replicas folded to a minimum.
+    legs, _, _, _, replicas = sc.pack("rust", plan, table, 5)
+    assert [leg for leg in legs if heavy in leg["rows"]] and replicas == []
+    assert sum(heavy in leg["rows"] for leg in legs) == 1 and all("reps" not in leg for leg in legs)
+    for ch in ("python", "c", "cli", "core"):
         legs, _, _, _, replicas = sc.pack(ch, plan, table, 5)
         holding = [leg for leg in legs if heavy in leg["rows"]]
         assert len(holding) == 3, ch  # the channel times it three times
@@ -623,8 +628,8 @@ def test_the_reference_heavy_row_fans_out_to_distinct_legs_with_overrides(sc, tm
     costs.write_text(json.dumps(data))
     sched, _, table = sc.build_reference_schedule(cp, op, costs, 5)
     holding = [leg for leg in sched["legs"] if heavy in leg["rows"]]
-    assert len(holding) == 3 and all(leg["reps"] == {str(heavy): 1} for leg in holding)
-    assert sched["replicas"][0]["legs"] == [leg["leg"] for leg in holding]
+    # One timed call per row in the rust reference: no replica legs, whatever the row costs.
+    assert len(holding) == 1 and sched["replicas"] == [] and all("reps" not in leg for leg in sched["legs"])
     assert sc.validate_reference(cands, ["A", "B", "C"], sched["candidates_sha256"], sched, table) == []
 
 
@@ -655,7 +660,7 @@ def test_a_small_leg_budget_still_gives_a_heavy_channel_its_replica_legs(sc, tmp
     assert len(sched["replicas"]) == 4
 
 
-def test_a_small_reference_leg_count_still_gives_the_heavy_row_its_replica_legs(sc, tmp_path):
+def test_a_small_reference_leg_count_gives_the_heavy_row_no_replica_legs(sc, tmp_path):
     cands, cp, op, costs = ref_world(sc, tmp_path)
     heavy = next(i for i, r in enumerate(cands) if r["object"] == "A" and r["test_type"] == "propagation" and r["propagation_uncertainty"] == "auto_detection_on" and r["dt_days"] == 20.0)
     data = json.loads(costs.read_text())
@@ -664,7 +669,7 @@ def test_a_small_reference_leg_count_still_gives_the_heavy_row_its_replica_legs(
     data["heavy"] = {"rows": [key]}
     costs.write_text(json.dumps(data))
     sched, _, table = sc.build_reference_schedule(cp, op, costs, 1)
-    assert len(sched["legs"]) == 3
+    assert len(sched["legs"]) == 1 and sched["replicas"] == []  # one timed call: no replica legs
     assert sc.validate_reference(cands, ["A", "B", "C"], sched["candidates_sha256"], sched, table) == []
 
 
@@ -691,3 +696,30 @@ def test_a_replica_is_priced_at_one_run_not_the_whole_best_of_three(sc):
         assert heavy in leg["rows"]
         # one 15-minute run plus the leg's share of the 0.001-minute rows
         assert 15.0 <= leg["predicted_min"] < 15.2, leg
+
+
+def test_the_detection_off_timing_arm_rows_are_scheduled_priced_and_named_as_estimates(sc, tmp_path):
+    """The rust runner lists `none_detection_off` propagation rows as candidates beside the
+    production arms; the committed cost table has never seen the arm. Every such row lands in
+    exactly one reference leg, is priced above zero at its class estimate, and is named in the
+    estimated list. Mutation: drop the arm rows from the candidates and the estimated list is empty."""
+    objs = ("A", "B", "C")
+    base = ref_candidates(*objs)
+    arm = [row(o, "propagation", "none_detection_off", dt) for o in objs for dt in (10.0, 20.0, 30.0)]
+    cands = base + arm
+    table_data = make_table(sc, make_plan(*objs) + base, {}).data  # a table that never saw the arm
+    costs = tmp_path / "costs.json"
+    costs.write_text(json.dumps(table_data))
+    cp = tmp_path / "cands.json"
+    cp.write_text(json.dumps(cands))
+    op = tmp_path / "objects.json"
+    op.write_text(json.dumps([{"name": o, "slug": o} for o in objs]))
+    for n in (1, 3):
+        sched, _, table = sc.build_reference_schedule(cp, op, costs, n)
+        rows = sorted(i for leg in sched["legs"] for i in leg["rows"])
+        assert rows == list(range(len(cands))), n
+        assert sc.validate_reference(cands, list(objs), sched["candidates_sha256"], sched, table) == [], n
+        named = [e for e in sched["estimated_rows"] if "none_detection_off" in e]
+        assert len(named) == len(arm), (n, sched["estimated_rows"])
+        price, why = table.price("rust", arm[0])
+        assert price > 0 and why

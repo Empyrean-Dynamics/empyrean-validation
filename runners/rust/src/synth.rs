@@ -48,6 +48,9 @@ pub struct SynthArgs {
     /// corrections are identically zero on `Gaia2` rows, but the manifest
     /// still records them as computed, never as absent).
     pub debias_dir: PathBuf,
+    /// The observation floor (`jpl_arc::obs_floor_day`): the real fixtures are read through it, so
+    /// no truth fit, row or window sees an observation before it.
+    pub obs_floor: String,
 }
 
 fn read_source_snapshot(fixtures_dir: &Path) -> Result<String, String> {
@@ -97,8 +100,7 @@ fn truth_for_object(
     args: &SynthArgs,
 ) -> Result<TruthProduct, String> {
     let path = resolve_fixture(&args.fixtures_dir, obj)?;
-    let text =
-        std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let text = empyrean_validation::jpl_arc::read_floored_psv(&path, &args.obs_floor)?;
     let mut table = PsvTable::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     let n_rows_source = table.rows.len();
     let n_dropped = table.drop_space_based();
@@ -471,7 +473,9 @@ pub fn run(ctx: &Context, args: &SynthArgs) -> Result<Vec<SyntheticProvenance>, 
                 bundle_nights: 1,
                 debias_dir: Some(args.debias_dir.clone()),
                 no_debias: false,
+                obs_floor: args.obs_floor.clone(),
             },
+            &empyrean_validation::adapter::ContextEngine(ctx),
         )?;
 
         let prov = SyntheticProvenance {

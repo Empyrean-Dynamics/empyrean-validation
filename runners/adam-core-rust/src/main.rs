@@ -45,26 +45,34 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// The caller-owned time-scale provider adam-core 0.8 asks for in place of the
-/// retired `ErfaTimeProvider`: it delegates to `TimeArray::rescale`, which
-/// routes every UTC edge through ERFA's absolute two-part Julian date.
-struct RescaleTime;
+/// The caller-owned time-scale provider adam-core 0.8 asks for in place of the retired
+/// `ErfaTimeProvider`. adam-core converts UTC, TAI, TT and TDB itself, with ERFA: only a pair
+/// with UT1 or GPS on either side reaches a provider (`adam_core_rs_coords` 0.8.0
+/// `src/types/time.rs`, `rescale_with_provider` and `requires_time_scale_provider`). Nothing this
+/// runner asks of adam-core needs either scale, and the third-party legs load no engine, so this
+/// provider supplies neither and refuses the pair by name. Like every other tool, adam-core
+/// reads its observations' own UTC times; the harness converts what comes back.
+struct NoUt1OrGps;
 
-impl TimeScaleProvider for RescaleTime {
+impl TimeScaleProvider for NoUt1OrGps {
     fn rescale(&self, times: &TimeArray, new_scale: TimeScale) -> Result<TimeArray, SchemaError> {
-        times.rescale(new_scale)
+        Err(SchemaError::InvalidTimeScale(format!(
+            "adam-core-rust supplies no UT1 or GPS time scale; {} to {} is not supported",
+            times.scale.as_str(),
+            new_scale.as_str()
+        )))
     }
 }
 
 const TOOL: &str = "adam-core-rust";
 const PREFIX: &str = "adam_core_rust";
-const AU_KM: f64 = 149_597_870.7;
 const AXES: [&str; 3] = ["propagation", "ephemeris", "orbit_determination"];
 
 #[derive(Debug, Default)]
 struct Args {
     plan: Option<PathBuf>,
     output: Option<PathBuf>,
+    tool_inputs: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     fixtures_dir: Option<PathBuf>,
     sigmafill: Option<PathBuf>,
@@ -77,7 +85,7 @@ struct Args {
 }
 
 const USAGE: &str = "run-adam-core-rust --plan PLAN.json --output OUT.json --data-dir <third-party>/adam-core-rust \
---fixtures-dir fixtures/psv --sigmafill runners/sigmafill/fill_json.py [--python python3] \
+--fixtures-dir fixtures/psv --sigmafill runners/sigmafill/fill_json.py --tool-inputs validation_tool_inputs.json [--python python3] \
 [--only propagation,ephemeris,orbit_determination] [--objects A,B] [--timeout-min 30]";
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -104,6 +112,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         match flag.as_str() {
             "--plan" | "--input" => a.plan = Some(val.into()),
             "--output" => a.output = Some(val.into()),
+            "--tool-inputs" => a.tool_inputs = Some(val.into()),
             "--data-dir" => a.data_dir = Some(val.into()),
             "--fixtures-dir" => a.fixtures_dir = Some(val.into()),
             "--sigmafill" => a.sigmafill = Some(val.into()),
@@ -140,8 +149,28 @@ fn put(row: &mut Map<String, Value>, fields: Map<String, Value>) {
     }
 }
 
-fn num(x: f64) -> Option<Value> {
-    x.is_finite().then(|| json!(x))
+/// The reason a fit that reached the per-fit wall cap is named "not attempted" with: the
+/// timeout and its limit, never a bare failure.
+fn timeout_reason(timeout_min: f64) -> String {
+    format!("timed out after {timeout_min} min")
+}
+
+/// The timing protocol's warm-up: the first call of a kind (`propagation`, `ephemeris`) in the
+/// process runs once, untimed, before the timer starts, on the first object; every call is then
+/// timed once. One warm-up per process and kind, never per object: a per-object warm-up lets the
+/// timed call reuse caches warmed for that object, which no other tool gets.
+fn warm_up_once(kind: &str, call: impl FnOnce()) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static WARMED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let first = WARMED
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .expect("warm-up set")
+        .insert(kind.to_string());
+    if first {
+        call();
+    }
 }
 
 fn ms(t0: Instant) -> Value {
@@ -209,6 +238,19 @@ fn self_perturber_fields(row: &Value) -> Option<Map<String, Value>> {
     Some(out)
 }
 
+/// adam-core's propagated position, labelled as adam-core holds it (SSB, equatorial, checked by
+/// the caller) at the epoch and scale its own coordinates carry, never the epoch requested.
+fn native_state_record(own_times: &TimeArray, pos: &[f64]) -> Value {
+    json!({
+        "frame": "icrf",
+        "origin": "ssb",
+        "time_scale": own_times.scale.as_str().to_lowercase(),
+        "distance_unit": "au",
+        "epoch_mjd": own_times.epochs[0].mjd(),
+        "pos": pos,
+    })
+}
+
 fn propagation(row: &Value, assist: &AssistPropagator) -> Map<String, Value> {
     if let Some(out) = self_perturber_fields(row) {
         return out;
@@ -228,11 +270,17 @@ fn propagation(row: &Value, assist: &AssistPropagator) -> Map<String, Value> {
         };
         let request =
             PropagationRequest::new(&orbits, &times, options).map_err(|e| e.to_string())?;
+        // One untimed warm-up per process (the first object), then the propagate call alone is
+        // timed once (the request is built before the timer).
+        warm_up_once("propagation", || {
+            let _ = assist.propagate(&request, &NoUt1OrGps);
+        });
         let t0 = Instant::now();
-        let res = assist
-            .propagate(&request, &RescaleTime)
-            .map_err(|e| e.to_string())?;
-        out.insert("time_ms".into(), ms(t0));
+        let res = assist.propagate(&request, &NoUt1OrGps);
+        let elapsed = ms(t0);
+        // A failed call is timed too: its time is on the row beside the refusal.
+        out.insert("time_ms".into(), elapsed);
+        let res = res.map_err(|e| e.to_string())?;
         let c = &res.orbits.coordinates;
         if c.frame != DataFrame::Equatorial
             || c.origins.origins[0] != OriginId::SolarSystemBarycenter
@@ -249,16 +297,14 @@ fn propagation(row: &Value, assist: &AssistPropagator) -> Map<String, Value> {
         if !s[..3].iter().all(|v| v.is_finite()) {
             return Err("non-finite propagated state".into());
         }
-        out.insert("pos_au".into(), json!(&s[..3]));
-        if let Some(r) = row["ref_pos_au"].as_array() {
-            let d: f64 = (0..3)
-                .map(|i| (s[i] - r[i].as_f64().unwrap_or(f64::NAN)).powi(2))
-                .sum::<f64>()
-                .sqrt();
-            if let Some(v) = num(d * AU_KM) {
-                out.insert("vs_horizons_km".into(), v);
-            }
-        }
+        // adam-core's result, labelled as adam-core holds it (checked above: SSB,
+        // equatorial) at the epoch and scale its own coordinates carry, never the epoch
+        // requested; the harness converts it and derives every difference with Horizons.
+        let own_times = c
+            .times
+            .as_ref()
+            .ok_or("the propagated coordinates carry no epoch")?;
+        out.insert("native".into(), native_state_record(own_times, &s[..3]));
         Ok(())
     };
     if let Err(e) = run() {
@@ -270,15 +316,6 @@ fn propagation(row: &Value, assist: &AssistPropagator) -> Map<String, Value> {
         out.insert("unsupported".into(), json!(why));
     }
     out
-}
-
-fn angular_sep_arcsec(ra1: f64, dec1: f64, ra2: f64, dec2: f64) -> f64 {
-    let (c1, c2, s1, s2) = (dec1.cos(), dec2.cos(), dec1.sin(), dec2.sin());
-    let dra = ra2 - ra1;
-    let n1 = c2 * dra.sin();
-    let n2 = c1 * s2 - s1 * c2 * dra.cos();
-    let den = s1 * s2 + c1 * c2 * dra.cos();
-    (n1.hypot(n2)).atan2(den).to_degrees() * 3600.0
 }
 
 fn ephemeris(
@@ -299,14 +336,12 @@ fn ephemeris(
         return out;
     }
     let mut run = || -> Result<(), String> {
-        let (orbits, ng_reason) = plan::plan_orbit(row)?;
+        // adam-core's typed ephemeris takes ecliptic Cartesian orbits and observers; the
+        // plan row carries the catalog state already rotated by empyrean.
+        let (orbits, ng_reason) = plan::ecliptic_plan_orbit(row)?;
         if let Some(r) = ng_reason {
             out.insert("unsupported".into(), json!(r));
         }
-        // adam-core's typed ephemeris takes ecliptic Cartesian orbits and observers.
-        let orbits = orbits
-            .rotate_frame(DataFrame::Ecliptic)
-            .map_err(|e| e.to_string())?;
         let t = plan::f64_field(row, "t_mjd_tdb").ok_or("plan row lacks t_mjd_tdb")?;
         let times = TimeArray::from_mjd(TimeScale::Tdb, &[t]).map_err(|e| e.to_string())?;
         let sun = OriginId::from_code("SUN");
@@ -331,47 +366,64 @@ fn ephemeris(
             .map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
-        let t0 = Instant::now();
-        let res = assist
-            .generate_ephemeris(
+        // One untimed warm-up per process (the first object); the observer states are inputs built
+        // before the timer, and the generate call alone is timed once.
+        warm_up_once("ephemeris", || {
+            let _ = assist.generate_ephemeris(
                 &orbits,
                 &observers,
                 &EphemerisOptions::default(),
-                &RescaleTime,
+                &NoUt1OrGps,
                 backend,
-            )
-            .map_err(|e| e.to_string())?;
+            );
+        });
+        let t0 = Instant::now();
+        let res = assist.generate_ephemeris(
+            &orbits,
+            &observers,
+            &EphemerisOptions::default(),
+            &NoUt1OrGps,
+            backend,
+        );
         out.insert("time_ms".into(), ms(t0));
+        let res = res.map_err(|e| e.to_string())?;
         let sph = res
             .ephemeris
             .coordinates
             .values
             .spherical()
             .ok_or("ephemeris is not spherical")?[0];
-        let (rho, ra, dec) = (sph[0], sph[1].to_radians(), sph[2].to_radians());
+        let (rho, ra, dec) = (sph[0], sph[1], sph[2]);
         if !(rho.is_finite() && ra.is_finite() && dec.is_finite()) {
             return Err("non-finite ephemeris".into());
         }
-        if let (Some(rr), Some(rd)) = (
-            plan::f64_field(row, "ref_ra_rad"),
-            plan::f64_field(row, "ref_dec_rad"),
-        ) {
-            out.insert(
-                "separation_arcsec".into(),
-                json!(angular_sep_arcsec(ra, dec, rr, rd)),
-            );
-            out.insert(
-                "d_ra_arcsec".into(),
-                json!(((ra - rr) * dec.cos()).to_degrees() * 3600.0),
-            );
-            out.insert(
-                "d_dec_arcsec".into(),
-                json!((dec - rd).to_degrees() * 3600.0),
-            );
+        // adam-core's own longitude, latitude (degrees) and range (au), in the frame its
+        // ephemeris is in (equatorial); the harness derives every difference.
+        let frame = res.ephemeris.coordinates.frame;
+        if frame != DataFrame::Equatorial {
+            return Err(format!("ephemeris came back in {frame:?}, not equatorial"));
         }
-        if let Some(rr) = plan::f64_field(row, "ref_rho_au") {
-            out.insert("d_rho_km".into(), json!((rho - rr) * AU_KM));
-        }
+        // The epoch and scale of the ephemeris coordinates adam-core returned; a result with no
+        // times is an error by name (the contract declares a sky epoch).
+        let own = res
+            .ephemeris
+            .coordinates
+            .times
+            .as_ref()
+            .ok_or("the ephemeris coordinates carry no epoch")?;
+        out.insert(
+            "native_sky".into(),
+            json!({
+                "frame": "icrf",
+                "angle_unit": "deg",
+                "ra": sph[1],
+                "dec": sph[2],
+                "range": rho,
+                "range_unit": "au",
+                "epoch_mjd": own.epochs[0].mjd(),
+                "time_scale": own.scale.as_str().to_lowercase(),
+            }),
+        );
         Ok(())
     };
     if let Err(e) = run() {
@@ -554,7 +606,7 @@ fn od_child(args: &Args, row: &Value) -> Map<String, Value> {
             out.insert("force_model".into(), json!(plan::FORCE_MODEL));
             out.insert(
                 "unsupported".into(),
-                json!(format!("timed out after {} min", args.timeout_min)),
+                json!(timeout_reason(args.timeout_min)),
             );
         }
         Some(st) if !st.success() => {
@@ -702,6 +754,11 @@ fn run(args: Args) -> Result<(), String> {
     if plan.is_empty() {
         return Err("input plan empty".into());
     }
+    // Each row's input as the harness prepared it (the ecliptic basis the typed ephemeris
+    // takes); the runner rotates nothing itself.
+    let inputs = args.tool_inputs.as_ref().ok_or(USAGE)?;
+    let n = plan::attach_tool_inputs(&mut plan, inputs)?;
+    eprintln!("tool inputs attached to {n} plan rows");
     if let Some(objs) = &args.objects {
         plan = select_objects(plan, objs)?;
     }
@@ -898,10 +955,10 @@ mod tests {
         let mut row = Map::new();
         let mut f = Map::new();
         f.insert("unsupported".into(), json!("why"));
-        f.insert("vs_horizons_km".into(), json!(0.2));
+        f.insert("native".into(), json!({"pos": [1.0, 2.0, 3.0]}));
         put(&mut row, f);
         assert_eq!(row["adam_core_rust_unsupported"], "why");
-        assert_eq!(row["adam_core_rust_vs_horizons_km"], 0.2);
+        assert_eq!(row["adam_core_rust_native"]["pos"][2], 3.0);
         assert_eq!(field("settings"), "adam_core_rust_settings");
     }
 
@@ -927,10 +984,9 @@ mod tests {
     }
 
     #[test]
-    fn the_angular_separation_is_vincenty() {
-        let a = angular_sep_arcsec(0.0, 0.0, 1e-6, 0.0);
-        assert!((a - 1e-6f64.to_degrees() * 3600.0).abs() < 1e-9);
-        assert!(angular_sep_arcsec(1.0, 0.5, 1.0, 0.5).abs() < 1e-12);
+    fn a_fit_that_reaches_the_cap_is_named_by_the_timeout_and_its_limit() {
+        assert_eq!(timeout_reason(30.0), "timed out after 30 min");
+        assert!(timeout_reason(7.5).contains("timed out") && timeout_reason(7.5).contains("7.5"));
     }
 
     #[test]
@@ -940,17 +996,40 @@ mod tests {
         let back: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         std::fs::remove_file(&p).unwrap();
         assert_eq!(back[0]["adam_core_rust_time_ms"], 1.5);
-        assert_eq!(num(f64::NAN), None);
     }
 
     #[test]
-    fn the_time_provider_rescales_utc_to_tdb_by_the_leap_second_offset() {
+    fn the_native_epoch_is_the_coordinates_own_time_not_a_requested_one() {
+        let own = TimeArray::from_mjd(TimeScale::Tdb, &[60030.5]).unwrap();
+        let rec = native_state_record(&own, &[1.0, 2.0, 3.0]);
+        assert_eq!(rec["epoch_mjd"], 60030.5);
+        assert_eq!(rec["time_scale"], "tdb");
+        assert_eq!(rec["pos"][2], 3.0);
+    }
+
+    #[test]
+    fn adam_core_converts_utc_and_tdb_itself_and_the_provider_refuses_ut1_by_name() {
+        // The provider refuses every pair it is handed, so each success below is adam-core's
+        // own conversion: UTC and TDB never reach a provider.
         let utc = TimeArray::from_mjd(TimeScale::Utc, &[60000.0]).unwrap();
-        let tdb = RescaleTime.rescale(&utc, TimeScale::Tdb).unwrap();
+        let tdb = utc
+            .rescale_with_provider(TimeScale::Tdb, &NoUt1OrGps)
+            .unwrap();
         assert_eq!(tdb.scale, TimeScale::Tdb);
-        // TDB - UTC is 69.184 s in 2023 (37 leap seconds + 32.184 s, TDB-TT < 2 ms).
-        let dt_s = (tdb.mjd_values()[0] - 60000.0) * 86400.0;
-        assert!((dt_s - 69.184).abs() < 2e-3, "{dt_s}");
+        // TDB - UTC in 2023 is 69.184 s (37 leap seconds + 32.184 s, TDB-TT < 2 ms), written
+        // in days: 8.0074074e-4.
+        let dt_days = tdb.mjd_values()[0] - 60000.0;
+        assert!((dt_days - 8.0074074e-4).abs() < 3e-8, "{dt_days}");
+        // And back.
+        let back = tdb
+            .rescale_with_provider(TimeScale::Utc, &NoUt1OrGps)
+            .unwrap();
+        assert!((back.mjd_values()[0] - 60000.0).abs() < 1e-11);
+        // UT1 is a pair adam-core routes to the provider, which refuses it by name.
+        let e = utc
+            .rescale_with_provider(TimeScale::Ut1, &NoUt1OrGps)
+            .unwrap_err();
+        assert!(format!("{e:?}").contains("supplies no UT1 or GPS"), "{e:?}");
     }
 
     #[test]
@@ -987,5 +1066,55 @@ mod tests {
         assert!(err.contains("furnsh"), "{err}");
         assert!(global_backend().try_write().is_ok(), "write guard leaked");
         assert!(global_backend().read().is_ok());
+    }
+
+    /// The timing protocol: the first call of a kind in the process is warmed up once, untimed;
+    /// every later call of that kind is not, whatever the object. Mutation: make `warm_up_once`
+    /// always call and the second assertion fails; never call and the first does; key it by
+    /// object again and the last one does.
+    #[test]
+    fn a_kind_is_warmed_up_once_per_process_whatever_the_object() {
+        use std::cell::Cell;
+        let n = Cell::new(0);
+        warm_up_once("warm-test-propagation", || n.set(n.get() + 1));
+        assert_eq!(n.get(), 1);
+        warm_up_once("warm-test-propagation", || n.set(n.get() + 1));
+        assert_eq!(n.get(), 1, "the process is warm");
+        warm_up_once("warm-test-ephemeris", || n.set(n.get() + 1));
+        assert_eq!(n.get(), 2, "a kind warms up on its own");
+        warm_up_once("warm-test-propagation", || n.set(n.get() + 1));
+        assert_eq!(n.get(), 2, "a second object does not warm up again");
+        let src = include_str!("main.rs");
+        let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        assert!(
+            !prod.contains("fn warm_up_once(kind: &str, object"),
+            "the warm-up is keyed by the kind alone"
+        );
+    }
+
+    /// The timer holds the engine call alone, after the warm-up, and a failed call keeps its time:
+    /// in source order the warm-up precedes `Instant::now()`, which precedes the `?` on the result.
+    #[test]
+    fn the_timer_wraps_the_call_after_the_warm_up_and_a_failure_keeps_its_time() {
+        let src = include_str!("main.rs");
+        let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let flat: String = prod.split_whitespace().collect();
+        for (warm, call) in [
+            (
+                "warm_up_once(\"propagation\"",
+                "letres=assist.propagate(&request,&NoUt1OrGps);",
+            ),
+            (
+                "warm_up_once(\"ephemeris\"",
+                "letres=assist.generate_ephemeris(",
+            ),
+        ] {
+            let w = flat.find(warm).expect(warm);
+            let t = w + flat[w..].find("lett0=Instant::now();").unwrap();
+            let c = t + flat[t..].find(call).expect(call);
+            let rec = c + flat[c..].find("out.insert(\"time_ms\"").unwrap();
+            let q = rec + flat[rec..].find(".map_err(|e|e.to_string())?").unwrap();
+            assert!(w < t && t < c && c < rec && rec < q, "{warm}");
+        }
     }
 }

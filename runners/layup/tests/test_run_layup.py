@@ -376,3 +376,82 @@ def test_walk_window_records_a_chi2_only_for_a_fit_of_the_arc():
     rec = W._window_record("X", 0, False, False, 1.0, failure=RL.layup_flag_failure(3),
                            row=_csv_row(3))
     assert rec["failure"].startswith("orbitfit_flag_3 (FLAG_NO_ROOT_CONVERGED:")
+
+
+def _cov_row(diag=1e-12):
+    row = _csv_row(0)
+    for i in range(6):
+        for j in range(6):
+            row[f"cov_{i}_{j}"] = str(diag * (1 + i) if i == j else 1e-14 * (i + j))
+    return row
+
+
+def test_the_fitted_covariance_is_read_from_the_36_columns():
+    cov = RL._covariance_from_row(_cov_row())
+    assert len(cov) == 6 and all(len(r) == 6 for r in cov)
+    assert cov[2][2] == pytest.approx(3e-12) and cov[1][4] == pytest.approx(5e-14)
+
+
+def test_a_partial_or_non_finite_covariance_is_never_written():
+    row = _cov_row()
+    row["cov_3_3"] = "nan"
+    assert RL._covariance_from_row(row) is None
+    del row["cov_3_3"]
+    assert RL._covariance_from_row(row) is None
+    assert RL._covariance_from_row(_csv_row(0)) is None
+
+
+def test_the_payload_writes_the_covariance_key():
+    # The wiring: the payload builder calls the reader and writes its result under
+    # the schema's key (the full payload needs the layup package; see above).
+    src = open(RL.__file__).read()
+    assert 'payload["layup_cov_bcart_eq"] = cov' in src
+
+
+def test_the_covariance_is_read_row_major_as_layup_writes_it():
+    row = _cov_row()
+    row["cov_1_4"], row["cov_4_1"] = "7e-14", "9e-14"
+    cov = RL._covariance_from_row(row)
+    assert cov[1][4] == pytest.approx(7e-14) and cov[4][1] == pytest.approx(9e-14)
+    src = open(RL.__file__).read()
+    assert "BCART_EQ" in src and "row-major" in src
+
+
+def _fake_bounded(monkeypatch, tmp_path, ms, returncode, timeout=False):
+    """Replace the fit driver's process with one that writes the fit time it was asked for."""
+    import subprocess as sp
+
+    def fake(cmd, timeout_s, work, env):
+        if timeout:
+            raise sp.TimeoutExpired(cmd, timeout_s)
+        if ms is not None:
+            Path(cmd[cmd.index("--time-out") + 1]).write_text(repr(ms))
+        return sp.CompletedProcess(cmd, returncode, "", "boom" if returncode else "")
+
+    monkeypatch.setattr(RL, "run_bounded", fake)
+
+
+def test_a_failed_or_timed_out_attempt_carries_the_time_it_cost(tmp_path, monkeypatch):
+    """The timing protocol on layup: the driver's own timer around `orbitfit` is the fit time; a
+    failed attempt keeps it, a timeout costs the whole cap, a driver that died before the fit has
+    none. Mutation: drop `--time-out` from the command, or return the bare reason, and the times
+    are lost."""
+    p = _psv(tmp_path, [_row("500", f"2020-01-0{i}T00:00:00.000Z", 10.0 + i, 5.0, "0.3", "0.3")
+                        for i in range(1, 4)])
+    _fake_bounded(monkeypatch, tmp_path, 1234.5, returncode=1)
+    payload, reason = RL._fit_one(p, "X", "/nodata", 120.0)
+    assert payload is None and reason.startswith("orbitfit exit") and reason.time_ms == 1234.5
+    _fake_bounded(monkeypatch, tmp_path, None, returncode=0, timeout=True)
+    payload, reason = RL._fit_one(p, "X", "/nodata", 120.0)
+    assert payload is None and reason.time_ms == 120000.0
+    _fake_bounded(monkeypatch, tmp_path, None, returncode=1)
+    assert RL._fit_one(p, "X", "/nodata", 120.0)[1].time_ms is None
+    # A fresh process per object has none to warm: the driver times the ONE `orbitfit` call, JIT
+    # included. Mutation: call `run()` once before the timer (a warm-up) and this fails.
+    src = (RL.FIT_ONE).read_text()
+    body = src[src.index("if args.time_out is None:"):src.index("write_csv(fit")]
+    assert body.count("run()") == 2, "one untimed-path call and one timed call, no warm-up"
+    assert body.index("time.perf_counter()") < body.index("fit = run()", body.index("else:"))
+    assert "warm-up" not in "\n".join(l for l in body.splitlines() if not l.strip().startswith("#"))
+    assert "--time-out" in src
+    assert "no warm-up" in RL.LAYUP_SETTINGS["timer"] and "like find_orb" in RL.LAYUP_SETTINGS["timer"]

@@ -16,6 +16,15 @@ Usage:
 Setup:
     ./setup.sh  # builds find_orb from source
 
+Fitted state (`fo_state_vector`, `fo_covariance_6x6`, `fo_epoch_jd_tt`): find_orb's
+own covar.json `state_vect` and `covar`, passed through unconverted: Cartesian,
+HELIOCENTRIC ECLIPTIC J2000, au and au/day, with the covariance in the same
+frame and units, at the epoch `fo_epoch_jd_tt` (JD TT, the covariance epoch, not
+the elements' epoch). Every row that carries the state also carries it stated in
+`fo_state_frame`. The 6-parameter fit carries no non-gravitational terms.
+`fo_residuals`, the per-observation residual table, stays in this file and is
+not copied onto merged rows.
+
 References:
     Based on B612 Asteroid Institute's adam_fo wrapper:
     https://github.com/B612-Asteroid-Institute/adam_fo
@@ -434,6 +443,55 @@ def run_findorb(
 # ── Main ────────────────────────────────────────────────
 
 
+# The frame, origin and units find_orb's covar.json state and covariance are in.
+FO_STATE_FRAME = "ecliptic_j2000/sun"  # the frame and origin, as the harness's contract spells them
+
+
+def planned_record(planned, test_type: str, obj: str, dt, observer=None) -> bool:
+    """Whether the plan carries this row, so find_orb's value for it may be written.
+
+    find_orb is asked for every epoch of an object at every observer at once, and so returns
+    values for pairs the plan does not carry: a row empyrean's engine refused is dropped from the
+    plan for every tool alike (hosted run 4: 1I, 2I and 3I at -15 and -10 years), and find_orb's
+    value for it has no row to land on, which ci-check names UNMATCHED. ``planned`` is None when
+    no plan was given: then every value is written.
+    """
+    return planned is None or (test_type, obj, dt, observer) in planned
+
+
+def plan_spec(plan_rows: list) -> tuple:
+    """What the plan asks of find_orb: ``(planned, epochs, dts, observers)``.
+
+    ``planned`` is the set of row identities the plan carries, ``(test_type, object, dt_days,
+    observer)``: the observer is in the key of an ephemeris row (find_orb is asked per site) and
+    is None for a propagation row (a geocentric state has no observer). ``epochs`` is each
+    object's plan epoch (MJD TDB), ``dts`` its sorted horizons, ``observers`` the sorted distinct
+    observatory codes of the plan's ephemeris rows.
+    """
+    epochs: Dict[str, float] = {}
+    dts: Dict[str, set] = {}
+    codes = set()
+    planned = set()
+    for r in plan_rows:
+        obj = r.get("object")
+        if r.get("test_type") == "propagation":
+            epochs[obj] = r.get("epoch_mjd_tdb")
+            dts.setdefault(obj, set()).add(r.get("dt_days"))
+            planned.add(("propagation", obj, r.get("dt_days"), None))
+        elif r.get("test_type") == "ephemeris" and r.get("observer"):
+            codes.add(r["observer"])
+            dts.setdefault(obj, set()).add(r.get("dt_days"))
+            planned.add(("ephemeris", obj, r.get("dt_days"), r["observer"]))
+    return planned, epochs, {k: sorted(v) for k, v in dts.items()}, sorted(codes)
+
+
+def fixtures_the_plan_asks_for(psv_files: list, plan_rows: list, test_type: str) -> list:
+    """The fixtures of the objects the plan has a ``test_type`` row for, in the given order: a run
+    over a few objects fits those and nothing else (a fit no plan row takes fails the gate by name)."""
+    wanted = {r.get("object") for r in plan_rows if r.get("test_type") == test_type}
+    return [p for p in psv_files if p.stem.replace("_", "/") in wanted]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Run find_orb OD on PSV observation files"
@@ -463,9 +521,10 @@ def main() -> int:
     )
     parser.add_argument(
         "--plan", type=str, default=None,
-        help="Validation plan JSON. When given, each fitted orbit is also "
-             "propagated by find_orb to the plan's epochs: geocentric state "
-             "vectors (propagation axis) and per-site RA/Dec (ephemeris axis) "
+        help="Validation plan JSON. When given, only the objects the plan has a "
+             "--test-type row for are fitted, and in the optical pass each fitted "
+             "orbit is also propagated by find_orb to the plan's epochs: geocentric "
+             "state vectors (propagation axis) and per-site RA/Dec (ephemeris axis) "
              "are emitted alongside the OD row.",
     )
     args = parser.parse_args()
@@ -475,20 +534,12 @@ def main() -> int:
     plan_epoch: Dict[str, float] = {}
     plan_dts: Dict[str, list] = {}
     plan_obs_codes: list = []
+    # The rows the plan carries, by identity: a value is written only for one of them.
+    planned: set | None = None
     if args.plan:
         with open(args.plan) as f:
             plan_rows = json.load(f)
-        codes = set()
-        for r in plan_rows:
-            obj = r.get("object")
-            if r.get("test_type") == "propagation":
-                plan_epoch[obj] = r.get("epoch_mjd_tdb")
-                plan_dts.setdefault(obj, set()).add(r.get("dt_days"))
-            elif r.get("test_type") == "ephemeris" and r.get("observer"):
-                codes.add(r["observer"])
-                plan_dts.setdefault(obj, set()).add(r.get("dt_days"))
-        plan_obs_codes = sorted(codes)
-        plan_dts = {k: sorted(v) for k, v in plan_dts.items()}
+        planned, plan_epoch, plan_dts, plan_obs_codes = plan_spec(plan_rows)
         print(f"  Plan: {len(plan_dts)} objects, observers: {plan_obs_codes}")
 
     data_dir = pathlib.Path(args.data_dir) if args.data_dir else None
@@ -519,6 +570,16 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+
+    if args.plan:
+        n_all = len(psv_files)
+        psv_files = fixtures_the_plan_asks_for(psv_files, plan_rows, args.test_type)
+        print(f"  {len(psv_files)} of {n_all} fixtures have a planned {args.test_type} row")
+        # A run over objects without radar astrometry has no radar fit to make; an optical pass
+        # with nothing to fit is a failure.
+        if not psv_files and args.test_type == "orbit_determination":
+            print(f"ERROR: no fixture in {psv_dir} is of an object the plan fits.", file=sys.stderr)
+            return 1
 
     print(f"find_orb OD Validation")
     print(f"  Binary: {fo_binary}")
@@ -642,6 +703,7 @@ def main() -> int:
             "fo_elements": elements,
             "fo_covariance_6x6": fo_result["covariance_6x6"],
             "fo_state_vector": fo_result["state_vector"],
+            "fo_state_frame": FO_STATE_FRAME,
             "fo_epoch_jd_tt": fo_result["epoch_jd_tt"],
             "fo_rms_residual": fo_result["rms_residual"],
             "fo_weighted_rms_residual": fo_result["weighted_rms_residual"],
@@ -666,10 +728,13 @@ def main() -> int:
                 best = min(ephem_spec["dt_days"], key=lambda d: abs(d - dt))
                 return best if abs(best - dt) < 5e-3 else None
 
-            n_vec = n_obs_rows = 0
+            n_vec = n_obs_rows = n_unplanned = 0
             for v in (fo_result.get("vectors") or []):
                 dt = match_dt(v["jd_tt"])
                 if dt is None:
+                    continue
+                if not planned_record(planned, "propagation", obj_name, dt):
+                    n_unplanned += 1
                     continue
                 results.append({
                     "object": obj_name, "test_type": "propagation",
@@ -684,6 +749,9 @@ def main() -> int:
                     dt = match_dt(o["jd"])
                     if dt is None:
                         continue
+                    if not planned_record(planned, "ephemeris", obj_name, dt, code):
+                        n_unplanned += 1
+                        continue
                     results.append({
                         "object": obj_name, "test_type": "ephemeris",
                         "dt_days": dt, "observer": code, "timestamp": timestamp,
@@ -693,7 +761,10 @@ def main() -> int:
                         **tool_meta,
                     })
                     n_obs_rows += 1
-            print(f"  ephemerides: {n_vec} state vectors, {n_obs_rows} RA/Dec rows")
+            print(
+                f"  ephemerides: {n_vec} state vectors, {n_obs_rows} RA/Dec rows"
+                f" ({n_unplanned} at an epoch or observer the plan does not carry, not written)"
+            )
         print()
 
     # Save

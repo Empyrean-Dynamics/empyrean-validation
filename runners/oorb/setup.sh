@@ -2,12 +2,15 @@
 # Build OpenOrb (Fortran) at a pinned commit, for propagation comparison.
 #
 # Clones and builds oorb (Granvik et al.'s Fortran orbit-computation
-# library) from source. The pip-installable Python wrapper (`pyoorb`)
-# is not used here — it requires the same Fortran build environment as
-# the upstream binary anyway, and its sdist build script breaks on
-# Python 3.12 / macOS arm64. Building the upstream `oorb` CLI directly
-# and invoking it as a subprocess is the find_orb pattern; same
-# isolation properties.
+# library) from source, then builds its Python module (pyoorb) PATCHED, in a private venv
+# (build_pyoorb.sh, patch in pyoorb_patch.py). The runner calls that module in process; the CLI
+# built here is the reference of the agreement check only (tests/test_agreement.py).
+#
+# Stock pyoorb never sets asteroid_perturbers and hard-codes integration_step 5.0, so it would
+# integrate another force model than the suite specifies. The build applies the two-line change
+# to a copy of the pinned source and FAILS BY NAME if it does not apply: this script stops there
+# and never falls back to stock pyoorb. The venv's interpreter must be Python 3.10 to 3.13
+# (OORB_PYTHON selects it; default python3).
 #
 # oorb is GPL-3.0 licensed and never linked into empyrean. This script
 # builds it as an external reference tool only.
@@ -31,8 +34,12 @@ PREFIX="${1:-$SCRIPT_DIR/install}"
 BUILD_DIR="$SCRIPT_DIR/build"
 NPROC="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
 # Pinned: the commit whose OBSCODE.dat, ET-UT.dat and TAI-UTC.dat the oorb/
-# folder of the third-party tool set carries (master of 2026-08-20).
-OORB_COMMIT="${OORB_COMMIT:-02278424f6c13a5c653a5e3ab021aa4ccc537966}"
+# folder of the third-party tool set carries (master of 2026-08-20), moved 2026-12-15 to
+# 2334c5c, whose only changes are Gaia DR4 processing and "iterative solution for light-time
+# correction is now default": measured on 70 ephemeris rows of the 10-object run, the new
+# commit moves RA/Dec by a median 0 and at most 3 mas against 02278424 (the ephemeris
+# difference from Horizons is unchanged: median 0.193 arcsec both).
+OORB_COMMIT="${OORB_COMMIT:-2334c5c0a351ff11d13502ee6436abebd0b138bc}"
 
 echo "OpenOrb setup"
 echo "  build dir: $BUILD_DIR"
@@ -71,9 +78,13 @@ make -j"$NPROC"
 # the perturbers from it, per row).
 cp "$BUILD_DIR/oorb/main/oorb" "$PREFIX/bin/oorb"
 cp "$BUILD_DIR/oorb/main/oorb.conf" "$PREFIX/oorb.conf"
+
+# The patched Python module the runner imports (a failed patch fails this script by name).
+"$SCRIPT_DIR/build_pyoorb.sh" "$BUILD_DIR/oorb" "$PREFIX" "$OORB_COMMIT"
 printf '%s\n' "$OORB_COMMIT" > "$PREFIX/COMMIT"
 
 echo
 echo "oorb built at $OORB_COMMIT."
 echo "  binary: $PREFIX/bin/oorb"
 echo "  conf:   $PREFIX/oorb.conf"
+echo "  module: $PREFIX/venv (pyoorb, patched)"

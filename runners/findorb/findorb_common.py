@@ -105,11 +105,24 @@ def findorb_catalog_spelling(line: str, ast_cat_col: int) -> str:
 def home_config_dir() -> Path | None:
     """The directory find_orb falls back to for a config file the ``-x`` directory
     lacks: the first of ~/.find_orb, /software/.find_orb and /root/.find_orb that
-    holds cospar.txt (``default_config_dir_name``, miscell.cpp)."""
+    holds cospar.txt (``default_config_dir_name``, miscell.cpp).
+
+    A directory this user cannot read holds nothing find_orb could read either, so it is
+    skipped like find_orb's own fopen would fail on it. ``Path.is_file`` raises
+    ``PermissionError`` there on Python < 3.14, e.g. /root as a non-root CI user."""
     for d in (Path.home() / ".find_orb", Path("/software/.find_orb"), Path("/root/.find_orb")):
-        if (d / "cospar.txt").is_file():
+        if _readable_file(d / "cospar.txt"):
             return d
     return None
+
+
+def _readable_file(p: Path) -> bool:
+    """Whether ``p`` is a regular file this user can open: False for an absent path and for one
+    behind a directory the user may not enter, on every Python version."""
+    try:
+        return p.is_file() and os.access(p, os.R_OK)
+    except PermissionError:
+        return False
 
 
 def environ_lines(
@@ -211,6 +224,7 @@ def settings_record(data_dir: Path, *, debiasing: bool, pert_list: str = "") -> 
     reasons, the data files by hash, and the model differences from the other tools."""
     data_dir = Path(data_dir)
     rec = {
+        "timer": "the whole find_orb process, program start-up included (no library interface)",
         "integrator": "Cowell (ENCKE=0; environ.def advises leaving it at zero)",
         "asteroid_perturbers": (
             "BC-405, 300 bodies, culled by proximity (ASTEROID_THRESH=10); "

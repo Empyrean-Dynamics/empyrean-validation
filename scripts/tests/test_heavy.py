@@ -147,8 +147,8 @@ def test_the_reference_puts_the_heavy_row_on_its_own_legs_only(sc, world):
     i = heavy["rows"][0]["index"]
     assert light["decoupled"] == [i]
     assert all(i not in leg["rows"] for leg in light["legs"])
-    assert [leg["leg"] for leg in hs["legs"]] == ["h01", "h02", "h03"]
-    assert all(leg["rows"] == [i] and leg["reps"] == {str(i): 1} and leg["od_objects"] == [] for leg in hs["legs"])
+    assert [leg["leg"] for leg in hs["legs"]] == ["h01"]  # one timed call: no replicas
+    assert all(leg["rows"] == [i] and "reps" not in leg and leg["od_objects"] == [] for leg in hs["legs"])
     assert sc.validate_reference(cands, OBJECTS, light["candidates_sha256"], light, table) == []
     assert sc.validate_heavy_reference(cands, light["candidates_sha256"], hs, light) == []
     # Mutations the validators must catch.
@@ -157,7 +157,7 @@ def test_the_reference_puts_the_heavy_row_on_its_own_legs_only(sc, world):
     assert any("decoupled row" in b for b in sc.validate_reference(cands, OBJECTS, light["candidates_sha256"], bad_light, table))
     bad_heavy = json.loads(json.dumps(hs))
     bad_heavy["legs"].pop()
-    assert any("the reference times it 3 times" in b for b in sc.validate_heavy_reference(cands, light["candidates_sha256"], bad_heavy, light))
+    assert any("the reference times it 1 times" in b for b in sc.validate_heavy_reference(cands, light["candidates_sha256"], bad_heavy, light))
 
 
 def test_the_channel_schedule_leaves_the_decoupled_row_out_of_every_light_leg(sc, world):
@@ -339,10 +339,10 @@ def test_the_final_reference_folds_the_heavy_legs_and_refuses_one_missing(ar, re
     a = ar.assemble(ref["cands"], ref["light"], ref["legs"], heavy=ref["hs"])
     keys = [ar.sched.key_str(ar.sched.row_key(r)) for r in a["propeph"]]
     row = a["propeph"][keys.index(HEAVY_KEY)]
-    assert row["emp_time_ms"] == 500.0 and any("folded " + HEAVY_KEY in f for f in a["folded"])
+    assert row["emp_time_ms"] == 500.0 and not any(HEAVY_KEY in f for f in a["folded"]), "one timed call: nothing is folded"
     import shutil
 
-    shutil.rmtree(ref["legs"] / "h02")
+    shutil.rmtree(ref["legs"] / "h01")
     with pytest.raises(SystemExit):
         ar.assemble(ref["cands"], ref["light"], ref["legs"], heavy=ref["hs"])
 

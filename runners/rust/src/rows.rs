@@ -105,8 +105,13 @@ pub struct RepsOverride {
 }
 
 impl RepsOverride {
+    #[cfg(test)]
     pub fn get(&self, id: &RowId) -> Option<usize> {
         self.reps.get(&id.key()).copied()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.reps.is_empty()
     }
 }
 

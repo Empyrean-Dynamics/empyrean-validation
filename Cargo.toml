@@ -11,6 +11,7 @@ include = [
     "src/**/*",
     "catalog.json",
     "Cargo.toml",
+    "build.rs",
     "docs/katex-header.html",
     # include_str!-ed into every generated report; the build fails without it.
     "assets/empyrean-tokens.css",
@@ -71,4 +72,9 @@ tempfile = "3"
 # renderer) with no distribution crate in the graph; core is released before the
 # distribution, so depending on it would be a cycle.
 default = ["distribution"]
+# Tests that build an engine context (real ephemerides, the registered kernel set) are behind this
+# feature, never `#[ignore]`d or skipped. `cargo test` runs without it (no kernels needed, every PR);
+# `cargo test --features kernel-tests` needs EMPYREAN_OFFLINE=1 and the kernel set, and runs in the
+# validation prep job (the only job with the read-only token and the restored kernels).
+kernel-tests = ["distribution"]
 distribution = ["dep:empyrean"]

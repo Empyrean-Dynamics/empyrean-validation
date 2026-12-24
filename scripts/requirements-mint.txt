@@ -1,0 +1,3 @@
+# The mint client's only dependency: the IAU SOFA TT-TDB model, independent of the engine.
+pyerfa==2.0.1.5
+numpy>=1.24

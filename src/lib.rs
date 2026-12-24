@@ -29,11 +29,20 @@
 //!   (ASSIST, find_orb, kete) and owns the canonical CI workflow that
 //!   coordinates the cross-repo run.
 
+pub mod adapter;
 pub mod catalog;
+pub mod chi2;
 pub mod comparators;
 pub mod compare;
+pub mod convert;
 pub mod debias;
+pub mod horizons_ref;
 pub mod inputs;
+pub mod invariants;
+pub mod jpl_arc;
+pub mod jpl_fit;
+pub mod obs_times;
+pub mod od_start;
 pub mod orbit_compare;
 pub mod plan;
 pub mod predict_compare;

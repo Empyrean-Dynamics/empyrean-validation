@@ -22,18 +22,25 @@ and covers propagation / ephemeris / optical OD; `--radar` walks the
 `fixtures/psv-radar/` directory instead and emits `orbit_determination_radar`
 rows. The radar rows cannot come from the plan — `strip-plan` removes them
 (`plan::PLAN_RUST_ONLY_TEST_TYPES`, empyrean-s1ab) — so the radar pass is
-driven by the fixtures and seeded from the plan, exactly as find_orb's is
-driven by the fixture directory.
+driven by the fixtures and started from the sidecar's `od_start`, exactly as
+find_orb's is driven by the fixture directory.
 
 Fields emitted (all `None` when not computed — never 0, never a copied input):
 
-    grss_pos_au                propagated / fitted position (AU, ICRF, SSB)
-    grss_vel_au_d              ditto velocity (AU/day)
-    grss_vs_horizons_km        |grss - Horizons|            propagation rows
-    grss_separation_arcsec     angular sep vs Horizons       ephemeris rows
-    grss_d_ra_arcsec           dRA·cos(Dec) vs Horizons      ephemeris rows
-    grss_d_dec_arcsec          dDec vs Horizons              ephemeris rows
-    grss_d_rho_km              range diff vs Horizons        ephemeris rows
+    grss_native                propagated position as GRSS returned it, labelled
+                               (frame, origin, time scale, unit, epoch); propagation
+                               rows. The harness converts it and derives every
+                               difference with Horizons.
+    grss_native_sky            GRSS's RA/Dec (arcsec, ICRF) and one-way light time
+                               (days); ephemeris rows
+    grss_pos_au                fitted position (AU, ICRF, SSB)               OD rows
+    grss_vel_au_d              velocity (AU/day)
+    grss_cov                   the fit's 6x6 state covariance, same frame, epoch
+                               and units (OD rows)
+    grss_od_start              the start the fit was given: GRSS cannot start from
+                               observations alone, so it is started from an IOD-sized
+                               random offset of JPL's orbit the harness drew (seed,
+                               draw index, achieved offsets)             OD rows
     grss_time_ms               wall clock for this row
     grss_epoch_mjd_tdb         fit epoch (MJD TDB)                  OD rows
     grss_rms_ra_arcsec         post-fit RA·cos(Dec) residual RMS    OD rows
@@ -59,6 +66,14 @@ Fields emitted (all `None` when not computed — never 0, never a copied input):
                                force model and the plan's — so no row can be
                                read in isolation as like-for-like
     grss_error                 why this row produced nothing
+    grss_error_kind            what kind of failure it was, on an orbit-determination
+                               fit: `no_start`, `no_input`, `crashed`, `timeout`,
+                               `exception` or `not_converged` (absent on older data)
+    grss_od_nongrav_gravity_only  true when the fit was told no A term (OD rows)
+    grss_od_nongrav_a          A1, A2, A3 in au/day^2 the fit ended with: fitted for an
+                               estimated term, 0.0 for a held one (OD rows with A terms)
+    grss_od_nongrav_g          the g(r) constants [alpha, r0, m, n, k] of that model
+    grss_od_nongrav_dt_modelled  false: GRSS has no delay term and never estimates DT
 
 The radar residual columns are new to the suite: no other channel reports a
 delay/Doppler post-fit RMS, and `grss_n_delay_used` / `grss_n_doppler_used`
@@ -123,11 +138,17 @@ rather than smoothed over:
   rows without the uncertainty tag, so one GRSS row attaches to both empyrean
   modes — the same convention the OpenOrb runner uses.
 
-* **The OD fits are seeded refits, not blind IODs.** GRSS's LSQ needs an
-  initial orbit; it is the plan's IC for that object, propagated by GRSS to
-  the plan's OD epoch. Same shape as the OrbFit runner (which seeds neofit2.x
-  from empyrean's IC) and unlike find_orb / layup, which run their own initial
-  orbit determination.
+* **GRSS cannot start from observations alone, so its OD fits are started
+  from an IOD-sized offset of JPL's orbit.** GRSS's LSQ needs an initial
+  orbit and the engine returns none to give it. The start is never JPL's
+  orbit and never a default: its size is kete's measured initial-orbit
+  distance from JPL's orbit (`fixtures/od-start-scale.json`), its direction a
+  seeded draw on JPL's covariance in its own element space (`src/od_start.rs`),
+  drawn once by `strip-plan` into the tool-inputs sidecar (`od_start`) and the
+  same for OrbFit. The start is propagated by GRSS to the fit epoch; an object
+  with no start is refused by name (`grss_error`); every fit row carries
+  `grss_od_start` (seed, draw index, achieved offsets). Unlike find_orb /
+  layup, which run their own initial orbit determination.
 
 * **Analytic partials.** GRSS can build the measurement partials from its
   propagated state-transition matrix instead of by finite-differencing 12
@@ -142,8 +163,11 @@ import argparse
 import json
 import math
 import os
+import signal
 import statistics
+import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -151,8 +175,33 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-_AU_KM = 149_597_870.700
-_C_AU_PER_DAY = 173.144632674240
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "toolinputs"))
+import tool_inputs  # noqa: E402
+
+# The observation times the harness prepared with the engine (`empyrean-validation obs-times`):
+# `obsTime` without its trailing Z -> {mjd_utc, mjd_tdb}. This runner converts no time.
+_OBS_TIMES: dict[str, dict[str, float]] | None = None
+
+
+def _load_obs_times(path: Path) -> None:
+    global _OBS_TIMES
+    try:
+        _OBS_TIMES = json.loads(path.read_text())
+    except OSError as e:
+        raise FileNotFoundError(
+            f"observation times {path}: {e}. `empyrean-validation obs-times` writes it."
+        ) from e
+
+
+def _prepared_time(obs_time: str) -> dict[str, float]:
+    """The harness's UTC and TDB MJD of one `obsTime`, or a refusal naming it."""
+    if _OBS_TIMES is None:
+        raise RuntimeError("no --obs-times file was given: the harness prepares every observation time")
+    key = str(obs_time).strip().rstrip("Z")
+    try:
+        return _OBS_TIMES[key]
+    except KeyError:
+        raise KeyError(f"obsTime {key!r} is not in the harness's prepared observation times") from None
 
 # Test types this runner replays from the plan. The narrower recovery axes
 # (non_grav_recovery / dt_recovery / photometry_recovery / thrust_recovery) are
@@ -344,18 +393,6 @@ def grss_settings(ctx: dict) -> dict:
     }
 
 
-def _angular_sep_arcsec(ra1: float, dec1: float, ra2: float, dec2: float) -> float:
-    """Vincenty great-circle separation of two (RA, Dec) in radians → arcsec."""
-    cd1, cd2 = math.cos(dec1), math.cos(dec2)
-    sd1, sd2 = math.sin(dec1), math.sin(dec2)
-    dra = ra2 - ra1
-    n1 = cd2 * math.sin(dra)
-    n2 = cd1 * sd2 - sd1 * cd2 * math.cos(dra)
-    num = math.sqrt(n1 * n1 + n2 * n2)
-    den = sd1 * sd2 + cd1 * cd2 * math.cos(dra)
-    return math.degrees(math.atan2(num, den)) * 3600.0
-
-
 # ── force model ─────────────────────────────────────────────
 
 
@@ -376,6 +413,81 @@ def _nongrav_dict(row: dict) -> dict:
         "n": row.get("ic_g_n") or 0.0,
         "k": row.get("ic_g_k") or 0.0,
     }
+
+
+# The Marsden water-sublimation g(r) law (Marsden, Sekanina & Yeomans 1973), the constants kete's
+# `new_comet` and the engine use too; the law JPL's own solutions match at every rung the suite
+# holds when a record names none (tests/nongrav_law_measurement.rs). They are the law's form, not
+# a JPL fit result. The A terms start at 0.0: the fit estimates the ones it is told to.
+OD_GR_LAW = {
+    "alpha": 0.1112620426,
+    "r0_au": 2.808,
+    "m": 2.15,
+    "n": 5.093,
+    "k": 4.6142,
+}
+
+# `grss_error_kind` of an orbit-determination fit that has no result, one per way it can fail.
+KIND_NO_START = "no_start"  # the harness drew no start for the object (or one that is JPL's orbit)
+KIND_NO_INPUT = "no_input"  # a plan row, fixture or sidecar record the fit needs is missing
+KIND_CRASHED = "crashed"  # the fit process died on a signal or exited without a result
+KIND_TIMEOUT = "timeout"  # the fit process ran past GRSS_FIT_TIMEOUT_S
+KIND_EXCEPTION = "exception"  # the fit raised
+KIND_NOT_CONVERGED = "not_converged"  # the LSQ ended without converging (last iterate written)
+
+
+class FitRaised(Exception):
+    """A fit that raised, with the wall time the attempt cost. The worker carries the time to the
+    parent and the row keeps it: a failed attempt is timed like a converged one."""
+
+    def __init__(self, error: Exception, time_ms: float):
+        super().__init__(str(error))
+        self.error = error
+        self.time_ms = time_ms
+
+
+def _failure(msg: str, kind: str, **extra) -> dict:
+    """An orbit-determination fit's failure: its reason and its kind, which the harness maps to
+    a named category on the card. Never one phrase for every failure."""
+    return {"grss_error": msg, "grss_error_kind": kind, **extra}
+
+
+def _fitted_nongrav(est: list[str], it) -> dict:
+    """The non-gravitational model the fit ended with, as `grss_od_nongrav_*` keys.
+
+    A1 to A3 are in au/day^2 (GRSS's own unit, `fit_simulation.py` labels them `AU/day^2`): the
+    fitted value `it.x_nom[key]` of an estimated term, 0.0 for a held term. g(r) is
+    `OD_GR_LAW`, the law the fit was given. DT is not modelled. A fit that estimated a term whose
+    value `x_nom` does not hold writes NONE of the keys (never inferred), and the harness refuses
+    it by name.
+    """
+    if not est:
+        return {"grss_od_nongrav_gravity_only": True, "grss_od_nongrav_dt_modelled": False}
+    a = []
+    for key in ("a1", "a2", "a3"):
+        if key not in est:
+            a.append(0.0)
+            continue
+        try:
+            v = float(it.x_nom[key])
+        except Exception:  # noqa: BLE001  (a term GRSS does not hold is not written)
+            return {}
+        if not math.isfinite(v):
+            return {}
+        a.append(v)
+    return {
+        "grss_od_nongrav_gravity_only": False,
+        "grss_od_nongrav_a": a,
+        "grss_od_nongrav_g": [OD_GR_LAW[k] for k in ("alpha", "r0_au", "m", "n", "k")],
+        "grss_od_nongrav_dt_modelled": False,
+    }
+
+
+def _od_nongrav_dict() -> dict:
+    """GRSS's `nongrav_info` for an orbit-determination fit: the law's form and A terms held at
+    zero. The terms the fit is told to estimate are free parameters of the state vector
+    (:func:`_od_x_init`), so no JPL value is held fixed."""
+    return {"a1": 0.0, "a2": 0.0, "a3": 0.0, **OD_GR_LAW}
 
 
 def _nongrav_params(libgrss, row: dict):
@@ -537,7 +649,6 @@ def build_obs_df(
     raises on an unknown observation mode, and `RAD` is unknown to it —
     radar weights come from the fixture's `rmsDelay` / `rmsDoppler`.
     """
-    from astropy.time import Time
     from grss.fit.fit_ades import ades_catalog_map, ades_column_types, special_codes
     from grss.fit.fit_optical import (
         _ades_ast_cat_check,
@@ -572,9 +683,9 @@ def build_obs_df(
             df[col] = np.nan
     df = df[list(ades_column_types.keys())]
 
-    times = Time(df["obsTime"].to_list(), format="isot", scale="utc")
-    df["obsTimeMJD"] = times.utc.mjd
-    df["obsTimeMJDTDB"] = times.tdb.mjd
+    prepared = [_prepared_time(t) for t in df["obsTime"].to_list()]
+    df["obsTimeMJD"] = [p["mjd_utc"] for p in prepared]
+    df["obsTimeMJDTDB"] = [p["mjd_tdb"] for p in prepared]
     _ades_mode_check(df)
     df = _ades_ast_cat_check(df)
 
@@ -654,11 +765,9 @@ def build_obs_df(
         radar = _psv_frame(tables[1])
         perm_id = df.iloc[-1]["permID"]
         prov_id = df.iloc[-1]["provID"]
-        # The fixture's radar obsTime carries a trailing 'Z'; strip it for the
-        # isot parser, which is what GRSS's JPL-API path feeds it too.
-        r_times = Time(
-            [str(s).rstrip("Z") for s in radar["obsTime"]], format="isot", scale="utc"
-        )
+        # The fixture's radar obsTime carries a trailing 'Z'; the harness's prepared times are
+        # keyed without it.
+        r_times = [_prepared_time(str(s)) for s in radar["obsTime"]]
         for i, row in radar.iterrows():
 
             def _f(key, _row=row):
@@ -668,9 +777,9 @@ def build_obs_df(
             j = len(df)
             df.loc[j, "permID"] = perm_id
             df.loc[j, "provID"] = prov_id
-            df.loc[j, "obsTime"] = f"{r_times[i].utc.isot}Z"
-            df.loc[j, "obsTimeMJD"] = r_times[i].utc.mjd
-            df.loc[j, "obsTimeMJDTDB"] = r_times[i].tdb.mjd
+            df.loc[j, "obsTime"] = f"{str(row['obsTime']).strip().rstrip('Z')}Z"
+            df.loc[j, "obsTimeMJD"] = r_times[i]["mjd_utc"]
+            df.loc[j, "obsTimeMJDTDB"] = r_times[i]["mjd_tdb"]
             df.loc[j, "mode"] = "RAD"
             df.loc[j, "trx"] = str(row["trx"])
             df.loc[j, "rcv"] = str(row["rcv"])
@@ -701,49 +810,74 @@ def build_obs_df(
 # ── per-axis replay ─────────────────────────────────────────
 
 
+def _warm_up_once(ctx, key, call) -> None:
+    """Run `call` once, untimed, the first time `key` (a call kind) is seen in this process: the
+    process's warm-up, on its first object (the timing protocol: one warm-up per process and kind,
+    never per object)."""
+    warmed = ctx.setdefault("warmed", set())
+    if key not in warmed:
+        warmed.add(key)
+        call()
+
+
 def propagate_row(ctx, row: dict) -> dict:
     """Replay one `propagation` plan row. Returns the `grss_*` update."""
     libgrss = ctx["libgrss"]
     ic_pos, ic_vel = row.get("ic_pos_au"), row.get("ic_vel_au_d")
     if not ic_pos or not ic_vel:
         return {"grss_error": "plan row carries no ic_pos_au / ic_vel_au_d"}
-    t0 = time.perf_counter()
-    sim, removed = _new_sim(
-        libgrss,
-        str(row["object"]),
-        row["epoch_mjd_tdb"],
-        ctx["de_kernel"],
-        ctx["kernel_path"],
-        ctx["trim"],
-        row,
-    )
-    sim.add_integ_body(
-        libgrss.IntegBody(
-            "target",
+
+    def make():
+        sim, removed = _new_sim(
+            libgrss,
+            str(row["object"]),
             row["epoch_mjd_tdb"],
-            0.0,
-            0.0,
-            list(ic_pos),
-            list(ic_vel),
-            _nongrav_params(libgrss, row),
+            ctx["de_kernel"],
+            ctx["kernel_path"],
+            ctx["trim"],
+            row,
         )
-    )
-    sim.set_integration_parameters(row["t_mjd_tdb"])
+        sim.add_integ_body(
+            libgrss.IntegBody(
+                "target",
+                row["epoch_mjd_tdb"],
+                0.0,
+                0.0,
+                list(ic_pos),
+                list(ic_vel),
+                _nongrav_params(libgrss, row),
+            )
+        )
+        sim.set_integration_parameters(row["t_mjd_tdb"])
+        return sim, removed
+
+    # The timer holds `sim.integrate()` and nothing else: the simulation is built and configured
+    # before it, and the process's first propagation row is warmed up by one untimed integration
+    # (the timing protocol: one warm-up per process and kind, then every call timed once).
+    _warm_up_once(ctx, "propagation", lambda: make()[0].integrate())
+    sim, removed = make()
+    t0 = time.perf_counter()
     sim.integrate()
     ms = (time.perf_counter() - t0) * 1000.0
     state = list(sim.xInteg[:6])
     if not all(math.isfinite(v) for v in state):
         return {"grss_error": "GRSS integration produced a non-finite state"}
     ctx["removed"].update(removed)
-    out = {
-        "grss_pos_au": state[:3],
+    # GRSS integrates barycentric, equatorial (ICRF), au and au/day, in TDB.
+    return {
+        "grss_native": {
+            "frame": "icrf",
+            "origin": "ssb",
+            "time_scale": "tdb",
+            "distance_unit": "au",
+            # The epoch GRSS reports: its simulation clock after the integration (MJD TDB), not
+            # the epoch the plan asked for.
+            "epoch_mjd": float(sim.t),
+            "pos": state[:3],
+        },
         "grss_vel_au_d": state[3:6],
         "grss_time_ms": ms,
     }
-    ref = row.get("ref_pos_au")
-    if ref is not None:
-        out["grss_vs_horizons_km"] = math.dist(state[:3], list(ref)) * _AU_KM
-    return out
 
 
 def ephemeris_row(ctx, row: dict) -> dict:
@@ -765,7 +899,22 @@ def ephemeris_row(ctx, row: dict) -> dict:
             )
         }
     lon, lat, rho_site = site
+
+    def make():
+        return _ephemeris_sim(ctx, libgrss, row, ic_pos, ic_vel, lon, lat, rho_site)
+
+    # The timer holds `sim.integrate()` (the integration and its measurement evaluation) and
+    # nothing else; the process's first ephemeris row is warmed up by one untimed run.
+    _warm_up_once(ctx, "ephemeris", lambda: make()[0].integrate())
+    sim, removed = make()
     t0 = time.perf_counter()
+    sim.integrate()
+    ms = (time.perf_counter() - t0) * 1000.0
+    return _ephemeris_result(ctx, row, sim, removed, ms)
+
+
+def _ephemeris_sim(ctx, libgrss, row, ic_pos, ic_vel, lon, lat, rho_site):
+    """The configured, not yet integrated, simulation of one ephemeris row."""
     sim, removed = _new_sim(
         libgrss,
         str(row["object"]),
@@ -808,8 +957,11 @@ def ephemeris_row(ctx, row: dict) -> dict:
         [[399, lon, lat, rho_site]],
     )
     sim.evalMeasurements = True
-    sim.integrate()
-    ms = (time.perf_counter() - t0) * 1000.0
+    return sim, removed
+
+
+def _ephemeris_result(ctx, row, sim, removed, ms):
+    """The `grss_*` update of one integrated ephemeris simulation."""
     if not sim.opticalObs or not sim.lightTimeEval:
         return {"grss_error": "GRSS produced no optical measurement for this epoch"}
     ctx["removed"].update(removed)
@@ -819,26 +971,63 @@ def ephemeris_row(ctx, row: dict) -> dict:
     obs = sim.opticalObs[0]
     corr = sim.opticalObsCorr[0] if sim.opticalObsCorr else (0.0, 0.0)
     dec_arcsec = obs[1] + corr[1]
-    dec_rad = math.radians(dec_arcsec / 3600.0)
-    cos_dec = math.cos(dec_rad)
-    ra_rad = math.radians((obs[0] + corr[0] / cos_dec) / 3600.0)
+    cos_dec = math.cos(math.radians(dec_arcsec / 3600.0))
+    ra_arcsec = obs[0] + corr[0] / cos_dec
+    # GRSS's own RA/Dec in arcsec and its one-way light time in days, and the apparent target
+    # position it evaluated them from, written as GRSS holds it: `xIntegEval` is already
+    # relative to the observer (GRSS interpolate.cpp:190-196 and 303-306 form
+    # `xInterpApparent = xInterpApparentOneBody - xObserver`), so the vector is labelled
+    # `range_origin: observer` and the harness takes its length as the range. The runner
+    # subtracts and converts nothing (it once subtracted the barycentric observer a second
+    # time, giving |r_t - 2 r_o|).
+    try:
+        xt = sim.xIntegEval[0]
+        range_vector = [float(v) for v in xt[:3]]
+    except Exception as e:  # noqa: BLE001
+        return {"grss_error": f"GRSS gave no apparent target state for the range: {e}"}
     light_time_d = sim.lightTimeEval[0][0]
-    rho_au = light_time_d * _C_AU_PER_DAY
-    out = {"grss_time_ms": ms}
-    ref_ra, ref_dec = row.get("ref_ra_rad"), row.get("ref_dec_rad")
-    if ref_ra is not None and ref_dec is not None:
-        out["grss_separation_arcsec"] = _angular_sep_arcsec(
-            ra_rad, dec_rad, ref_ra, ref_dec
-        )
-        out["grss_d_ra_arcsec"] = math.degrees((ra_rad - ref_ra) * cos_dec) * 3600.0
-        out["grss_d_dec_arcsec"] = math.degrees(dec_rad - ref_dec) * 3600.0
-    if row.get("ref_rho_au") is not None:
-        out["grss_d_rho_km"] = (rho_au - row["ref_rho_au"]) * _AU_KM
-    return out
+    # The harness checks the range it derives against this light time (the Shapiro delay apart)
+    # and refuses the row by name if they disagree.
+    return {
+        "grss_time_ms": ms,
+        "grss_native_sky": {
+            "frame": "icrf",
+            "angle_unit": "arcsec",
+            "ra": ra_arcsec,
+            "dec": dec_arcsec,
+            "range_vector": range_vector,
+            "range_origin": "observer",
+            "range_unit": "au",
+            # GRSS's own one-way light time, with the relativistic delay (labelled for the harness).
+            "light_time_d": light_time_d,
+            "light_time_includes": "relativistic_delay",
+        },
+    }
+
+
+# The basis GRSS takes its start in (the catalog basis): ICRF about the barycentre, TDB, au.
+GRSS_START_BASIS = {"frame": "icrf", "origin": "ssb", "time_scale": "tdb", "distance_unit": "au"}
+
+
+def _od_start_row(ctx, obj: str, ic_row: dict) -> tuple[dict, dict]:
+    """The row the fit's start is propagated from, and the record of the start used.
+
+    GRSS cannot start from observations alone: its start is the IOD-sized random offset of JPL's
+    orbit the harness drew (`od_start` in the tool-inputs sidecar, the same start as OrbFit), never
+    JPL's orbit and never a default. The returned row is the plan's IC row (its force-model
+    parameters) with `ic_pos_au` / `ic_vel_au_d` replaced by the start. An object with no start,
+    or one equal to JPL's catalog state, raises `tool_inputs.OdStartError` naming the object.
+    """
+    start_in, used = tool_inputs.od_start_input(
+        obj, ctx.get("od_starts", {}).get(obj), "grss", GRSS_START_BASIS,
+        ic_row["epoch_mjd_tdb"], ic_row["ic_pos_au"], ic_row["ic_vel_au_d"],
+    )
+    return {**ic_row, "ic_pos_au": list(start_in["pos"]), "ic_vel_au_d": list(start_in["vel"])}, used
 
 
 def _seed_state(ctx, ic_row: dict, t_fit: float) -> list[float]:
-    """The plan's IC for this object, propagated by GRSS to the fit epoch."""
+    """The fit's start state (`ic_pos_au`, `ic_vel_au_d` of the row given: the harness's IOD-sized
+    offset of JPL's orbit, see `fit_object`), propagated by GRSS to the fit epoch."""
     libgrss = ctx["libgrss"]
     sim, _ = _new_sim(
         libgrss,
@@ -857,7 +1046,8 @@ def _seed_state(ctx, ic_row: dict, t_fit: float) -> list[float]:
             0.0,
             list(ic_row["ic_pos_au"]),
             list(ic_row["ic_vel_au_d"]),
-            _nongrav_params(libgrss, ic_row),
+            # No JPL non-grav value anywhere in the start: the seed is carried gravity-only.
+            libgrss.NongravParameters(),
         )
     )
     sim.set_integration_parameters(t_fit)
@@ -891,6 +1081,21 @@ def _fit_sim_class(ctx, remove: list[str]):
     return _TrimmedFitSimulation
 
 
+def _state_covariance(cov) -> list | None:
+    """The leading 6x6 block of GRSS's fit covariance: the state's own covariance, in
+    the frame, origin and units of `grss_pos_au` / `grss_vel_au_d` (SSB ICRF, au and
+    au/day), ordered x, y, z, vx, vy, vz. Any further rows and columns (fitted
+    non-gravitational parameters) are not part of it. `None` unless the matrix is at
+    least 6x6 and every value of the block is finite."""
+    a = np.asarray(cov, dtype=float)
+    if a.ndim != 2 or a.shape[0] < 6 or a.shape[1] < 6:
+        return None
+    block = a[:6, :6]
+    if not np.all(np.isfinite(block)):
+        return None
+    return [[float(v) for v in row] for row in block]
+
+
 def _residual_rms(iteration, key: str) -> tuple[int, float | None]:
     """(count, RMS) of one accepted residual column, or (0, None) if empty."""
     vals = np.asarray(iteration.all_info[key], dtype=float)[iteration.accepted_idx]
@@ -901,15 +1106,18 @@ def _residual_rms(iteration, key: str) -> tuple[int, float | None]:
 
 
 def fit_object(ctx, obj: str, psv_path: Path, ic_row: dict, t_fit: float) -> dict:
-    """Fit one object's astrometry with GRSS. Returns the `grss_*` update."""
-    t0 = time.perf_counter()
+    """Fit one object's astrometry with GRSS. Returns the `grss_*` update.
+
+    The timer holds the fit (`FitSimulation` construction through `filter_lsq`) and nothing else:
+    the observation table, the start and the force-model setup are before it. A fit that raises is
+    timed too (`FitRaised.time_ms`)."""
     obs_df, n_optical, n_radar, n_bounce, n_unsupported = build_obs_df(
         ctx["grss"], psv_path, ctx["verbose"]
     )
     print(f"  {n_optical} optical + {n_radar} radar observations", file=sys.stderr)
     # Force-model caveats that apply to THIS fit, collected so they travel on
     # the row rather than living only in a log line nobody re-reads.
-    notes = [n for n in (_model_note(ic_row),) if n]
+    notes: list[str] = []
     if n_bounce:
         notes.append(
             f"{n_bounce} of {n_radar} radar records are surface-bounce (ADES "
@@ -919,13 +1127,20 @@ def fit_object(ctx, obj: str, psv_path: Path, ic_row: dict, t_fit: float) -> dic
         )
         print(f"  NOTE: {notes[-1]}", file=sys.stderr)
 
-    seed = _seed_state(ctx, ic_row, t_fit)
+    # GRSS is told nothing of JPL's non-gravitational terms, not even their names: no a1/a2/a3
+    # parameter is added to the state, so the fit is its default gravity-only one.
+    est: list[str] = []
+    try:
+        start_row, start_used = _od_start_row(ctx, obj, ic_row)
+    except tool_inputs.OdStartError as e:
+        return _failure(str(e), KIND_NO_START)
+    seed = _seed_state(ctx, start_row, t_fit)
     x_init = dict(zip(("t", "x", "y", "z", "vx", "vy", "vz"), [t_fit] + seed))
     # Diagonal a-priori on the seed. GRSS uses `cov_init` only to size the
     # solved parameter set (its LSQ is unconstrained unless `prior_est` /
     # `prior_sig` are set, which they are not here), so this is a shape, not a
     # weight on the answer.
-    cov_init = np.diag([1e-8, 1e-8, 1e-8, 1e-10, 1e-10, 1e-10])
+    cov_init = np.diag([1e-8, 1e-8, 1e-8, 1e-10, 1e-10, 1e-10] + [1e-16] * len(est))
 
     remove = ctx["trim"].names_for(ic_row)
     cls = _fit_sim_class(ctx, remove)
@@ -936,24 +1151,29 @@ def fit_object(ctx, obj: str, psv_path: Path, ic_row: dict, t_fit: float) -> dic
         )
         ctx["removed"].update(remove)
 
-    fs = cls(
-        x_init,
-        obs_df,
-        cov_init=cov_init,
-        n_iter_max=ctx["n_iter_max"],
-        de_kernel=ctx["de_kernel"],
-        nongrav_info=_nongrav_dict(ic_row),
-    )
-    fs.analytic_partials = ctx["analytic_partials"]
-    fs.filter_lsq(verbose=ctx["verbose"])
+    t0 = time.perf_counter()
+    try:
+        fs = cls(
+            x_init,
+            obs_df,
+            cov_init=cov_init,
+            n_iter_max=ctx["n_iter_max"],
+            de_kernel=ctx["de_kernel"],
+            nongrav_info=_od_nongrav_dict(),
+        )
+        fs.analytic_partials = ctx["analytic_partials"]
+        fs.filter_lsq(verbose=ctx["verbose"])
+    except Exception as e:  # noqa: BLE001 - re-raised with the time the failed attempt cost
+        raise FitRaised(e, (time.perf_counter() - t0) * 1000.0) from e
     ms = (time.perf_counter() - t0) * 1000.0
 
     note = "; ".join(notes) or None
     if len(fs.iters) < 2:
         return {
-            "grss_error": "GRSS LSQ recorded no iteration (see the log above)",
+            **_failure("GRSS LSQ recorded no iteration (see the log above)", KIND_EXCEPTION),
             "grss_time_ms": ms,
             "grss_model_note": note,
+            "grss_od_start": start_used,
         }
     it = fs.iters[-1]
     n_ra, rms_ra = _residual_rms(it, "ra_res")
@@ -963,6 +1183,8 @@ def fit_object(ctx, obj: str, psv_path: Path, ic_row: dict, t_fit: float) -> dic
     state = [it.x_nom[k] for k in ("x", "y", "z", "vx", "vy", "vz")]
     out: dict = {
         "grss_pos_au": [float(v) for v in state[:3]],
+        # The frame and origin GRSS's fitted state is in (barycentric equatorial), labelled.
+        "grss_state_frame": "icrf/ssb",
         "grss_vel_au_d": [float(v) for v in state[3:6]],
         "grss_epoch_mjd_tdb": t_fit,
         "grss_time_ms": ms,
@@ -990,16 +1212,25 @@ def fit_object(ctx, obj: str, psv_path: Path, ic_row: dict, t_fit: float) -> dic
         "grss_rms_doppler_hz": rms_dop,
         "grss_n_delay_used": int(n_del) if n_radar else None,
         "grss_n_doppler_used": int(n_dop) if n_radar else None,
+        # The start the fit was given (an IOD-sized offset of JPL's orbit), with its seed.
+        "grss_od_start": start_used,
+        **_fitted_nongrav(est, it),
     }
+    state_cov = _state_covariance(it.covariance)
+    if state_cov is not None:
+        out["grss_cov"] = state_cov
     diag = np.diag(np.asarray(it.covariance, dtype=float))
     if np.all(np.isfinite(diag[:3])) and np.all(diag[:3] >= 0):
-        out["grss_sigma_pos_km"] = float(math.sqrt(diag[:3].sum()) * _AU_KM)
+        out["grss_sigma_pos_au"] = float(math.sqrt(diag[:3].sum()))
     if note:
         out["grss_model_note"] = note
     if not fs.converged:
-        out["grss_error"] = (
-            f"GRSS LSQ did not converge in {fs.n_iter} iteration(s) "
-            f"(max {ctx['n_iter_max']}); post-fit values are the last iterate"
+        out.update(
+            _failure(
+                f"GRSS LSQ did not converge in {fs.n_iter} iteration(s) "
+                f"(max {ctx['n_iter_max']}); post-fit values are the last iterate",
+                KIND_NOT_CONVERGED,
+            )
         )
     return out
 
@@ -1007,33 +1238,18 @@ def fit_object(ctx, obj: str, psv_path: Path, ic_row: dict, t_fit: float) -> dic
 # ── plan-driven pass ────────────────────────────────────────
 
 
-# Smallest MJD this suite could legitimately fit at (MJD 10000 = 1892-09-16).
-# `empyrean-validation plan` writes `t_mjd_tdb: 0.0` on its OD rows — a
-# placeholder the rust runner replaces with the arc-weighted fit epoch it
-# chooses. Reading that 0.0 as an epoch would fit every object at MJD 0
-# (1858-11-17) and produce a converged, entirely meaningless orbit, so a row
-# below this floor is treated as carrying no epoch at all.
-_MJD_FLOOR = 10_000.0
-
-
 def _fit_epoch(od_row: dict | None, ic_row: dict) -> tuple[float, str]:
-    """The epoch to solve at, and where it came from.
+    """The epoch to solve at, and where it came from: the catalog epoch.
 
-    Prefers the plan OD row's own `t_mjd_tdb` so GRSS's solution lands on the
-    same epoch as empyrean's; falls back to the object's IC epoch when the plan
-    carries only the placeholder. Both are reported — the value on the row as
-    `grss_epoch_mjd_tdb`, the provenance on stderr — because which one was used
-    changes what `grss_pos_au` means.
+    GRSS fits the state it is handed at that state's own epoch (`x_init["t"]`), so the
+    comparison asks it for its solution at the catalog epoch, the plan's IC epoch, where
+    JPL publishes its own, and needs no carry. The plan's OD row carries only a
+    placeholder epoch the rust runner replaces with the arc-weighted fit epoch; the
+    runner never reads it. The value is reported on the row as `grss_epoch_mjd_tdb`.
     """
-    t = (od_row or {}).get("t_mjd_tdb")
-    if t is not None and float(t) >= _MJD_FLOOR:
-        return float(t), "plan OD row t_mjd_tdb"
     return (
         float(ic_row["epoch_mjd_tdb"]),
-        (
-            "plan IC epoch (the plan's OD row carries no usable t_mjd_tdb — "
-            "`empyrean-validation plan` writes 0.0 there and the rust runner fills it in)"
-        ),
+        "catalog epoch (the plan's IC epoch): requested of GRSS, which fits at its initial epoch",
     )
 
 
@@ -1067,6 +1283,127 @@ def _note_once(ctx, obj: str, note: str) -> None:
     print(f"  NOTE {obj}: {note}", file=sys.stderr)
 
 
+# ── one fit per worker process ──────────────────────────────
+
+
+def _fit_in_worker(ctx, obj: str, psv_path: Path, ic_row: dict, t_fit: float) -> dict:
+    """Run `fit_object` for one object in a fresh worker process and return its update.
+
+    GRSS's least-squares fit is C++ under Python, and a fit can kill the interpreter: hosted
+    run 4 (2026-12-18) lost the whole GRSS leg, every finished fit with it, when the Apophis
+    optical+radar fit, diverging from its IOD-sized start, died on SIGSEGV on Linux (the same
+    fit raises `LinAlgError: SVD did not converge` on macOS). In a worker, a fit that kills its
+    process is that object's named failure, and the other fits carry on.
+
+    The worker is this script run again (`--fit-worker`) with the parent's arguments, so it
+    builds the same context from the same files; it is a fresh process, never a fork, because
+    GRSS links OpenMP (libgomp), which a forked child cannot use safely. `fit_object` times the
+    fit itself, so the worker's start-up is not in the fit's wall clock.
+    """
+    with tempfile.TemporaryDirectory(prefix="grss-fit-") as d:
+        out = Path(d) / "fit.json"
+        cmd = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            *ctx["argv"],
+            "--fit-worker",
+            obj,
+            "--fit-worker-fixture",
+            str(psv_path),
+            "--fit-worker-epoch",
+            repr(t_fit),
+            "--fit-worker-out",
+            str(out),
+        ]
+        return _run_fit_worker(ctx, cmd, out)
+
+
+# The most a fit's worker process may run. Run 5's slowest hosted fit took 12.4 s (Eros, optical
+# plus radar); 600 s is fifty times that, so a fit that reaches it is hung, not slow.
+GRSS_FIT_TIMEOUT_S = 600
+
+
+def _run_fit_worker(ctx, cmd: list[str], out: Path) -> dict:
+    """Run one worker and read what it left: its update, its exception, or its death.
+
+    The result is read BEFORE the exit code: the worker writes it atomically (`_fit_worker_main`),
+    so a result file that exists is complete, and it is used even when the process then exited
+    nonzero or died on a signal (an interpreter that segfaults at shutdown); the exit status is
+    recorded in the row's note, never dropped. An exception the fit raised is raised here again
+    under its own type name, so the caller records it exactly as it would have in-process
+    (`LinAlgError: SVD did not converge`). The self-perturbers the fit removed from GRSS's force
+    model join the parent's list for the summary. With no result, a worker that ran past
+    `GRSS_FIT_TIMEOUT_S` is a `timeout`, one that died on a signal or exited is `crashed`, each
+    naming the signal or status.
+    """
+    try:
+        proc = subprocess.run(cmd, check=False, timeout=GRSS_FIT_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        msg = f"GRSS timed out: the fit process ran past {GRSS_FIT_TIMEOUT_S} s"
+        print(f"  FAIL: {msg}", file=sys.stderr)
+        # The attempt ran the whole cap: that is the time it cost.
+        return _failure(msg, KIND_TIMEOUT, grss_time_ms=GRSS_FIT_TIMEOUT_S * 1000.0)
+    rc = proc.returncode
+    if rc < 0:
+        try:
+            how = f"died on {signal.Signals(-rc).name}"
+        except ValueError:
+            how = f"died on signal {-rc}"
+    else:
+        how = f"exited with status {rc}"
+    if not out.is_file():
+        msg = (
+            f"GRSS crashed: the fit process {how}, so no fit was produced"
+            if rc < 0
+            else f"GRSS crashed: the fit process {how} and wrote no result"
+        )
+        print(f"  FAIL: {msg}", file=sys.stderr)
+        return _failure(msg, KIND_CRASHED)
+    result = json.loads(out.read_text())
+    ctx["removed"].update(result["removed"])
+    if "raised" in result:
+        name, message = result["raised"]
+        err = type(name, (Exception,), {})(message)
+        if result.get("time_ms") is not None:
+            raise FitRaised(err, float(result["time_ms"])) from None
+        raise err
+    update = result["update"]
+    if rc != 0:
+        note = f"the GRSS fit process {how} after writing its result; the result is used"
+        print(f"  NOTE: {note}", file=sys.stderr)
+        update["grss_model_note"] = "; ".join(
+            n for n in (update.get("grss_model_note"), note) if n
+        )
+    return update
+
+
+def _fit_worker_main(ctx, plan: list[dict], args) -> int:
+    """The worker's side of `_fit_in_worker`: one fit, its outcome written as JSON.
+
+    The result is written with `default=str`, as the runner writes its output, so a value
+    reaches the output file exactly as it would have without the worker.
+    """
+    obj = args.fit_worker
+    ic = _ic_rows_by_object(plan).get(obj)
+    try:
+        if ic is None:
+            raise LookupError(f"the plan carries no initial condition for {obj}")
+        result: dict = {
+            "update": fit_object(ctx, obj, args.fit_worker_fixture, ic, args.fit_worker_epoch)
+        }
+    except FitRaised as e:  # carried to the parent with the time the attempt cost
+        result = {"raised": [type(e.error).__name__, str(e.error)], "time_ms": e.time_ms}
+    except Exception as e:  # noqa: BLE001 - carried to the parent, which raises it again
+        result = {"raised": [type(e).__name__, str(e)]}
+    result["removed"] = sorted(ctx["removed"])
+    # Written to a file beside the result and moved over it, so a result file that exists is
+    # complete: the parent reads it before it reads the exit code.
+    tmp = args.fit_worker_out.with_name(args.fit_worker_out.name + ".part")
+    tmp.write_text(json.dumps(result, default=str))
+    os.replace(tmp, args.fit_worker_out)
+    return 0
+
+
 def run_plan_pass(ctx, plan: list[dict], fixtures_dir: Path) -> list[dict]:
     """Replay the plan's propagation / ephemeris / optical-OD rows."""
     ic_rows = _ic_rows_by_object(plan)
@@ -1083,7 +1420,14 @@ def run_plan_pass(ctx, plan: list[dict], fixtures_dir: Path) -> list[dict]:
         _u = row.get("propagation_uncertainty")
         if _u is not None and not (_u == "none" or _u.startswith("none_")):
             continue
-        out = dict(row)
+        # The plan carries each object's optical-OD row twice for GRSS (the plain row and the
+        # `none_detection_on` method row). They differ only in that tag and GRSS's fit does not
+        # depend on it, so it is fitted once, on the plain row, and the other row has no GRSS record
+        # (a second fit would be a second, slightly different record for one fit).
+        if tt == "orbit_determination" and _u is not None:
+            continue
+        # Sidecar inputs attached to the row are inputs, not results: they do not travel on.
+        out = {k: v for k, v in row.items() if k not in tool_inputs.SIDECAR_ROW_KEYS}
         out["channel"] = "grss"
         out["timestamp"] = ctx["timestamp"]
         out["source_version"] = ctx["source_version"]
@@ -1105,33 +1449,37 @@ def run_plan_pass(ctx, plan: list[dict], fixtures_dir: Path) -> list[dict]:
                 obj = row["object"]
                 psv = fixtures_dir / f"{_safe_name(obj)}.psv"
                 if not psv.is_file():
-                    update = {
-                        "grss_error": (
-                            f"no optical fixture {psv} — the OD fixtures come from "
-                            "the GCS snapshot pinned by fixtures/manifest.json; "
-                            "`make fixtures` fetches and verifies them"
-                        )
-                    }
+                    update = _failure(
+                        f"no optical fixture {psv} — the OD fixtures come from "
+                        "the GCS snapshot pinned by fixtures/manifest.json; "
+                        "`make fixtures` fetches and verifies them",
+                        KIND_NO_INPUT,
+                    )
                 elif obj not in ic_rows:
-                    update = {
-                        "grss_error": (
-                            "no initial condition in the plan for this object "
-                            "(GRSS's LSQ is seeded from the plan's IC, propagated "
-                            "to the OD epoch); the plan carries no propagation or "
-                            "ephemeris row with ic_pos_au for it"
-                        )
-                    }
+                    update = _failure(
+                        "no initial condition in the plan for this object "
+                        "(the plan's IC row carries the force-model parameters of GRSS's start); "
+                        "the plan carries no propagation or "
+                        "ephemeris row with ic_pos_au for it",
+                        KIND_NO_INPUT,
+                    )
                 else:
                     t_fit, source = _fit_epoch(row, ic_rows[obj])
                     print(
                         f"{obj} — optical OD at MJD {t_fit:.5f} TDB ({source})",
                         file=sys.stderr,
                     )
-                    update = fit_object(ctx, obj, psv, ic_rows[obj], t_fit)
+                    update = _fit_in_worker(ctx, obj, psv, ic_rows[obj], t_fit)
         except Exception as e:  # noqa: BLE001
             # A row that blew up is a row with a reason, never an omission: an
-            # omitted row is indistinguishable from a passing one downstream.
-            update = {"grss_error": f"{type(e).__name__}: {e}"}
+            # omitted row is indistinguishable from a passing one downstream. A fit that raised
+            # carries the time it cost.
+            if isinstance(e, FitRaised):
+                update = _failure(
+                    f"{type(e.error).__name__}: {e.error}", KIND_EXCEPTION, grss_time_ms=e.time_ms
+                )
+            else:
+                update = _failure(f"{type(e).__name__}: {e}", KIND_EXCEPTION)
             print(
                 f"  {row.get('object')} {tt} dt={row.get('dt_days')} FAILED: "
                 f"{type(e).__name__}: {e}",
@@ -1235,7 +1583,7 @@ def run_radar_pass(
             )
             print(f"{obj} — optical+radar OD\n  FAIL: {msg}", file=sys.stderr)
             rows.append(
-                {**base, "epoch_mjd_tdb": 0.0, "t_mjd_tdb": 0.0, "grss_error": msg}
+                {**base, "epoch_mjd_tdb": 0.0, "t_mjd_tdb": 0.0, **_failure(msg, KIND_NO_INPUT)}
             )
             continue
         t_fit, source = _fit_epoch(od_rows.get(obj), ic)
@@ -1250,9 +1598,9 @@ def run_radar_pass(
         base["epoch_mjd_tdb"] = t_fit
         base["t_mjd_tdb"] = t_fit
         try:
-            update = fit_object(ctx, obj, psv, ic, t_fit)
+            update = _fit_in_worker(ctx, obj, psv, ic, t_fit)
         except Exception as e:  # noqa: BLE001
-            update = {"grss_error": f"{type(e).__name__}: {e}"}
+            update = _failure(f"{type(e).__name__}: {e}", KIND_EXCEPTION)
             print(f"  FAIL: {type(e).__name__}: {e}", file=sys.stderr)
         if not update.get("grss_error"):
             n_fit += 1
@@ -1315,32 +1663,17 @@ def executive_summary(ctx, rows: list[dict]) -> str:
     n_err = sum(1 for r in rows if r.get("grss_error"))
     lines.append(f"  Rows carrying grss_error: {n_err}")
 
-    prop = have("propagation", "grss_vs_horizons_km")
-    lines.append(f"  Propagation rows compared: {len(prop)}")
+    prop = have("propagation", "grss_native")
+    lines.append(f"  Propagation rows run: {len(prop)} (compared with Horizons by the harness)")
     if prop:
-        lines.append(
-            f"    |GRSS - Horizons|   p50={_fmt_km(_pct(prop, 0.5))}"
-            f"   p95={_fmt_km(_pct(prop, 0.95))}   max={_fmt_km(_pct(prop, 1.0))}"
-        )
         t = have("propagation", "grss_time_ms")
         if t:
             lines.append(
                 f"    Wall clock          p50={statistics.median(t):.1f} ms   max={max(t):.0f} ms"
             )
 
-    eph = have("ephemeris", "grss_separation_arcsec")
-    lines.append(f"  Ephemeris rows compared: {len(eph)}")
-    if eph:
-        lines.append(
-            f"    Angular separation  p50={_fmt_asec(_pct(eph, 0.5))}"
-            f"   p95={_fmt_asec(_pct(eph, 0.95))}   max={_fmt_asec(_pct(eph, 1.0))}"
-        )
-        rho = [abs(v) for v in have("ephemeris", "grss_d_rho_km")]
-        if rho:
-            lines.append(
-                f"    |d range|           p50={_fmt_km(_pct(rho, 0.5))}"
-                f"   max={_fmt_km(_pct(rho, 1.0))}"
-            )
+    eph = have("ephemeris", "grss_native_sky")
+    lines.append(f"  Ephemeris rows run: {len(eph)} (compared with Horizons by the harness)")
 
     for tt, label in (
         ("orbit_determination", "OD (optical)"),
@@ -1455,7 +1788,22 @@ def main() -> int:
         "441 = DE441 + long-span SB441-N16 (~4.4 GB, needs "
         "GRSS_DE_KERNEL=441 at setup).",
     )
+    p.add_argument(
+        "--obs-times",
+        type=Path,
+        default=None,
+        help="The observation times the harness prepared with the engine "
+        "(`empyrean-validation obs-times`). Required: this runner converts no time.",
+    )
     p.add_argument("--n-iter-max", type=int, default=10, help="LSQ iteration cap.")
+    p.add_argument(
+        "--tool-inputs",
+        type=Path,
+        default=None,
+        help="the tool-inputs sidecar strip-plan writes beside the plan: the start each fit is "
+        "given (an IOD-sized offset of JPL's orbit). No non-gravitational term, not even a name, "
+        "is in it.",
+    )
     p.add_argument(
         "--numeric-partials",
         action="store_true",
@@ -1466,8 +1814,18 @@ def main() -> int:
     p.add_argument(
         "--verbose", action="store_true", help="Print GRSS's own per-fit logs."
     )
-    args = p.parse_args()
+    # One fit in a worker process (`_fit_in_worker` passes these; never typed by hand).
+    p.add_argument("--fit-worker", default=None, help=argparse.SUPPRESS)
+    p.add_argument("--fit-worker-fixture", type=Path, default=None, help=argparse.SUPPRESS)
+    p.add_argument("--fit-worker-epoch", type=float, default=None, help=argparse.SUPPRESS)
+    p.add_argument("--fit-worker-out", type=Path, default=None, help=argparse.SUPPRESS)
+    argv = sys.argv[1:]
+    args = p.parse_args(argv)
+    worker = args.fit_worker is not None
 
+    if args.obs_times is None:
+        p.error("--obs-times is required: the harness prepares every observation time")
+    _load_obs_times(args.obs_times)
     fixtures_dir = args.fixtures_dir or (
         repo / "fixtures" / ("psv-radar" if args.radar else "psv")
     )
@@ -1476,6 +1834,8 @@ def main() -> int:
         print(f"ERROR: plan {args.input} does not exist.", file=sys.stderr)
         return 1
     plan = json.loads(args.input.read_text())
+    if args.tool_inputs is not None:
+        tool_inputs.attach_od_start(plan, args.tool_inputs)
     if not plan:
         print(
             f"ERROR: plan {args.input} carries zero rows. GRSS has nothing to replay; "
@@ -1486,7 +1846,10 @@ def main() -> int:
         return 1
 
     objects = None
-    if args.objects.strip():
+    if worker:
+        # The worker's object, matched exactly (a name may hold a comma).
+        plan = [r for r in plan if r.get("object") == args.fit_worker]
+    elif args.objects.strip():
         objects = {o.strip().lower() for o in args.objects.split(",") if o.strip()}
         present = {str(r.get("object", "")).lower() for r in plan}
         if not (objects & present):
@@ -1522,7 +1885,13 @@ def main() -> int:
         "trim": trim,
         "removed": set(),
         "model_notes": {},
+        # The start each object's fit is given (or why it has none): see `fit_object`.
+        "od_starts": tool_inputs.od_starts_by_object(plan),
+        # The arguments each fit's worker process is started with: this run's own.
+        "argv": argv,
     }
+    if worker:
+        return _fit_worker_main(ctx, plan, args)
     print(f"{ctx['source_version']}", file=sys.stderr)
     print(f"Plan: {len(plan)} rows from {args.input}", file=sys.stderr)
     print(f"Fixtures: {fixtures_dir}", file=sys.stderr)
@@ -1572,8 +1941,8 @@ def main() -> int:
         if any(
             r.get(k) is not None
             for k in (
-                "grss_vs_horizons_km",
-                "grss_separation_arcsec",
+                "grss_native",
+                "grss_native_sky",
                 "grss_rms_arcsec",
             )
         )

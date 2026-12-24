@@ -1,0 +1,5 @@
+# The ONE declared test dependency of every pytest run in this repo (workflows and Makefile targets).
+# Installed into the interpreter that runs the suite by scripts/ensure_test_deps.sh (`make ensure-test-deps`),
+# never by a setup script or by hand. Only the test runner: each tool's venv and the wheel venv already
+# carry what their suites import.
+pytest==9.0.3

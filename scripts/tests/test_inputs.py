@@ -19,7 +19,7 @@ import pytest
 HERE = pathlib.Path(__file__).resolve()
 SCRIPT = HERE.parents[1] / "inputs.py"
 REPO = HERE.parents[2]
-MAIN_FIXTURES = pathlib.Path("/Users/moeyensj/projects/empyrean/empyrean-validation/fixtures")
+FIXTURES = REPO / "fixtures"
 
 
 @pytest.fixture(scope="module")
@@ -158,19 +158,19 @@ def test_data_rows_optical_and_radar(ip):
     assert ip.data_rows(RADAR_PSV) == 2  # one header per block, both skipped
 
 
-@pytest.mark.skipif(not MAIN_FIXTURES.exists(), reason="main-checkout PSVs not present")
-def test_data_rows_matches_main_manifest(ip, tmp_path):
-    with open(MAIN_FIXTURES / "manifest.json") as fh:
-        man = json.load(fh)
+def test_data_rows_matches_the_pinned_snapshot_manifest(ip, tmp_path):
+    """The row counts the pinned snapshot's manifest records equal what data_rows counts in the
+    fetched files (`make fixtures` fetches them; an unfetched snapshot fails by name)."""
+    manifest = FIXTURES / "snapshot-manifest.json"
+    if not manifest.exists():
+        pytest.fail(f"{manifest} is not fetched: run `make fixtures`")
+    man = json.loads(manifest.read_text())
     rows = {f["path"]: f["data_rows"] for f in man["files"] if "data_rows" in f}
     checked = 0
     for rel, expected in rows.items():
-        src = MAIN_FIXTURES / rel
-        if not src.exists():
-            continue
-        local = tmp_path / src.name  # copy out; never write into the main checkout
-        shutil.copy2(src, local)
-        assert ip.data_rows(local.read_text()) == expected, rel
+        src = FIXTURES / rel
+        assert src.exists(), f"{src} is not fetched: run `make fixtures`"
+        assert ip.data_rows(src.read_text()) == expected, rel
         checked += 1
     assert checked > 0
 

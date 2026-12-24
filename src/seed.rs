@@ -105,6 +105,218 @@ pub fn solution_pair(record: &Value) -> Result<Option<(String, f64, [f64; 6])>, 
     Ok(Some((orbit_id, cov_epoch, elements)))
 }
 
+// ---------------------------------------------------------------------------------------------
+// JPL's own non-gravitational model, read raw from the SBDB record
+// ---------------------------------------------------------------------------------------------
+
+/// The Marsden g(r) law of water sublimation (Marsden, Sekanina & Yeomans 1973, AJ 78, 211),
+/// \\( g(r) = \\alpha\\,(r/r_0)^{-m}\\,[1+(r/r_0)^n]^{-k} \\) with \\( \\alpha = 0.1112620426 \\): the
+/// constants below take the place of any parameter an SBDB record omits.
+///
+/// JPL does NOT document which g(r) applies when a record lists A terms and omits `ALN`, `R0`,
+/// `NM`, `NN` and `NK` (the SBDB API documentation names `A1`, `A2`, ... and no g(r) default). The
+/// choice of this law is a measurement, not a documented fact: against the sealed Horizons
+/// vectors the water-ice law matches at every rung of every object with A terms and no g(r)
+/// parameters, Toutatis and the comets alike, and inverse-square does not
+/// (`tests/nongrav_law_measurement.rs`).
+pub const JPL_DEFAULT_ALN: f64 = 0.1112620426;
+/// The water-sublimation law's `R0`, au (Marsden, Sekanina & Yeomans 1973).
+pub const JPL_DEFAULT_R0: f64 = 2.808;
+/// The water-sublimation law's `NM` (Marsden, Sekanina & Yeomans 1973).
+pub const JPL_DEFAULT_NM: f64 = 2.15;
+/// The water-sublimation law's `NN` (Marsden, Sekanina & Yeomans 1973).
+pub const JPL_DEFAULT_NN: f64 = 5.093;
+/// The water-sublimation law's `NK` (Marsden, Sekanina & Yeomans 1973).
+pub const JPL_DEFAULT_NK: f64 = 4.6142;
+
+/// JPL's non-gravitational model for one object, exactly as its SBDB record publishes it.
+///
+/// Every number is read from `orbit.model_pars` as text and parsed here: nothing goes through
+/// the engine's SBDB reader (bead `empyrean-xm3k8`: its Marsden alpha is 0.1113, not 0.1112620426).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JplNonGrav {
+    pub a1: f64,
+    pub a2: f64,
+    pub a3: f64,
+    /// SBDB `DT`, days.
+    pub dt: Option<f64>,
+    /// `[ALN, R0, NM, NN, NK]`: SBDB's value where it lists one, the Marsden water-sublimation
+    /// constant where it omits it (measured against Horizons, see `JPL_DEFAULT_ALN`).
+    pub g: [f64; 5],
+    /// The g(r) parameters the record omitted, named, which took the water-sublimation constant.
+    pub g_defaulted: Vec<&'static str>,
+    /// `AMRAT` and `RHO` where the record lists them, by name and value: terms of JPL's model that
+    /// no tool in the suite holds in a propagation (they decide exclusions, they are never applied).
+    pub other: Vec<(String, f64)>,
+}
+
+impl JplNonGrav {
+    /// The terms a tool must hold to run this object under JPL's model.
+    pub fn required_terms(&self) -> Vec<crate::adapter::NgTerm> {
+        let mut t = required_terms([self.a1, self.a2, self.a3], self.dt, self.g);
+        for (name, _) in &self.other {
+            match name.as_str() {
+                "AMRAT" => t.push(crate::adapter::NgTerm::Amrat),
+                "RHO" => t.push(crate::adapter::NgTerm::Rho),
+                _ => {}
+            }
+        }
+        t
+    }
+}
+
+/// The terms a JPL solution with these values needs a tool to hold.
+///
+/// An A term is needed when it is non-zero. `DT` only delays the A terms, so it is needed when it
+/// is non-zero and some A term is; likewise the g(r) parameters scale the A terms, so they are
+/// needed when some A term is non-zero and the law is not the inverse-square one.
+pub fn required_terms(a: [f64; 3], dt: Option<f64>, g: [f64; 5]) -> Vec<crate::adapter::NgTerm> {
+    use crate::adapter::NgTerm;
+    let mut t = Vec::new();
+    for (v, term) in a.iter().zip([NgTerm::A1, NgTerm::A2, NgTerm::A3]) {
+        if *v != 0.0 {
+            t.push(term);
+        }
+    }
+    let any_a = !t.is_empty();
+    if any_a && dt.is_some_and(|d| d != 0.0) {
+        t.push(NgTerm::Dt);
+    }
+    if any_a && !is_inverse_square(g) {
+        t.push(NgTerm::Gr);
+    }
+    t
+}
+
+/// Whether `[ALN, R0, NM, NN, NK]` is the inverse-square law
+/// \\( g = \\alpha\\,(r/r_0)^{-m}[1+(r/r_0)^n]^{-k} = (1\\,\\mathrm{au}/r)^2 \\): with `NK` zero the
+/// bracket is one whatever `NN` is, so the law is \\( \\alpha r_0^m r^{-m} \\), and it is the
+/// inverse-square one when `NM` is two and \\( \\alpha r_0^2 = 1 \\). SBDB lists Apophis's law
+/// without `NN` (JPL's default 5.093 then applies, multiplying nothing).
+pub fn is_inverse_square(g: [f64; 5]) -> bool {
+    let [aln, r0, nm, _nn, nk] = g;
+    nk == 0.0 && nm == 2.0 && (aln * r0 * r0 - 1.0).abs() < 1e-12
+}
+
+/// JPL's non-gravitational model from a parsed SBDB record (`{"response": {"orbit": ...}}`).
+pub fn nongrav_of(record: &Value) -> Result<JplNonGrav, String> {
+    let pars = record["response"]["orbit"]["model_pars"]
+        .as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or(&[]);
+    let mut got: std::collections::BTreeMap<String, f64> = Default::default();
+    for p in pars {
+        let name = p["name"]
+            .as_str()
+            .ok_or("an SBDB model parameter has no name")?
+            .to_string();
+        let v = num(&p["value"], &format!("model_pars.{name}"))?;
+        if got.insert(name.clone(), v).is_some() {
+            return Err(format!(
+                "the SBDB record lists model parameter {name} twice"
+            ));
+        }
+    }
+    let (a1, a2, a3) = (
+        got.remove("A1").unwrap_or(0.0),
+        got.remove("A2").unwrap_or(0.0),
+        got.remove("A3").unwrap_or(0.0),
+    );
+    let dt = got.remove("DT");
+    let mut g = [0.0; 5];
+    let mut g_defaulted = Vec::new();
+    for (i, (name, default)) in [
+        ("ALN", JPL_DEFAULT_ALN),
+        ("R0", JPL_DEFAULT_R0),
+        ("NM", JPL_DEFAULT_NM),
+        ("NN", JPL_DEFAULT_NN),
+        ("NK", JPL_DEFAULT_NK),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        g[i] = match got.remove(name) {
+            Some(v) => v,
+            None => {
+                g_defaulted.push(name);
+                default
+            }
+        };
+    }
+    if let Some(unknown) = got.keys().find(|k| !matches!(k.as_str(), "AMRAT" | "RHO")) {
+        return Err(format!(
+            "the SBDB record lists model parameter {unknown}, a term of JPL's model that no tool is \
+             declared to hold: name it in `NgTerm` and every tool's `holds` before running"
+        ));
+    }
+    Ok(JplNonGrav {
+        a1,
+        a2,
+        a3,
+        dt,
+        g,
+        g_defaulted,
+        other: got.into_iter().collect(),
+    })
+}
+
+/// The NAMES of the terms JPL estimated for an object (`model_pars` of kind `EST`: `A1`, `A2`,
+/// `A3`, `DT`, `AMRAT`, `RHO`), in the record's order. Names only: a tool told these estimates
+/// their values itself, and none of JPL's values rides along (the `SET` entries, the g(r)
+/// constants JPL held, are not terms to estimate).
+pub fn estimate_names_of(record: &Value) -> Vec<String> {
+    record["response"]["orbit"]["model_pars"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["kind"].as_str() == Some("EST"))
+        .filter_map(|p| p["name"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// [`estimate_names_of`] for every catalog object, by object name, from the snapshot.
+pub fn estimate_names_by_object(
+    sbdb_cache_dir: &Path,
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, String> {
+    crate::catalog::all_objects()
+        .into_iter()
+        .map(|o| {
+            let path = sbdb_cache_dir.join(cache_file_name(o.sbdb_query));
+            let raw = std::fs::read_to_string(&path)
+                .map_err(|e| format!("{}: read {}: {e}", o.name, path.display()))?;
+            let rec: Value = serde_json::from_str(&raw)
+                .map_err(|e| format!("{}: parse {}: {e}", o.name, path.display()))?;
+            Ok((o.name.to_string(), estimate_names_of(&rec)))
+        })
+        .collect()
+}
+
+/// The terms of JPL's model of every catalog object, by object name, from the snapshot's raw SBDB
+/// records.
+pub fn terms_by_object(
+    sbdb_cache_dir: &Path,
+) -> Result<std::collections::BTreeMap<String, Vec<crate::adapter::NgTerm>>, String> {
+    crate::catalog::all_objects()
+        .into_iter()
+        .map(|o| {
+            load_nongrav(o.sbdb_query, sbdb_cache_dir)
+                .map(|n| (o.name.to_string(), n.required_terms()))
+                .map_err(|e| format!("{}: {e}", o.name))
+        })
+        .collect()
+}
+
+/// JPL's non-gravitational model for the object `sbdb_query`, from the pinned snapshot's raw SBDB
+/// record, read beside the covariance (see [`load`]).
+pub fn load_nongrav(sbdb_query: &str, sbdb_cache_dir: &Path) -> Result<JplNonGrav, String> {
+    let path = sbdb_cache_dir.join(cache_file_name(sbdb_query));
+    let raw =
+        std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let record: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    nongrav_of(&record).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// The non-gravitational axes of the engine's joint, in its column order (the
 /// bit order of its axis-presence mask), with the SBDB label each one reads.
 const PARAM_AXES: [&str; 5] = ["A1", "A2", "A3", "DT", "AMRAT"];
@@ -769,5 +981,352 @@ mod tests {
         rec["response"]["orbit"]["covariance"]["epoch"] = serde_json::json!("2459000.5");
         let e = solution_pair(&rec).unwrap_err();
         assert!(e.contains("cannot be formed"), "{e}");
+    }
+    /// JPL's model is read raw, to the digit, from the parameters a record lists. 2P lists A1 and A2
+    /// only, so every g(r) parameter takes the Marsden water-sublimation constant; Apophis lists the
+    /// inverse-square law explicitly; 2I lists DT and the law; Bennu lists AMRAT and RHO.
+    #[test]
+    fn jpl_nongrav_is_read_raw_from_the_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let inverse_square = [("ALN", "1."), ("R0", "1."), ("NM", "2."), ("NK", "0.")];
+        let write = |name: &str, own: &[(&str, &str)], law: &[(&str, &str)]| {
+            let pars: Vec<Value> = own
+                .iter()
+                .chain(law)
+                .map(|(n, v)| serde_json::json!({"name": n, "value": v}))
+                .collect();
+            let rec = serde_json::json!({"response": {"orbit": {"model_pars": pars}}});
+            std::fs::write(dir.join(cache_file_name(name)), rec.to_string()).unwrap();
+        };
+        write(
+            "2P",
+            &[
+                ("A1", "8.314699827708934E-11"),
+                ("A2", "3.273863603934421E-12"),
+            ],
+            &[],
+        );
+        write(
+            "Apophis",
+            &[("A1", "5.E-13"), ("A2", "-2.901766637153165E-14")],
+            &inverse_square,
+        );
+        write(
+            "2I",
+            &[
+                ("A1", "4.859588264027485E-8"),
+                ("A2", "1.879898690951361E-8"),
+                ("A3", "2.835503220128475E-9"),
+                ("DT", "-65.13009704907404"),
+            ],
+            &inverse_square,
+        );
+        write(
+            "Bennu",
+            &[("AMRAT", "2.635943157E-6"), ("RHO", "1191.534909615045")],
+            &[],
+        );
+        let p = load_nongrav("2P", &dir).unwrap();
+        assert_eq!(
+            (p.a1, p.a2, p.a3),
+            (8.314699827708934e-11, 3.273863603934421e-12, 0.0)
+        );
+        assert_eq!(p.dt, None);
+        assert_eq!(p.g, [0.1112620426, 2.808, 2.15, 5.093, 4.6142]);
+        assert_eq!(p.g_defaulted, vec!["ALN", "R0", "NM", "NN", "NK"]);
+        assert!(p.other.is_empty());
+
+        let a = load_nongrav("Apophis", &dir).unwrap();
+        assert_eq!((a.a1, a.a2, a.a3), (5.0e-13, -2.901766637153165e-14, 0.0));
+        // SBDB lists ALN, R0, NM and NK for Apophis and omits NN, which takes JPL's default;
+        // with NK zero it multiplies nothing, so the law is the inverse-square one.
+        assert_eq!(a.g, [1.0, 1.0, 2.0, JPL_DEFAULT_NN, 0.0]);
+        assert_eq!(a.g_defaulted, vec!["NN"]);
+        assert!(is_inverse_square(a.g));
+        assert!(!is_inverse_square([
+            JPL_DEFAULT_ALN,
+            JPL_DEFAULT_R0,
+            JPL_DEFAULT_NM,
+            JPL_DEFAULT_NN,
+            JPL_DEFAULT_NK
+        ]));
+
+        let b = load_nongrav("2I", &dir).unwrap();
+        assert_eq!(b.dt, Some(-65.13009704907404));
+        assert_eq!(
+            (b.a1, b.a2, b.a3),
+            (
+                4.859588264027485e-8,
+                1.879898690951361e-8,
+                2.835503220128475e-9
+            )
+        );
+
+        let bennu = load_nongrav("Bennu", &dir).unwrap();
+        assert_eq!(
+            (bennu.a1, bennu.a2, bennu.a3, bennu.dt),
+            (0.0, 0.0, 0.0, None)
+        );
+        assert_eq!(
+            bennu.other,
+            vec![
+                ("AMRAT".to_string(), 2.635943157e-6),
+                ("RHO".to_string(), 1191.534909615045)
+            ]
+        );
+    }
+
+    /// The engine's own reader does not give JPL's Marsden alpha (bead empyrean-xm3k8): the raw
+    /// read is the one the plan and the runner use, and this shows the two apart so the test
+    /// fails if the plan goes back through the engine.
+    #[cfg(feature = "distribution")]
+    #[test]
+    fn the_raw_alpha_is_not_the_engines() {
+        let dir = snapshot_dir();
+        let engine = empyrean::query_sbdb(&["2P"], Some(&dir)).unwrap();
+        let raw = load_nongrav("2P", &dir).unwrap();
+        assert_eq!(raw.g[0], 0.1112620426);
+        assert_ne!(
+            engine.orbits[0].ng_alpha, raw.g[0],
+            "the engine's alpha is JPL's: bead xm3k8 is closed"
+        );
+    }
+
+    /// The terms an object needs come from its record: DT only when an A term is non-zero,
+    /// g(r) only when the law differs from inverse-square.
+    #[test]
+    fn required_terms_follow_the_record() {
+        use crate::adapter::NgTerm::*;
+        let dir = snapshot_dir();
+        let terms = |q: &str| load_nongrav(q, &dir).unwrap().required_terms();
+        assert_eq!(terms("2P"), vec![A1, A2, Gr]);
+        assert_eq!(terms("67P"), vec![A1, A2, A3, Dt, Gr]);
+        assert_eq!(terms("Apophis"), vec![A1, A2]);
+        assert_eq!(terms("2I"), vec![A1, A2, A3, Dt]);
+        assert_eq!(terms("Bennu"), vec![Amrat, Rho]);
+        // A delay on a body with no A term changes nothing.
+        assert_eq!(
+            required_terms([0.0; 3], Some(30.0), [1.0, 1.0, 2.0, 0.0, 0.0]),
+            vec![]
+        );
+    }
+
+    /// A record that lists a parameter twice, or a non-number, is refused by name.
+    #[test]
+    fn a_malformed_model_parameter_is_refused_by_name() {
+        let mut rec = record("2P");
+        let pars = rec["response"]["orbit"]["model_pars"]
+            .as_array_mut()
+            .unwrap();
+        pars.push(serde_json::json!({"name": "A1", "value": "1e-9"}));
+        assert!(nongrav_of(&rec).unwrap_err().contains("A1 twice"));
+        let mut rec = record("2P");
+        rec["response"]["orbit"]["model_pars"][0]["value"] = serde_json::json!("abc");
+        assert!(nongrav_of(&rec).unwrap_err().contains("model_pars.A1"));
+    }
+
+    /// empyrean's own orbit-determination fit is told nothing of JPL: its `ODConfig` is built from
+    /// the force-model tier, the iteration cap and the object's perturber exclusions alone (solve_for
+    /// is Auto), and every `determine` call in the runner passes no initial orbit (`None`), so the
+    /// engine's own IOD starts the fit. Mutation: add `sbdb` or a seed to the config, or pass
+    /// `Some(&[orbit])` to `determine`, and this fails.
+    #[test]
+    fn empyreans_od_config_derives_nothing_from_sbdb_and_starts_from_its_own_iod() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let text = std::fs::read_to_string(root.join("runners/rust/src/runner.rs")).unwrap();
+        let from = text
+            .find("let od_config = ODConfig {")
+            .expect("the OD config");
+        let block = &text[from..from + text[from..].find("};").unwrap()];
+        for forbidden in [
+            "sbdb",
+            "SBDB",
+            "seed",
+            "jpl",
+            "ng_",
+            "a1",
+            "a2",
+            "nongrav",
+            "solve_for",
+        ] {
+            assert!(
+                !block.contains(forbidden),
+                "the OD config mentions `{forbidden}`: {block}"
+            );
+        }
+        assert!(
+            block.contains("..ODConfig::default()"),
+            "solve_for stays the engine's Auto"
+        );
+        // No second, A2-triggered pass: nothing in the runner re-fits with non-grav forced on, and
+        // no `non_grav_recovery` row is built.
+        let code: String = text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !code.contains("solve_for:"),
+            "an OD config sets solve_for: a second pass is back"
+        );
+        assert!(
+            !code.contains("NON_GRAV_RECOVERY"),
+            "the recovery axis is back"
+        );
+        let mut n = 0;
+        for call in text.match_indices(".determine(") {
+            let args: String = text[call.0..].chars().take(120).collect();
+            // Every fit call: observations, then None for the initial orbits.
+            if args.contains("&obs") || args.contains("observations") {
+                assert!(
+                    args.replace(char::is_whitespace, "").contains(",None,"),
+                    "a determine call passes an initial orbit: {args}"
+                );
+                n += 1;
+            }
+        }
+        assert!(n >= 3, "the fit calls were found: {n}");
+    }
+
+    /// The sidecar carries the NAMES JPL estimated and nothing else: `EST` entries only (the g(r)
+    /// constants JPL held are `SET`), no value. Mutation: read every `model_pars` name and
+    /// Apophis gains ALN, NK, NM and R0.
+    #[test]
+    fn the_estimate_names_are_the_est_entries_and_carry_no_value() {
+        let names = |q: &str| estimate_names_of(&record(q));
+        assert_eq!(names("Apophis"), vec!["A1", "A2"]);
+        assert_eq!(names("Bennu"), vec!["AMRAT", "RHO"]);
+        assert_eq!(names("67P"), vec!["A1", "A2", "A3", "DT"]);
+        assert_eq!(names("2020_CD3"), vec!["A1"]);
+        assert!(names("Duende").is_empty());
+        let all = estimate_names_by_object(&snapshot_dir()).unwrap();
+        assert_eq!(all.len(), crate::catalog::all_objects().len());
+        assert!(all.values().flatten().all(|n| {
+            n.chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        }));
+    }
+
+    /// The catalog's objects that carry A terms are derived from the pinned SBDB records, never
+    /// listed by hand: 13 estimate at least one of A1-A3, among them Toutatis, Phaethon (3200) and
+    /// 2020 CD3 that a hand list missed, and Bennu estimates only AMRAT and RHO. Mutation: count
+    /// `AMRAT` as an A term and Bennu joins; read nothing and the count is 0.
+    #[test]
+    fn the_a_term_objects_are_derived_from_the_pinned_records() {
+        let all = estimate_names_by_object(&snapshot_dir()).unwrap();
+        let a_term: std::collections::BTreeSet<&str> = all
+            .iter()
+            .filter(|(_, n)| n.iter().any(|t| matches!(t.as_str(), "A1" | "A2" | "A3")))
+            .map(|(o, _)| o.as_str())
+            .collect();
+        assert_eq!(a_term.len(), 13, "{a_term:?}");
+        for must in ["Toutatis", "Phaethon", "2020 CD3"] {
+            assert!(a_term.contains(must), "{must} carries A terms: {a_term:?}");
+        }
+        assert!(!a_term.contains("Bennu"));
+        assert_eq!(all["Bennu"], vec!["AMRAT", "RHO"]);
+    }
+
+    /// A model parameter nobody declared is refused by name: a new JPL term must be added to
+    /// `NgTerm` and every tool's `holds` before a run can silently score tools without it.
+    #[test]
+    fn an_undeclared_model_parameter_is_refused_by_name() {
+        let mut rec = record("2P");
+        rec["response"]["orbit"]["model_pars"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"name": "YARK2", "value": "1e-9"}));
+        let e = nongrav_of(&rec).unwrap_err();
+        assert!(
+            e.contains("YARK2") && e.contains("no tool is declared"),
+            "{e}"
+        );
+    }
+
+    /// The plan and the rust runner never read a reference through the engine's SBDB reader.
+    /// The mint's `fetch_sbdb_only` is the one place that fills the cache and is outside
+    /// `build_plan`.
+    #[test]
+    fn the_plan_and_the_runner_do_not_use_the_engines_sbdb_reader() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let code = |text: &str| -> String {
+            text.lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let plan = std::fs::read_to_string(root.join("src/plan.rs")).unwrap();
+        let from = plan.find("pub fn build_plan(").expect("build_plan");
+        let until = plan.find("#[cfg(test)]").expect("plan tests");
+        assert!(
+            !code(&plan[from..until]).contains("query_sbdb"),
+            "build_plan reads a reference through the engine's query_sbdb"
+        );
+        let runner = std::fs::read_to_string(root.join("runners/rust/src/runner.rs")).unwrap();
+        let end = runner.find("#[cfg(test)]").unwrap_or(runner.len());
+        assert!(
+            !code(&runner[..end]).contains("query_sbdb"),
+            "the rust runner reads a reference through the engine's query_sbdb"
+        );
+    }
+    /// The sweep of every `model_pars` name in the pinned snapshot: each is a term of JPL's model
+    /// (a name outside the known set fails the read), and which tools are compared on each object
+    /// follows from the contracts. Printed with `--nocapture`; the assertions pin the facts the
+    /// owner ruled on: an object whose model has a term no tool holds (Bennu: AMRAT and RHO) is
+    /// compared by no tool, and the DT comets by the delay-holding tools only.
+    #[test]
+    fn the_sweep_of_model_parameters_names_who_is_compared_on_each_object() {
+        use crate::adapter::{ADAPTERS, NgTerm, NgTerm::*, force_model_exclusion};
+        let dir = snapshot_dir();
+        let terms = terms_by_object(&dir).unwrap();
+        let mut names: std::collections::BTreeSet<String> = Default::default();
+        for o in crate::catalog::all_objects() {
+            let raw = load_nongrav(o.sbdb_query, &dir).unwrap();
+            let rec = record(o.sbdb_query);
+            for p in rec["response"]["orbit"]["model_pars"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                names.insert(p["name"].as_str().unwrap().to_string());
+            }
+            let t: &Vec<NgTerm> = &terms[o.name];
+            let compared: Vec<&str> = ADAPTERS
+                .iter()
+                .filter(|a| {
+                    a.contract.starts_from_state && force_model_exclusion(a.contract, t).is_none()
+                })
+                .map(|a| a.contract.id)
+                .collect();
+            if !t.is_empty() {
+                eprintln!(
+                    "SWEEP {} | {:?} | g defaulted {:?} | compared: {}",
+                    o.name,
+                    t.iter().map(|x| x.label()).collect::<Vec<_>>(),
+                    raw.g_defaulted,
+                    compared.join(" ")
+                );
+            }
+            if t.contains(&Rho) {
+                assert!(compared.is_empty(), "{}: {compared:?}", o.name);
+            }
+            if t.contains(&Dt) {
+                assert!(compared.contains(&"kete") && compared.contains(&"rust"));
+                assert!(
+                    !compared.contains(&"grss") && !compared.contains(&"assist"),
+                    "{}",
+                    o.name
+                );
+            }
+        }
+        let known: std::collections::BTreeSet<String> = [
+            "A1", "A2", "A3", "DT", "ALN", "NK", "NM", "NN", "R0", "AMRAT", "RHO",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(names, known, "every name in the 50 records, no more");
+        assert_eq!(terms["Bennu"], vec![Amrat, Rho]);
     }
 }

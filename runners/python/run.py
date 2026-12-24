@@ -72,7 +72,6 @@ _FRAME_ICRF = 0
 # Origin is a NAIF id on the wire; 0 = Solar System Barycenter.
 _ORIGIN_SSB = 0
 _REP_CARTESIAN = 0
-_AU_KM = 149_597_870.700
 
 
 # ── Uncertainty-method axis (0.11 per-method products) ──────────────────────
@@ -1047,7 +1046,7 @@ def _single_fit(batch: dict, object_id: str, what: str) -> dict:
     if not entry.get("delivered"):
         raise ValueError(
             f"{object_id} {what}: fit failed for "
-            f"{entry.get('object_id')} — {entry.get('error')} "
+            f"{entry.get('object_id')}: {entry.get('error')} "
             f"[{entry.get('error_kind')}]"
         )
     return entry
@@ -1500,6 +1499,10 @@ def main() -> int:
             "emp_vs_horizons_km",
             "emp_pos_au",
             "emp_time_ms",
+            "emp_ra_rad",
+            "emp_dec_rad",
+            "emp_rho_au",
+            "emp_light_time_d",
             "separation_arcsec",
             "d_ra_arcsec",
             "d_dec_arcsec",
@@ -1542,10 +1545,8 @@ def main() -> int:
             pos, ms, prop_result = ret
             new["emp_pos_au"] = pos
             new["emp_time_ms"] = ms
-            ref = r.get("ref_pos_au")
-            if ref:
-                d = math.sqrt(sum((pos[i] - ref[i]) ** 2 for i in range(3)))
-                new["emp_vs_horizons_km"] = d * _AU_KM
+            # The position as delivered (ICRF, SSB, au): the harness derives
+            # `emp_vs_horizons_km` from it against `ref_pos_au`.
             # 0.11 per-method products off the delivered packed joint, the
             # per-orbit outcome table, and the retained mixture components.
             attach_cov = _METHOD_BY_TAG[_method_of(r["propagation_uncertainty"])][0]
@@ -1797,28 +1798,12 @@ def main() -> int:
                 continue
             ra_rad, dec_rad, rho_au, lt_d, ms, eph_result = ret
             new["emp_time_ms"] = ms
-            ref_ra = r.get("ref_ra_rad")
-            ref_dec = r.get("ref_dec_rad")
-            ref_rho = r.get("ref_rho_au")
-            ref_lt = r.get("ref_light_time_d")
-            if ref_ra is not None and ref_dec is not None:
-                cos_d1, cos_d2 = math.cos(dec_rad), math.cos(ref_dec)
-                sin_d1, sin_d2 = math.sin(dec_rad), math.sin(ref_dec)
-                dra = ref_ra - ra_rad
-                num1 = cos_d2 * math.sin(dra)
-                num2 = cos_d1 * sin_d2 - sin_d1 * cos_d2 * math.cos(dra)
-                num = math.sqrt(num1**2 + num2**2)
-                den = sin_d1 * sin_d2 + cos_d1 * cos_d2 * math.cos(dra)
-                sep_arcsec = math.degrees(math.atan2(num, den)) * 3600.0
-                new["separation_arcsec"] = sep_arcsec
-                d_ra = (ra_rad - ref_ra) * cos_d1
-                d_dec = dec_rad - ref_dec
-                new["d_ra_arcsec"] = math.degrees(d_ra) * 3600.0
-                new["d_dec_arcsec"] = math.degrees(d_dec) * 3600.0
-            if ref_rho is not None:
-                new["d_rho_km"] = (rho_au - ref_rho) * _AU_KM
-            if ref_lt is not None and not math.isnan(lt_d):
-                new["d_light_time_s"] = (lt_d - ref_lt) * 86400.0
+            # The sky position as delivered (radians, ICRF equatorial; au; days): the
+            # harness derives every difference with Horizons from these.
+            new["emp_ra_rad"] = ra_rad
+            new["emp_dec_rad"] = dec_rad
+            new["emp_rho_au"] = rho_au
+            new["emp_light_time_d"] = None if math.isnan(lt_d) else lt_d
             # Per-orbit outcome + the delivered sky covariance (projected to
             # RA·cosδ / Dec), plus the delivered kind / packed joint / tallies
             # read off the entry's own `joint` column, exactly as the rust

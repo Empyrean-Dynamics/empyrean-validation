@@ -56,6 +56,10 @@ def test_the_engine_library_dir_is_set_once_for_the_whole_run():
 def test_no_workflow_or_action_names_the_public_release_url():
     for path in [*WF.glob("*.yml"), *ACTIONS.rglob("*.yml")]:
         for ln in code_lines(path.read_text()):
+            # The ban is on the ENGINE library's release URL; the pinned, checksummed actionlint
+            # download (rust.yml) is another project's release.
+            if "rhysd/actionlint" in ln:
+                continue
             assert "releases/download" not in ln, f"{path.name}: {ln.strip()}"
 
 

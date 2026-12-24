@@ -11,12 +11,13 @@ covering propagation, ephemeris, and OD in one tool.
 
 Schema mirrors the ValidationResult shape used by every other channel.
 Kete-specific fields:
-    kete_pos_au              — propagated/fitted Cartesian state at t_mjd_tdb
-    kete_vs_horizons_km      — |kete_pos - ref_pos| (propagation rows)
-    kete_separation_arcsec   — angular separation vs Horizons (ephemeris rows)
-    kete_d_ra_arcsec         — dRA·cos(Dec) vs Horizons (ephemeris rows)
-    kete_d_dec_arcsec        — dDec vs Horizons (ephemeris rows)
-    kete_d_rho_km            — range diff vs Horizons (ephemeris rows)
+    kete_native              — kete's own propagated position, exactly as kete returned
+                               it, with its labels (frame, origin, time scale, unit,
+                               epoch); propagation and OD rows
+    kete_native_sky          — kete's own RA/Dec (degrees) and range (au), ICRF
+                               equatorial; ephemeris rows
+    The runner converts nothing and compares nothing with Horizons: the harness
+    converts these with empyrean and derives every difference.
     kete_time_ms             — wall-clock per row
     kete_od_converged        — bool (OD rows)
     kete_od_rms_ra_arcsec    — post-fit RMS of dRA·cos(Dec), included obs (OD rows)
@@ -26,8 +27,20 @@ Kete-specific fields:
     kete_od_n_obs_ingested   — rows that became kete observations (OD rows)
     kete_od_dropped          — {reason: count} for rows that did not (OD rows)
     kete_od_n_obs_used       — observations kept after outlier rejection (OD rows)
+    kete_od_fit_pos_au       — kete's fitted position at its fit epoch (au, in the
+                               frame and about the origin named below; OD rows)
+    kete_od_fit_vel_au_d     — its velocity there (au/day)
+    kete_od_fit_cov          — NOT WRITTEN (see _fitted_state): the fit covariance, when
+                               kete's result carries one
+    kete_od_fit_frame        — `icrf` or `ecliptic_j2000`: the frame of the three above
+    kete_od_fit_origin       — `ssb` or `sun`: their origin
     kete_od_fit_epoch_mjd_tdb — epoch kete fitted at, before propagation to
                                t_mjd_tdb (OD rows)
+    kete_od_nongrav_gravity_only — true when the fit was told no A term (OD rows)
+    kete_od_nongrav_a        — A1, A2, A3 (au/day^2) the fit ended with: fitted for a freed
+                               term, 0.0 for a held one (OD rows with A terms)
+    kete_od_nongrav_g        — the g(r) constants [alpha, r0, m, n, k] of that model
+    kete_od_nongrav_dt_modelled — false: DT is not modelled (delay 0.0), never estimated
     kete_od_error            — why an OD row has no fit (OD failure rows)
     kete_unsupported         — why kete does not run this row at all: the object
                                is one of the sixteen masses kete integrates
@@ -83,6 +96,10 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import ades_psv
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "toolinputs"))
+import tool_inputs  # noqa: E402
+import warm_up  # noqa: E402
 
 # Bound by _load_kete(): importing kete runs its kernel loader, which downloads
 # whatever its cache lacks, so kete is imported only after the cache is staged.
@@ -159,6 +176,11 @@ def _load_kete(data_dir: Path) -> None:
         # kete loads its kernels when first imported; one imported before the
         # cache was staged read some other cache, and nothing here would know.
         raise KeteDataError("kete was imported before the runner staged its cache")
+    try:
+        installed = version("kete")
+    except PackageNotFoundError:
+        installed = None
+    check_kete_version(installed)
     names = stage_kete_cache(data_dir, KETE_CACHE_DIR)
     os.environ["KETE_CACHE_DIR"] = str(KETE_CACHE_DIR)
     import kete as _kete
@@ -193,6 +215,24 @@ def register_sb441_n16(kete_mod) -> list[int]:
     return ids
 
 
+def kete_skips_row(r: dict) -> bool:
+    """Whether kete leaves a plan row to another comparator.
+
+    Uncertainty axis: covariance-bearing rows are skipped. The kete runner propagates state only
+    (no covariance); the tag is a composite `<method>_<arm>`, so the method is read off the
+    prefix: a `None` tag (OD rows) and every arm of `none` are covariance-free.
+
+    The plan carries each object's orbit-determination row twice for kete: the untagged row and
+    the `none_detection_on` method row. They differ only in that tag (kete's fit does not depend
+    on it and is computed once), so the second copy was the same fit under another name. kete
+    emits the untagged row only, one fit per object.
+    """
+    u = r.get("propagation_uncertainty")
+    if u is not None and not (u == "none" or u.startswith("none_")):
+        return True
+    return r.get("test_type") == "orbit_determination" and u is not None
+
+
 def kete_unsupported_reason(row: dict) -> str | None:
     """Why kete does not run this row, or None: an object the plan names as one
     of the sixteen perturbers would perturb itself in kete."""
@@ -201,7 +241,18 @@ def kete_unsupported_reason(row: dict) -> str | None:
     return None
 
 
-_AU_KM = 149_597_870.700
+# The one kete release this runner's semantics were validated on (JPL-held non-grav terms, the
+# initial-orbit and fit calls). Any other version is refused by name.
+KETE_PINNED_VERSION = "3.3.0"
+
+
+def check_kete_version(installed: str | None) -> None:
+    """Refuse a kete other than the pinned release, naming both versions."""
+    if installed != KETE_PINNED_VERSION:
+        raise KeteDataError(
+            f"kete {installed} is installed but this runner is validated on kete "
+            f"{KETE_PINNED_VERSION}: rebuild the venv at the pin (make setup-kete)"
+        )
 
 
 def _kete_source_version() -> str:
@@ -219,18 +270,25 @@ def _kete_source_version() -> str:
         return f"kete unknown ({e})"
 
 
-def _angular_sep_arcsec(ra1: float, dec1: float, ra2: float, dec2: float) -> float:
-    """Vincenty great-circle separation (radians → arcsec)."""
-    cos_d1 = math.cos(dec1)
-    cos_d2 = math.cos(dec2)
-    sin_d1 = math.sin(dec1)
-    sin_d2 = math.sin(dec2)
-    dra = ra2 - ra1
-    n1 = cos_d2 * math.sin(dra)
-    n2 = cos_d1 * sin_d2 - sin_d1 * cos_d2 * math.cos(dra)
-    num = math.sqrt(n1 * n1 + n2 * n2)
-    den = sin_d1 * sin_d2 + cos_d1 * cos_d2 * math.cos(dra)
-    return math.degrees(math.atan2(num, den)) * 3600.0
+_FRAME_LABELS = {"equatorial": "icrf", "ecliptic": "ecliptic_j2000"}
+_ORIGIN_LABELS = {0: "ssb", 10: "sun"}
+
+
+def _native_state(state) -> dict:
+    """A kete State's position as kete holds it, with every label read off the State:
+    its frame, its centre (NAIF 0 the barycentre, 10 the Sun), TDB, au."""
+    frame = _FRAME_LABELS.get(_frame_name(getattr(state, "frame", None)))
+    origin = _ORIGIN_LABELS.get(int(state.center_id))
+    if frame is None or origin is None:
+        raise RuntimeError(f"kete state in frame {state.frame} about NAIF {state.center_id}")
+    return {
+        "frame": frame,
+        "origin": origin,
+        "time_scale": "tdb",
+        "distance_unit": "au",
+        "epoch_mjd": float(state.jd) - 2_400_000.5,
+        "pos": [float(v) for v in state.pos],
+    }
 
 
 def _kete_state(epoch_mjd_tdb: float, pos_au, vel_au_d):
@@ -308,29 +366,27 @@ def _propagate_with_kete(row: dict) -> dict | None:
     if ic_pos is None or ic_vel is None:
         return None
     target_jd = row["t_mjd_tdb"] + 2_400_000.5
-    t0 = time.perf_counter()
+    # The timer holds the propagate call and nothing else: the state and the options are built
+    # before it, and the process's first call is an untimed warm-up (the timing protocol: one
+    # warm-up per process and kind, then every call timed once).
     try:
         state = _kete_state(row["epoch_mjd_tdb"], ic_pos, ic_vel)
-        out = kete.propagate_n_body([state], target_jd, **_kete_prop_opts(row))
+        opts = _kete_prop_opts(row)
+        warm_up.once("propagation", lambda: kete.propagate_n_body([state], target_jd, **opts))
+        t0 = time.perf_counter()
+        out = kete.propagate_n_body([state], target_jd, **opts)
+        ms = (time.perf_counter() - t0) * 1000.0
     except Exception as e:
         print(f"  {row['object']} dt={row.get('dt_days', 0):+.0f} prop FAIL: {e}", file=sys.stderr)
         return None
-    ms = (time.perf_counter() - t0) * 1000.0
     if not out:
         return None
     final = out[0]
     if not final.is_finite:
         return None
-    # Kete normalizes State internally to the Ecliptic frame regardless
-    # of the `frame=` arg; convert back to Equatorial to compare against
-    # empyrean's ICRF (= J2000 equatorial) reference vectors.
-    pos = list(final.as_equatorial.pos)
-    res: dict = {"kete_pos_au": pos, "kete_time_ms": ms}
-    ref = row.get("ref_pos_au")
-    if ref is not None:
-        d = math.sqrt(sum((pos[i] - ref[i]) ** 2 for i in range(3)))
-        res["kete_vs_horizons_km"] = d * _AU_KM
-    return res
+    # kete's own result, labelled as kete holds it (it normalizes a State to the ecliptic
+    # frame internally); the harness converts it.
+    return {"kete_native": _native_state(final), "kete_time_ms": ms}
 
 
 def _ephemeris_with_kete(row: dict) -> dict | None:
@@ -342,10 +398,19 @@ def _ephemeris_with_kete(row: dict) -> dict | None:
     if ic_pos is None or ic_vel is None or not obs_code:
         return None
     target_jd = row["t_mjd_tdb"] + 2_400_000.5
-    t0 = time.perf_counter()
     try:
         state = _kete_state(row["epoch_mjd_tdb"], ic_pos, ic_vel)
-        prop = kete.propagate_n_body([state], target_jd, **_kete_prop_opts(row))
+        opts = _kete_prop_opts(row)
+        # One untimed warm-up per process (the propagation and the observer-state lookup), then
+        # the ephemeris call is timed once: the propagation, the observer state and the light-time
+        # loop, from the state in to the sky position out.
+        warm_up.once(
+            "ephemeris",
+            lambda: (kete.propagate_n_body([state], target_jd, **opts),
+                     kete.spice.mpc_code_to_ecliptic(obs_code, target_jd)),
+        )
+        t0 = time.perf_counter()
+        prop = kete.propagate_n_body([state], target_jd, **opts)
         if not prop or not prop[0].is_finite:
             return None
         # Observer state at the target epoch — re-center to SSB (NAIF 0)
@@ -362,7 +427,8 @@ def _ephemeris_with_kete(row: dict) -> dict | None:
         # uniform ~19″ offset vs the Horizons astrometric reference before
         # this fix. The τ back-step uses two-body propagation from the
         # n-body state, which is exact to far below a µas over ~15 min.
-        c_au_per_day = 173.144632674240
+        # kete's own speed of light (au/day), not a literal of this runner.
+        c_au_per_day = kete.constants.SPEED_OF_LIGHT_AUDAY
         tau = 0.0
         vec = None
         for _ in range(3):
@@ -394,18 +460,19 @@ def _ephemeris_with_kete(row: dict) -> dict | None:
         )
         return None
     ms = (time.perf_counter() - t0) * 1000.0
-    res: dict = {"kete_time_ms": ms}
-    ref_ra = row.get("ref_ra_rad")
-    ref_dec = row.get("ref_dec_rad")
-    if ref_ra is not None and ref_dec is not None:
-        sep_arcsec = _angular_sep_arcsec(ra_rad, dec_rad, ref_ra, ref_dec)
-        res["kete_separation_arcsec"] = sep_arcsec
-        res["kete_d_ra_arcsec"] = math.degrees((ra_rad - ref_ra) * math.cos(dec_rad)) * 3600.0
-        res["kete_d_dec_arcsec"] = math.degrees(dec_rad - ref_dec) * 3600.0
-    ref_rho = row.get("ref_rho_au")
-    if ref_rho is not None:
-        res["kete_d_rho_km"] = (rho_au - ref_rho) * _AU_KM
-    return res
+    return {
+        "kete_time_ms": ms,
+        # kete's own astrometric direction and range (Vector.ra / .dec are degrees),
+        # equatorial J2000; the harness derives every difference.
+        "kete_native_sky": {
+            "frame": "icrf",
+            "angle_unit": "deg",
+            "ra": math.degrees(ra_rad),
+            "dec": math.degrees(dec_rad),
+            "range": rho_au,
+            "range_unit": "au",
+        },
+    }
 
 
 def _load_debias(data_dir: Path):
@@ -427,6 +494,36 @@ def _od_failure(row: dict, msg: str, extra: dict | None = None) -> dict:
     return {**(extra or {}), "kete_od_error": msg}
 
 
+def _fitted_nongrav(told, result) -> dict:
+    """The non-gravitational model the fit ended with, as `kete_od_nongrav_*` keys.
+
+    - `kete_od_nongrav_gravity_only`: true when the fit was told no A term (the model is `None`).
+    - `kete_od_nongrav_a`: A1, A2, A3 in au/day^2, as `result.non_grav.items` holds them: the
+      fitted value of a freed term, 0.0 for a held term.
+    - `kete_od_nongrav_g`: the g(r) constants `[alpha, r0, m, n, k]` kete holds.
+    - `kete_od_nongrav_dt_modelled`: false. kete's delay is 0.0 and the runner never estimates DT.
+
+    A fit that was told A terms and whose result exposes no finite A1 to A3 writes NONE of the
+    keys (never inferred): the harness refuses such a fit by name.
+    """
+    if told is None:
+        return {"kete_od_nongrav_gravity_only": True, "kete_od_nongrav_dt_modelled": False}
+    try:
+        items = result.non_grav.items
+        a = [float(items[k]) for k in ("a1", "a2", "a3")]
+        g = [float(items[k]) for k in ("alpha", "r_0", "m", "n", "k")]
+    except Exception:  # noqa: BLE001  (a model kete does not expose is not written)
+        return {}
+    if not all(math.isfinite(v) for v in (*a, *g)):
+        return {}
+    return {
+        "kete_od_nongrav_gravity_only": False,
+        "kete_od_nongrav_a": a,
+        "kete_od_nongrav_g": g,
+        "kete_od_nongrav_dt_modelled": False,
+    }
+
+
 def _od_with_kete(row: dict, fixtures_dir: Path, debias) -> dict | None:
     if not _HAVE_KETE:
         return None
@@ -436,7 +533,6 @@ def _od_with_kete(row: dict, fixtures_dir: Path, debias) -> dict | None:
     psv_path = fixtures_dir / f"{row['object'].replace('/', '_')}.psv"
     if not psv_path.is_file():
         return _od_failure(row, f"no pinned PSV fixture at {psv_path}")
-    t0 = time.perf_counter()
     try:
         records = ades_psv.parse_psv(psv_path.read_text())
         ing = ades_psv.to_observations(records, debias)
@@ -453,32 +549,56 @@ def _od_with_kete(row: dict, fixtures_dir: Path, debias) -> dict | None:
             f"PSV rows not ingested: {dict(ing.dropped)}",
             file=sys.stderr,
         )
-    # The fit uses the force model the propagation arm uses for this object.
-    prop_opts = _kete_prop_opts(row)
+    # The fit is told nothing of JPL's answer: no state, and no non-gravitational term, not even
+    # the names of the terms JPL estimated. `fit_orbit` runs with kete's own default model
+    # (gravity-only, the sixteen asteroid masses): every tool picks its own model.
     fit_opts: dict = {"include_asteroids": True}
-    if "non_gravs" in prop_opts:
-        fit_opts["non_grav"] = prop_opts["non_gravs"][0]
+    model = None
     target_jd = row["t_mjd_tdb"] + 2_400_000.5
-    try:
+    # The timer holds the fit (the initial orbit, the differential correction and the carry to the
+    # catalog epoch), from the ingested observations in to the orbit out; the PSV read and
+    # ingestion are before it. A failed fit is timed too: it cost time.
+    def fit_and_carry():
         iod = kete.orbit_fitting.initial_orbit_determination(ing.observations)
         if not iod:
             raise RuntimeError("initial_orbit_determination returned no candidate orbit")
+        # kete fits where it converges: at its own initial-orbit epoch. Asking it for the catalog
+        # epoch made Bennu stop converging, so its fit is carried to the catalog epoch by the
+        # harness instead (the comparison's carried-fit treatment).
         result = kete.orbit_fitting.fit_orbit(iod[0][1], ing.observations, **fit_opts)
-        at_epoch = kete.propagate_n_body([result.state], target_jd, **prop_opts)[0]
+        carry: dict = {"include_asteroids": True, "suppress_errors": False}
+        fitted_model = getattr(result, "non_grav", None)
+        if fitted_model is not None:
+            carry["non_gravs"] = [fitted_model]
+        return result, kete.propagate_n_body([result.state], target_jd, **carry)[0]
+
+    # The process's one untimed warm-up fit, on its first object. A fit that fails here fails again
+    # in the timed call below, which is where its failure row and its time come from.
+    try:
+        warm_up.once("od", fit_and_carry)
+    except Exception:  # noqa: BLE001
+        pass
+    t0 = time.perf_counter()
+    try:
+        result, at_epoch = fit_and_carry()
     except Exception as e:  # noqa: BLE001  (any cause becomes the row's kete_od_error)
-        return _od_failure(row, f"{type(e).__name__}: {e}", counts)
+        return _od_failure(
+            row, f"{type(e).__name__}: {e}",
+            {**counts, "kete_time_ms": (time.perf_counter() - t0) * 1000.0},
+        )
     ms = (time.perf_counter() - t0) * 1000.0
-    pos = list(at_epoch.change_center(0).as_equatorial.pos)
+    native = _native_state(at_epoch)
+    pos = native["pos"]
     residuals = result.residuals
     if not residuals:
-        return _od_failure(row, "fit kept no observations", counts)
+        return _od_failure(row, "fit kept no observations", {**counts, "kete_time_ms": ms})
     rms_ra = math.sqrt(sum(r[0] ** 2 for r in residuals) / len(residuals))
     rms_dec = math.sqrt(sum(r[1] ** 2 for r in residuals) / len(residuals))
     if not all(math.isfinite(v) for v in (*pos, rms_ra, rms_dec, result.rms)):
-        return _od_failure(row, f"kete returned a non-finite fit (pos={pos})", counts)
+        return _od_failure(row, f"kete returned a non-finite fit (pos={pos})", {**counts, "kete_time_ms": ms})
     return {
         **counts,
-        "kete_pos_au": pos,
+        "kete_native": native,
         "kete_time_ms": ms,
         "kete_od_converged": bool(result.converged),
         "kete_od_rms_ra_arcsec": rms_ra,
@@ -486,54 +606,61 @@ def _od_with_kete(row: dict, fixtures_dir: Path, debias) -> dict | None:
         "kete_od_rms_weighted": float(result.rms),
         "kete_od_n_obs_used": len(residuals),
         "kete_od_fit_epoch_mjd_tdb": result.state.jd - 2_400_000.5,
+        **_fitted_state(result),
+        **_fitted_nongrav(model, result),
     }
 
 
+def _frame_name(frame) -> str | None:
+    """`equatorial` or `ecliptic` from a kete frame (enum, string or None)."""
+    name = str(getattr(frame, "name", frame)).lower()
+    if "ecliptic" in name:
+        return "ecliptic"
+    if "equatorial" in name:
+        return "equatorial"
+    return None
+
+
+def _fitted_state(result) -> dict:
+    """kete's fitted state at its own fit epoch exactly as kete holds it: position
+    (`kete_od_fit_pos_au`), velocity (`kete_od_fit_vel_au_d`), au and au/day, with the frame
+    and origin it is in (`kete_od_fit_frame`, `kete_od_fit_origin`), and the fit's covariance
+    nothing is written for a quantity kete did not provide (no covariance: see below). Nothing is
+    rotated or re-centred here; the harness converts the state."""
+    out: dict = {}
+    try:
+        st = result.state
+        label = _native_state(st)
+        pos, vel = label["pos"], [float(v) for v in st.vel]
+        if all(math.isfinite(v) for v in (*pos, *vel)):
+            out["kete_od_fit_pos_au"] = pos
+            out["kete_od_fit_vel_au_d"] = vel
+            out["kete_od_fit_frame"] = label["frame"]
+            out["kete_od_fit_origin"] = label["origin"]
+    except Exception:  # noqa: BLE001  (a state kete cannot express is not written)
+        return out
+    # No covariance is written. kete 3.3.0 carries it on `uncertain_state.cov_matrix`, in
+    # equinoctial elements (p, f, g, h, k, L), which this runner does not convert; the card says
+    # "kete wrote no covariance". (The `result.covariance` this runner once read does not exist.)
+    return out
+
+
 def _executive_summary(rows: list[dict]) -> str:
-    prop = [r for r in rows if r["test_type"] == "propagation" and r.get("kete_vs_horizons_km") is not None]
-    eph = [r for r in rows if r["test_type"] == "ephemeris" and r.get("kete_separation_arcsec") is not None]
-    od = [r for r in rows if r["test_type"] == "orbit_determination" and r.get("kete_pos_au") is not None]
+    prop = [r for r in rows if r["test_type"] == "propagation" and r.get("kete_native") is not None]
+    eph = [r for r in rows if r["test_type"] == "ephemeris" and r.get("kete_native_sky") is not None]
+    od = [r for r in rows if r["test_type"] == "orbit_determination" and r.get("kete_native") is not None]
     od_failed = [r for r in rows if r.get("kete_od_error") is not None]
     od_conv = [r for r in od if r.get("kete_od_converged")]
-
-    def km_pct(arr: list[float], p: float) -> str:
-        if not arr:
-            return "—"
-        s = sorted(arr)
-        v = s[min(len(s) - 1, int(len(s) * p))]
-        if v < 1e-3:
-            return f"{v * 1e6:.2f} mm"
-        if v < 1.0:
-            return f"{v * 1e3:.2f} m"
-        if v < 1000.0:
-            return f"{v:.2f} km"
-        return f"{v:.0f} km"
-
-    def asec_pct(arr: list[float], p: float) -> str:
-        if not arr:
-            return "—"
-        s = sorted(arr)
-        v = s[min(len(s) - 1, int(len(s) * p))]
-        if abs(v) < 1e-3:
-            return f"{v * 1e6:.2f} µas"
-        if abs(v) < 1.0:
-            return f"{v * 1e3:.2f} mas"
-        return f"{v:.2f}″"
 
     lines = []
     lines.append("\n──── Kete external-reference summary ───────────────────")
     lines.append(f"  Total rows: {len(rows)}")
-    lines.append(f"  Propagation rows compared: {len(prop)}")
+    lines.append(f"  Propagation rows run: {len(prop)} (compared with Horizons by the harness)")
     if prop:
-        vals = [r["kete_vs_horizons_km"] for r in prop]
-        lines.append(f"    |kete - Horizons|   p50={km_pct(vals, 0.5)}   p95={km_pct(vals, 0.95)}   max={km_pct(vals, 1.0)}")
         times = [r["kete_time_ms"] for r in prop if r.get("kete_time_ms")]
         if times:
             lines.append(f"    Wall clock          p50={statistics.median(times):.1f} ms   max={max(times):.0f} ms")
-    lines.append(f"  Ephemeris rows compared: {len(eph)}")
-    if eph:
-        sep = [r["kete_separation_arcsec"] for r in eph]
-        lines.append(f"    Angular sep         p50={asec_pct(sep, 0.5)}   p95={asec_pct(sep, 0.95)}   max={asec_pct(sep, 1.0)}")
+    lines.append(f"  Ephemeris rows run: {len(eph)} (compared with Horizons by the harness)")
     lines.append(f"  OD rows compared: {len(od)}   failed: {len(od_failed)}")
     if od:
         lines.append(f"    Converged           {len(od_conv)} of {len(od)}")
@@ -621,18 +748,14 @@ def main() -> int:
     # kete has no uncertainty method, so an object's OD rows (the untagged one
     # and each `none_*` arm) are one fit: it runs once per object and epoch.
     od_fits: dict = {}
-
     for r in plan:
-        # Uncertainty axis: skip covariance-bearing rows. The kete runner
-        # currently propagates state only (no covariance); cross-tool Jet1
-        # parity via kete.state_transition is a follow-up. The tag is a
-        # composite `<method>_<arm>`, so the method is read off the prefix: a
-        # `None` tag (OD rows) and every arm of `none` are covariance-free.
-        _u = r.get("propagation_uncertainty")
-        if _u is not None and not (_u == "none" or _u.startswith("none_")):
+        if kete_skips_row(r):
             n_skipped += 1
             continue
-        new = dict(r)
+        # Sidecar inputs attached to the row are inputs, not results: they do not travel on
+        # (as in run_grss.py and run_orbfit.py; hosted run 4's merge refused the echoed
+        # `od_estimate_terms` as a field it does not carry).
+        new = {k: v for k, v in r.items() if k not in tool_inputs.SIDECAR_ROW_KEYS}
         new["channel"] = "kete"
         new["timestamp"] = timestamp
         new["source_version"] = source_version

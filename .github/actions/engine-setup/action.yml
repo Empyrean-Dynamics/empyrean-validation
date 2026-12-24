@@ -239,6 +239,23 @@ runs:
         echo "       jobs in the same run." >&2
         echo "       Refusing to run the reference against kernels prep did not use." >&2
         exit 1
+    - name: Restore the dataset manifest prep fetched this run (reader role)
+      id: cache-manifest
+      if: inputs.role != 'writer' && env.ACT != 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: kernel-manifest
+        key: empyrean-data-manifest-${{ inputs.dataset }}-${{ github.run_id }}
+    - name: Verify the restored kernels by hash against the dataset manifest (reader role)
+      if: inputs.role != 'writer' && env.ACT != 'true'
+      shell: bash
+      run: |
+        if [ "${{ steps.cache-manifest.outputs.cache-hit }}" != "true" ]; then
+          echo "::error title=Dataset manifest missing::no manifest on key empyrean-data-manifest-${{ inputs.dataset }}-${{ github.run_id }}; prep saves it each run. Refusing to run on kernels that cannot be verified against the registered hashes." >&2
+          exit 1
+        fi
+        python3 "${{ github.action_path }}/../../../scripts/verify_kernel_set.py" verify \
+          --manifest "$GITHUB_WORKSPACE/kernel-manifest/MANIFEST.json" --data "$GITHUB_WORKSPACE/data"
     - name: Require the kernel-bucket identity (writer)
       if: inputs.role == 'writer' && env.ACT != 'true' && (inputs.workload-identity-provider == '' || inputs.service-account == '')
       shell: bash
@@ -262,6 +279,24 @@ runs:
         # The target is the workflow's EMPYREAN_DATA_DIR (= $GITHUB_WORKSPACE/data);
         # the Makefile receives the same path as DATA_DIR.
         python3 "$RUNNER_TEMP/empyrean-data.py" sync "${{ inputs.dataset }}" "$GITHUB_WORKSPACE/data" --prune
+    # The registered dataset's manifest (every file with its size and sha256), fetched with the
+    # same identity and checked against the synced directory. It is kept in its OWN cache beside
+    # the kernels (the kernel directory stays the registered set and nothing else), and every
+    # job that runs the engine verifies its restored kernels against it (engine-data).
+    - name: Fetch the dataset manifest and verify the synced kernels against it (writer)
+      if: inputs.role == 'writer' && env.ACT != 'true'
+      shell: bash
+      run: |
+        mkdir -p "$GITHUB_WORKSPACE/kernel-manifest"
+        gcloud storage cp "gs://empyrean-data/datasets/${{ inputs.dataset }}/MANIFEST.json" "$GITHUB_WORKSPACE/kernel-manifest/MANIFEST.json"
+        python3 "${{ github.action_path }}/../../../scripts/verify_kernel_set.py" verify \
+          --manifest "$GITHUB_WORKSPACE/kernel-manifest/MANIFEST.json" --data "$GITHUB_WORKSPACE/data"
+    - name: Save the dataset manifest (writer)
+      if: inputs.role == 'writer' && env.ACT != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: kernel-manifest
+        key: empyrean-data-manifest-${{ inputs.dataset }}-${{ github.run_id }}
     # Under `gh act` (a local rehearsal; act sets ACT=true in the job container)
     # there is no identity federation, so the set cannot be synced from the
     # bucket. The host bind-mounts its own synced copy of the SAME slug and the

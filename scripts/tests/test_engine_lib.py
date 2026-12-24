@@ -309,8 +309,10 @@ def test_cli_fetch_then_restore_and_error_exit(world, tmp_path, capsys):
 CRATE = list(pathlib.Path.home().glob(f".cargo/registry/src/*/empyrean-sys-{VERSION}/checksums.txt"))
 
 
-@pytest.mark.skipif(not CRATE, reason="empyrean-sys crate not in the local cargo registry")
+@pytest.mark.needs_build
 def test_the_real_crate_checksums_parse_to_the_four_platforms():
+    if not CRATE:
+        pytest.fail(f"empyrean-sys {VERSION} is not in the cargo registry: build the harness first")
     table = el.parse_checksums(CRATE[0].read_text())
     assert set(table) >= {
         "libempyrean-linux-aarch64",

@@ -41,12 +41,15 @@ from pathlib import Path
 
 import drive
 import pytest
+from golden import vesta_sigma_point_row
 from golden import with_seed as _with_seed
 
 _REPO = Path(__file__).resolve().parents[3]
 _SCHEMA_RS = _REPO / "src" / "schema.rs"
 _RUNNER_C = Path(drive.__file__).resolve().parent / "runner.c"
-_DATA_DIR = Path("/Users/moeyensj/projects/empyrean/data")
+# The registered kernel set (CI and every gate set EMPYREAN_DATA_DIR); never a developer's own path.
+# Unset, it names a directory that cannot exist, so the end-to-end tests skip by their named reason.
+_DATA_DIR = Path(os.environ.get("EMPYREAN_DATA_DIR") or "/nonexistent/EMPYREAN_DATA_DIR-unset")
 _PSV_DIR = _REPO / "fixtures" / "psv"
 
 # A real heliocentric ICRF/SSB Cartesian NEO state at epoch MJD 61200 TDB (the
@@ -520,27 +523,6 @@ def test_end_to_end_ephemeris_line_second_order_products() -> None:
 
 # ── Perturber exclusions and declined orbits ─────────────────────────────────
 
-_PLAN = _REPO / "results" / "validation_plan.json"
-
-
-def _vesta_eph_row(tag: str) -> dict | None:
-    """Vesta's F51 dt=+365 ephemeris plan row under ``tag`` (a self-perturber
-    row: ``excluded_perturbers_naif`` names Vesta itself), read off the staged
-    plan; ``None`` when no plan is staged."""
-    if not _PLAN.exists():
-        return None
-    for r in json.loads(_PLAN.read_text()):
-        if (
-            r.get("object") == "Vesta"
-            and r.get("test_type") == "ephemeris"
-            and r.get("observer") == "F51"
-            and r.get("dt_days") == 365.0
-            and r.get("propagation_uncertainty") == tag
-        ):
-            return r
-    return None
-
-
 def test_excl_token_rides_every_prop_and_eph_line() -> None:
     """The row's ``excluded_perturbers_naif`` is the EXCL token on both lines,
     ahead of the method token (``-`` for none, else the NAIF ids
@@ -650,8 +632,8 @@ def test_nan_ok_line_never_reaches_residuals_and_a_refusal_is_a_row(tmp_path, ca
 
 
 @pytest.mark.skipif(
-    _binary() is None or not _DATA_DIR.exists() or _vesta_eph_row("sigma_point_detection_on") is None,
-    reason="c runner, data dir or staged plan unavailable",
+    _binary() is None or not _DATA_DIR.exists(),
+    reason="c binary or data dir unavailable",
 )
 def test_end_to_end_vesta_exclusion_delivers_and_its_absence_is_refused() -> None:
     """From-engine, on Vesta's own self-perturber row: with the plan's exclusion
@@ -659,7 +641,7 @@ def test_end_to_end_vesta_exclusion_delivers_and_its_absence_is_refused() -> Non
     channel's request); with the exclusion forced off, the engine declines the
     orbit and the binary writes a ``refused failed:other …`` line naming why,
     which becomes a declined row (never an ``ok`` line of NaN)."""
-    r = _vesta_eph_row("sigma_point_detection_on")
+    r = vesta_sigma_point_row()
     out_line = _run_once(_binary(), drive._eph_daemon_line(r))
     parts = out_line.split()
     assert parts[0] == "ok" and len(parts) == 19, out_line

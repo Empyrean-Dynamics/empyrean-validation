@@ -78,7 +78,8 @@ def test_every_comparator_is_copied_in_both_publish_loops(tmp_path):
     results = tmp_path / "results"
     results.mkdir()
     for f in ("validation_core_merged.json", "validation_rust_od.json", "validation.json", "od_validation.json",
-              "validation_report.html", "validation_report.data.json", "validation_summary.json"):
+              "validation_report.html", "validation_report.data.json", "validation_summary.json",
+              "validation_rust_dropped.json", "validation_rust_heavy_dropped.json"):
         (results / f).write_text("{}")
     for ch in EMPYREAN_CHANNELS + tools:
         (results / f"validation_{ch}.json").write_text("{}")
@@ -130,19 +131,23 @@ def test_the_content_type_check_follows_the_copies_and_gates_on_publishing():
     assert "/releases/v${version}/validation_report.html" in text, "the release page is checked too"
 
 
-def run_check(tmp_path, content_type, status="200", urls=None):
-    """Run the post-publish check against a fake curl that answers every URL with
-    `status` and `content_type`; `urls` (a list) collects the URLs asked for."""
+def run_check(tmp_path, content_type, status="200", urls=None, body="<html>20990101_000000</html>", written="true", supersede="false",
+              correction="2026-12-17", marker="20990101_000000"):
+    """Run the post-publish check against a fake curl that answers every URL with `status` and
+    `content_type` (headers on `--head`) and `body` (otherwise); `urls` (a list) collects the URLs asked
+    for with `--head`."""
     headers = f"HTTP/2 {status}\\r\\n" + (f"Content-Type: {content_type}\\r\\n" if content_type else "") + "\\r\\n"
     asked = tmp_path / "curl-urls.log"
     asked.write_text("")
-    bindir = fake_bin(tmp_path, "curl", f'echo "${{@: -1}}" >> "{asked}"\nprintf "{headers}"\n')
-    ws = tmp_path / "ws"
-    (ws / "empyrean-validation" / "runners" / "rust").mkdir(parents=True, exist_ok=True)
-    (ws / "empyrean-validation" / "runners" / "rust" / "Cargo.toml").write_text('[dependencies]\nempyrean = "=0.11.0"\n')
+    bindir = fake_bin(
+        tmp_path,
+        "curl",
+        f'case " $* " in *" --head "*) echo "${{@: -1}}" >> "{asked}"; printf "{headers}";; *) printf \'%s\' "{body}";; esac\n',
+    )
     _, text = step("Check the published report is served as HTML")
-    env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"}
-    r = subprocess.run(["bash", "-e", "-c", run_block(text)], cwd=ws, env=env, capture_output=True, text=True)
+    env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "VERSION": "0.11.0", "ARCHIVE_TIMESTAMP": marker,
+           "RELEASE_WRITTEN": written, "SUPERSEDE": supersede, "CORRECTION": correction}
+    r = subprocess.run(["bash", "-e", "-c", run_block(text)], cwd=tmp_path, env=env, capture_output=True, text=True)
     if urls is not None:
         urls.extend(asked.read_text().split())
     return r
@@ -178,16 +183,41 @@ def test_the_check_fails_on_a_non_200_even_when_the_type_is_html(tmp_path):
         assert "::error title=Published report is not served as HTML" in r.stdout
 
 
+def test_the_check_verifies_the_new_page_by_a_marker_unique_to_this_run(tmp_path):
+    """Review E1: an old page served at the URL used to pass. Now it must carry THIS run's timestamp."""
+    old = run_check(tmp_path, "text/html", body="<html>the page of an earlier run 20240101_000000</html>")
+    assert old.returncode != 0
+    assert "::error title=Published page is not this run's" in old.stdout
+    assert "/latest/validation_report.html" in old.stdout and "/releases/" in old.stdout
+    assert run_check(tmp_path, "text/html").returncode == 0
+
+
+def test_the_release_page_is_checked_for_the_marker_only_when_this_run_wrote_it(tmp_path):
+    # A write-once release published by an earlier run is not this run's page; only latest/ is.
+    stale = "<html>no marker here</html>"
+    r = run_check(tmp_path, "text/html", body=stale, written="false")
+    assert r.returncode != 0 and r.stdout.count("::error title=Published page is not this run's") == 1
+    assert "/latest/" in r.stdout.split("::error title=Published page is not this run's")[1]
+    assert "marker check is skipped" in r.stdout
+
+
+def test_a_superseding_page_must_carry_its_correction_line(tmp_path):
+    no_line = run_check(tmp_path, "text/html", supersede="true")
+    assert no_line.returncode != 0 and "Superseding page lacks its correction line" in no_line.stdout
+    ok = run_check(tmp_path, "text/html", supersede="true", body="<html>20990101_000000 Corrected 2026-12-17</html>")
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    wrong_date = run_check(tmp_path, "text/html", supersede="true", body="<html>20990101_000000 Corrected 2026-01-01</html>")
+    assert wrong_date.returncode != 0
+
+
 # ── The write-once per-release report ───────────────────────────────────────
 
 
 def run_release(tmp_path, existing, predict=True, ls_error=None):
-    """Run the per-release step against a fake gcloud whose bucket already holds
-    the objects in `existing` (a set of gs:// URLs). Returns (result, copies)."""
-    ws = tmp_path / "ws"
-    (ws / "runners" / "rust").mkdir(parents=True, exist_ok=True)
-    (ws / "runners" / "rust" / "Cargo.toml").write_text('[dependencies]\nempyrean = "=0.11.0"\n')
-    results = ws / "results"
+    """Run the per-release step (scripts/publish-release.sh, exactly as the workflow calls it)
+    against a fake gcloud whose bucket already holds the objects in `existing` (gs:// URLs).
+    Returns (result, copies). The supersede cases are in test_publish_release.py."""
+    results = tmp_path / "results"
     results.mkdir(exist_ok=True)
     for f in ("validation_report.html", "validation_report.data.json"):
         (results / f).write_text("x")
@@ -208,10 +238,9 @@ fi
 exit 0
 """
     bindir = fake_bin(tmp_path, "gcloud", body)
-    _, text = step("Publish the per-release report")
-    script = run_block(text).replace("${{ env.GCS_BUCKET }}", BUCKET)
-    env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"}
-    r = subprocess.run(["bash", "-e", "-c", script], cwd=ws, env=env, capture_output=True, text=True)
+    env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "GCS_BUCKET": BUCKET, "VERSION": "0.11.0",
+           "RESULTS": str(results), "SUPERSEDE": "false"}
+    r = subprocess.run(["bash", str(ROOT / "scripts" / "publish-release.sh")], cwd=tmp_path, env=env, capture_output=True, text=True)
     copies = [ln for ln in log.read_text().splitlines() if ln.startswith("storage cp ")]
     return r, copies
 
@@ -256,4 +285,5 @@ def test_the_release_report_follows_the_copies_and_leaves_latest_and_archive_alo
     assert up < rel < chk, "the release copy sits between the dashboard copies and the served-as-HTML check"
     _, text = step("Publish the per-release report")
     assert "if: steps.publish-gate.outputs.publish == 'true'" in text, "the existing publish gate (main, full catalog, not act)"
-    assert "latest/" not in run_block(text) and "archive/" not in run_block(text)
+    script = (ROOT / "scripts" / "publish-release.sh").read_text()
+    assert "latest/" not in script.replace("# ", "") and "archive/" not in script.split("set -euo pipefail", 1)[1].replace("superseded", "")
