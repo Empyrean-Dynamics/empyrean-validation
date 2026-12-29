@@ -173,7 +173,8 @@ fn read_snapshot_id(fixtures_dir: &Path) -> Result<String, String> {
 }
 
 /// The same three-candidate stem convention every runner uses.
-fn resolve_fixture(
+/// The PSV fixture of an object in `fixtures_dir`, by display name, slashless name or designation.
+pub fn resolve_fixture(
     fixtures_dir: &Path,
     name: &str,
     mpc_designation: &str,
@@ -301,23 +302,25 @@ fn mjd_utc_to_iso(mjd: f64) -> String {
 // PSV parsing
 // ---------------------------------------------------------------------------
 
-struct RawObs {
-    stn: String,
-    obs_time: String,
-    ra_raw: String,
-    dec_raw: String,
-    ra_deg: f64,
-    dec_deg: f64,
-    rms_ra: Option<f64>,
-    rms_dec: Option<f64>,
-    rms_corr: Option<f64>,
-    ast_cat: String,
-    mode: String,
-    space_based: bool,
-    mjd_utc: f64,
+/// One observation row of an ADES PSV, as the scoring and the window manifest read it.
+pub struct RawObs {
+    pub stn: String,
+    pub obs_time: String,
+    pub ra_raw: String,
+    pub dec_raw: String,
+    pub ra_deg: f64,
+    pub dec_deg: f64,
+    pub rms_ra: Option<f64>,
+    pub rms_dec: Option<f64>,
+    pub rms_corr: Option<f64>,
+    pub ast_cat: String,
+    pub mode: String,
+    pub space_based: bool,
+    pub mjd_utc: f64,
 }
 
-fn parse_psv(text: &str) -> Result<Vec<RawObs>, String> {
+/// Parse an ADES PSV text (the first header row naming `obsTime` fixes the columns).
+pub fn parse_psv(text: &str) -> Result<Vec<RawObs>, String> {
     let mut header: Option<Vec<String>> = None;
     let mut out = Vec::new();
     for (lineno, line) in text.lines().enumerate() {

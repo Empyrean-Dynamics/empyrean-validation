@@ -67,7 +67,12 @@ def world(tmp_path):
     g.chmod(g.stat().st_mode | stat.S_IEXEC)
     results = tmp_path / "results"
     results.mkdir()
-    for name in ("validation_report.html", "validation_report.data.json", "validation_report.predict.json"):
+    for name in (
+        "validation_report.html",
+        "validation_report.data.json",
+        "validation_report.predict.json",
+        "validation_report.fits.json",
+    ):
         (results / name).write_text(f"NEW {name}")
     bucket = tmp_path / "bucket"
     (bucket / "test-bucket").mkdir(parents=True)
@@ -114,6 +119,7 @@ def old_release(w):
     w.put(f"{REL}/validation_report.html", "OLD page")
     w.put(f"{REL}/validation_report.data.json", "OLD data")
     w.put(f"{REL}/validation_report.predict.json", "OLD predict")
+    w.put(f"{REL}/validation_report.fits.json", "OLD fits")
 
 
 def test_a_first_publish_writes_the_release_once(world):
@@ -148,9 +154,11 @@ def test_the_supersede_archives_the_old_page_and_writes_the_new_one(world):
     assert world.get(f"{arc}/validation_report.html") == "OLD page"
     assert world.get(f"{arc}/validation_report.data.json") == "OLD data"
     assert world.get(f"{arc}/validation_report.predict.json") == "OLD predict"
+    assert world.get(f"{arc}/validation_report.fits.json") == "OLD fits"
     # The release now serves the new page.
     assert world.get(f"{REL}/validation_report.html") == "NEW validation_report.html"
     assert world.get(f"{REL}/validation_report.data.json") == "NEW validation_report.data.json"
+    assert world.get(f"{REL}/validation_report.fits.json") == "NEW validation_report.fits.json"
     assert world.written() == "release_written=true"
     # Nothing was ever deleted (the fake has no rm; the log has no `rm`).
     assert " rm " not in world.log.read_text()
@@ -205,5 +213,14 @@ def test_a_supersede_that_would_leave_a_stale_predict_file_is_refused(world):
     (world.results / "validation_report.predict.json").unlink()
     r = world.run("true", "2026-12-17")
     assert r.returncode == 1 and "::error title=supersede_would_leave_stale_predict::" in r.stderr
+    assert world.get(f"{REL}/validation_report.html") == "OLD page"
+    assert world.get(f"{REL}/superseded-2026-12-17/validation_report.html") is None
+
+
+def test_a_supersede_that_would_leave_a_stale_fits_file_is_refused(world):
+    old_release(world)
+    (world.results / "validation_report.fits.json").unlink()
+    r = world.run("true", "2026-12-17")
+    assert r.returncode == 1 and "::error title=supersede_would_leave_stale_fits::" in r.stderr
     assert world.get(f"{REL}/validation_report.html") == "OLD page"
     assert world.get(f"{REL}/superseded-2026-12-17/validation_report.html") is None

@@ -213,16 +213,19 @@ def test_a_superseding_page_must_carry_its_correction_line(tmp_path):
 # ── The write-once per-release report ───────────────────────────────────────
 
 
-def run_release(tmp_path, existing, predict=True, ls_error=None):
+def run_release(tmp_path, existing, predict=True, fits=True, ls_error=None, page_text="x"):
     """Run the per-release step (scripts/publish-release.sh, exactly as the workflow calls it)
     against a fake gcloud whose bucket already holds the objects in `existing` (gs:// URLs).
     Returns (result, copies). The supersede cases are in test_publish_release.py."""
     results = tmp_path / "results"
     results.mkdir(exist_ok=True)
-    for f in ("validation_report.html", "validation_report.data.json"):
+    for f in ("validation_report.data.json",):
         (results / f).write_text("x")
+    (results / "validation_report.html").write_text(page_text)
     if predict:
         (results / "validation_report.predict.json").write_text("x")
+    if fits:
+        (results / "validation_report.fits.json").write_text("x")
     log = tmp_path / "gcloud.log"
     log.write_text("")
     held = " ".join(sorted(existing))
@@ -253,7 +256,12 @@ def test_the_release_report_is_published_once_with_its_sidecars(tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
     dests = [c.split()[-1] for c in copies]
     assert sorted(dests) == sorted(
-        [f"{REL}/validation_report.html", f"{REL}/validation_report.data.json", f"{REL}/validation_report.predict.json"]
+        [
+            f"{REL}/validation_report.html",
+            f"{REL}/validation_report.data.json",
+            f"{REL}/validation_report.predict.json",
+            f"{REL}/validation_report.fits.json",
+        ]
     )
     assert all("--no-clobber" in c for c in copies), "no copy may replace an object"
     assert dests[-1] == f"{REL}/validation_report.html", "the page is copied last: it is the existence marker"
@@ -266,10 +274,28 @@ def test_the_release_report_skips_the_whole_set_when_it_exists(tmp_path):
     assert "::notice" in r.stdout and "write-once" in r.stdout
 
 
-def test_the_release_report_without_a_predict_sidecar_copies_the_other_two(tmp_path):
+def test_the_release_report_without_a_predict_sidecar_copies_the_others(tmp_path):
     r, copies = run_release(tmp_path, existing=set(), predict=False)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert len(copies) == 2 and not any("predict" in c for c in copies)
+    assert len(copies) == 3 and not any("predict" in c for c in copies)
+
+
+def test_the_release_report_without_a_fits_sidecar_copies_the_others(tmp_path):
+    r, copies = run_release(tmp_path, existing=set(), fits=False)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert len(copies) == 3 and not any("fits" in c for c in copies)
+
+
+def test_a_page_that_names_a_file_this_run_did_not_write_is_not_published(tmp_path):
+    for name in ("validation_report.fits.json", "validation_report.predict.json"):
+        kind = "fits" if "fits" in name else "predict"
+        (tmp_path / kind).mkdir()
+        r, copies = run_release(
+            tmp_path / kind, existing=set(), fits=kind != "fits", predict=kind != "predict",
+            page_text=f"<script>fetch('{name}')</script>",
+        )
+        assert r.returncode == 1 and "::error title=page_names_missing_sidecar::" in r.stderr, r.stderr
+        assert copies == [] and name in r.stderr
 
 
 def test_the_release_report_fails_when_the_bucket_cannot_be_asked(tmp_path):

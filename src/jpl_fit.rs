@@ -827,6 +827,143 @@ pub struct EmpyreanFitRow {
     pub dt: Option<f64>,
 }
 
+/// empyrean's plain fit of each object as the rust channel's plain orbit-determination
+/// row records it: convergence, what the fit solved for, and the fitted A terms.
+pub fn read_empyrean_fit_rows(
+    path: &std::path::Path,
+) -> Result<std::collections::HashMap<String, EmpyreanFitRow>, String> {
+    use crate::comparators::{bool_of, f64_of, string_of};
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    let list = match &v {
+        serde_json::Value::Array(a) => a,
+        serde_json::Value::Object(m) => m
+            .get("results")
+            .and_then(|r| r.as_array())
+            .ok_or_else(|| format!("{}: no `results` array", path.display()))?,
+        _ => return Err(format!("{}: not a results file", path.display())),
+    };
+    let mut out = std::collections::HashMap::new();
+    for r in list {
+        if r["channel"].as_str() != Some("rust")
+            || r["test_type"].as_str() != Some("orbit_determination")
+            || !r["propagation_uncertainty"].is_null()
+        {
+            continue;
+        }
+        let Some(obj) = r["object"].as_str() else {
+            continue;
+        };
+        out.insert(
+            obj.to_string(),
+            EmpyreanFitRow {
+                converged: bool_of(&r["od_converged"], "od_converged"),
+                solve_for_used: string_of(&r["od_solve_for_used"], "od_solve_for_used"),
+                a: [
+                    f64_of(&r["od_a1"], "od_a1"),
+                    f64_of(&r["od_a2"], "od_a2"),
+                    f64_of(&r["od_a3"], "od_a3"),
+                ],
+                g: [
+                    f64_of(&r["od_g_alpha"], "od_g_alpha"),
+                    f64_of(&r["od_g_r0"], "od_g_r0"),
+                    f64_of(&r["od_g_m"], "od_g_m"),
+                    f64_of(&r["od_g_n"], "od_g_n"),
+                    f64_of(&r["od_g_k"], "od_g_k"),
+                ],
+                dt: f64_of(&r["od_fit_dt"], "od_fit_dt"),
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// empyrean's own fits from the captured-orbit sidecar: each object's orbit at its fit epoch,
+/// in the frame and about the origin it was written in.
+pub fn read_empyrean_orbits(
+    path: &std::path::Path,
+) -> Result<std::collections::HashMap<String, ToolFit>, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut emp: std::collections::HashMap<String, ToolFit> = Default::default();
+    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+        let c: crate::schema::CapturedOrbit =
+            serde_json::from_str(line).map_err(|e| format!("parse {}: {e}", path.display()))?;
+        if c.source != crate::schema::orbit_sources::EMPYREAN_OD {
+            continue;
+        }
+        let frame = match c.native_frame.as_str() {
+            "icrf" => FitFrame::Icrf,
+            "ecliptic_j2000" => FitFrame::Ecliptic,
+            other => return Err(format!("{}: unknown native frame `{other}`", c.object)),
+        };
+        let origin = match c.native_origin_naif {
+            0 => FitOrigin::Ssb,
+            10 => FitOrigin::Sun,
+            other => return Err(format!("{}: unknown origin NAIF {other}", c.object)),
+        };
+        if c.native_repr != "cartesian" {
+            return Err(format!(
+                "{}: native representation is {}",
+                c.object, c.native_repr
+            ));
+        }
+        emp.insert(
+            c.object.clone(),
+            ToolFit {
+                tool: "empyrean",
+                epoch_mjd_tdb: c.epoch_mjd_tdb,
+                state: c.native_state,
+                frame,
+                origin,
+                cov: c.native_cov_6x6,
+                cov_frame: frame,
+                position_only: false,
+                nongrav: NonGrav::GravityOnly,
+                note: None,
+            },
+        );
+    }
+    Ok(emp)
+}
+
+/// The tools whose fitted orbit is read off an object's merged orbit-determination row, in the
+/// order the card lists them (empyrean's own, read from its sidecar, comes first).
+pub const ROW_FIT_TOOLS: [&str; 6] = [
+    "findorb",
+    "orbfit",
+    "grss",
+    "adam-core-rust",
+    "layup",
+    "kete",
+];
+
+/// Every tool's outcome for one object, in the order the card lists them: empyrean from its
+/// captured orbit and plain row, the others from the merged row `r`. The one reader both the
+/// comparison with JPL's orbit and the scoring against the observations go through.
+pub fn tool_outcomes(
+    r: &ValidationResult,
+    emp: Option<&ToolFit>,
+    emp_row: Option<&EmpyreanFitRow>,
+    engine: &dyn crate::adapter::Engine,
+) -> Vec<(&'static str, Outcome)> {
+    let mut outcomes: Vec<(&'static str, Outcome)> = Vec::new();
+    outcomes.push((
+        "empyrean",
+        match (emp, emp_row) {
+            (Some(orbit), Some(row)) => empyrean_fit(orbit.clone(), row),
+            (Some(_), None) => Outcome::Refused(
+                "the rust channel has no plain orbit-determination row for it".to_string(),
+            ),
+            (None, _) => Outcome::Absent,
+        },
+    ));
+    for tool in ROW_FIT_TOOLS {
+        outcomes.push((tool, tool_fit(tool, r, engine)));
+    }
+    outcomes
+}
+
 /// `d² = Δᵀ Σ⁻¹ Δ` for a 3 by 3 block by Cholesky; `None` if it is not positive
 /// definite.
 #[allow(clippy::needless_range_loop)]

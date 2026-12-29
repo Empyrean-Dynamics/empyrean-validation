@@ -276,6 +276,8 @@ REPORT := $(RESULTS_DIR)/validation_report.html
 # The renderer writes the page's dataset beside the report, named from the
 # report's stem. The page fetches it, so it travels with the report everywhere.
 REPORT_DATA := $(RESULTS_DIR)/validation_report.data.json
+# The residuals of the fit scores, the plot's data, written beside the page by `report`.
+REPORT_FITS := $(RESULTS_DIR)/validation_report.fits.json
 SUMMARY := $(RESULTS_DIR)/validation_summary.json
 
 # Channel JSON list fed to `validate report`. Comma-joined; empyrean-core
@@ -662,6 +664,11 @@ RUST_OD_COMPARE := $(RESULTS_DIR)/validation_rust_od_compare.jsonl
 # $(RUST_OD_COMPARE) is at another epoch and is never read).
 CATALOG_OD_COMPARE := $(RESULTS_DIR)/validation_catalog_od_compare.jsonl
 FIT_VS_JPL_FLAGS := --od-orbits $(RUST_OD_ORBITS) --od-fit-rows $(RUST) --od-compare-out $(CATALOG_OD_COMPARE)
+# Every tool's fitted orbit, and JPL's own, scored against the observations the fits were given and the
+# later ones no fit saw (`empyrean-validation score-fits`, src/fit_score.rs). It reads the merged core rows,
+# the cut observations (od-fixtures) and the pinned history, offline, and writes the one file the report's
+# scoring panels draw from.
+FIT_SCORES := $(RESULTS_DIR)/fit_scores.json
 
 # ── Covariance realism (walk-forward family) — LOCAL-ONLY for now ────────
 # Expanding per-night windows; predictions scored vs their predicted covariance. Profiles:
@@ -675,6 +682,24 @@ WALK_WINDOWS := $(RESULTS_DIR)/validation_rust_walk_windows.jsonl
 WALK_PREDICTIONS := $(RESULTS_DIR)/validation_rust_walk_predictions.jsonl
 WALK_SCORED := $(RESULTS_DIR)/validation_predict_scored.jsonl
 WALK_AGG := $(RESULTS_DIR)/validation_predict_agg.json
+
+# How often empyrean's predictions land outside the ellipse it states: the summary's third card of
+# the second row (`empyrean-validation coverage`, src/coverage.rs). It reads scored walk files
+# (`*.scored.jsonl`, each with its `.agg.json` beside it, which names the engine version; files of
+# different versions are refused) and writes one file that `report` and `reduce` read when it is
+# there. Local only: no hosted job runs it. Name the files with a glob:
+#   make coverage COVERAGE_SCORED='/path/to/real.g*.scored.jsonl'
+COVERAGE_JSON := $(RESULTS_DIR)/coverage.json
+COVERAGE_SCORED ?=
+COVERAGE_COMMA := ,
+EMPTY_SPACE := $(subst ,, )
+COVERAGE_FILES := $(subst $(EMPTY_SPACE),$(COVERAGE_COMMA),$(strip $(wildcard $(COVERAGE_SCORED))))
+
+.PHONY: coverage
+coverage: | $(EMP_VAL_BIN)
+	@test -n "$(COVERAGE_FILES)" || { echo "ERROR: coverage needs COVERAGE_SCORED, the scored walk files (*.scored.jsonl), and matched none: make coverage COVERAGE_SCORED='dir/real.g*.scored.jsonl'"; exit 1; }
+	@echo "──── Coverage: predictions outside the stated ellipse ──"
+	@$(EMP_VAL_BIN) coverage --scored "$(COVERAGE_FILES)" --output $(COVERAGE_JSON)
 
 .PHONY: walk-manifest walk walk-score walk-report
 walk-manifest: | fixtures
@@ -1689,7 +1714,28 @@ $(RUST_MERGED): $(RUST) $(ASSIST_OUT) $(FINDORB_OUT) $(FINDORB_RADAR_OUT) $(if $
 	    $(if $(WITH_ADAM_CORE_RUST),--adam-core-rust $(ADAM_CORE_RUST_OUT),) \
 	    $(FIT_VS_JPL_FLAGS)
 
-report: $(RUST) $(PYTHON) $(C_OUT) $(CLI_OUT) $(if $(WITH_CORE),$(CORE_MERGED),$(RUST_MERGED)) $(EMP_VAL_BIN)
+# Score every fit against the observations. It does NOT list the merged file as a prerequisite: `reduce`
+# writes that file itself, from whichever external channels arrived, and a make rule for it would try to
+# run a tool whose leg failed. The recipe refuses by name when the merged file, an input or the harness is
+# missing, and fails the job by name when the scoring does.
+.PHONY: score-fits
+score-fits: check-data-dir | $(EMP_VAL_BIN)
+	@echo "──── Scoring every fit against the observations ────────"
+	@merged="$(if $(WITH_CORE),$(CORE_MERGED),$(RUST_MERGED))"; \
+	for f in "$$merged" "$(RUST_OD_ORBITS)" "$(RUST)" "$(OD_ARCS)"; do \
+	    test -f "$$f" || { echo "ERROR: score-fits needs $$f and it is not there."; exit 1; }; \
+	done; \
+	for d in "$(FIXTURES_PSV)" "$(PINNED_PSV)" "$(CACHE_DIR)/sbdb"; do \
+	    test -d "$$d" || { echo "ERROR: score-fits needs the directory $$d and it is not there (make od-fixtures and make fixtures make them)."; exit 1; }; \
+	done; \
+	$(EMP_VAL_BIN) score-fits --input "$$merged" \
+	    --od-orbits $(RUST_OD_ORBITS) --od-fit-rows $(RUST) \
+	    --sbdb-dir $(CACHE_DIR)/sbdb --od-arcs $(OD_ARCS) \
+	    --cut-psv-dir $(FIXTURES_PSV) --pinned-psv-dir $(PINNED_PSV) \
+	    --data-dir $(DATA_DIR) --output $(FIT_SCORES) \
+	    || { echo "ERROR: score-fits failed: $(FIT_SCORES) was not made from the merged rows."; exit 1; }
+
+report: $(RUST) $(PYTHON) $(C_OUT) $(CLI_OUT) $(if $(WITH_CORE),$(CORE_MERGED),$(RUST_MERGED)) $(EMP_VAL_BIN) score-fits
 	@echo "──── Generating combined HTML report ───────────────────"
 	@$(EMP_VAL_BIN) report \
 	    --results $(REPORT_INPUTS) \
@@ -1698,6 +1744,8 @@ report: $(RUST) $(PYTHON) $(C_OUT) $(CLI_OUT) $(if $(WITH_CORE),$(CORE_MERGED),$
 	    --sbdb-dir $(CACHE_DIR)/sbdb \
 	    --od-compare $(CATALOG_OD_COMPARE) \
 	    --od-arcs $(OD_ARCS) \
+	    --fit-scores $(FIT_SCORES) \
+	    $(if $(wildcard $(COVERAGE_JSON)),--coverage $(COVERAGE_JSON),) \
 	    --dropped $(NO_REFERENCE_DROPPED) \
 	    $(if $(wildcard $(WALK_AGG)),--predict-agg $(WALK_AGG),)
 	@echo
@@ -1762,6 +1810,7 @@ reduce: build-empyrean-validation check-data-dir
 	if [ -d "$(CACHE_DIR)/sbdb" ]; then flags="$$flags --jpl-sbdb-cache $(CACHE_DIR)/sbdb $(FIT_VS_JPL_FLAGS)"; fi; \
 	if [ -s "$(RESULTS_DIR)/comparators-absent.txt" ]; then flags="$$flags --comparator-absent-file $(RESULTS_DIR)/comparators-absent.txt"; fi; \
 	$(EMP_VAL_BIN) merge-external -i "$$ref" -o "$$merged" $$flags
+	@$(MAKE) --no-print-directory score-fits
 	@$(EMP_VAL_BIN) report \
 	    --results $(REPORT_INPUTS) \
 	    --output $(REPORT) \
@@ -1769,6 +1818,8 @@ reduce: build-empyrean-validation check-data-dir
 	    --sbdb-dir $(CACHE_DIR)/sbdb \
 	    --od-compare $(CATALOG_OD_COMPARE) \
 	    --od-arcs $(OD_ARCS) \
+	    --fit-scores $(FIT_SCORES) \
+	    $(if $(wildcard $(COVERAGE_JSON)),--coverage $(COVERAGE_JSON),) \
 	    --dropped $(NO_REFERENCE_DROPPED) \
 	    $(if $(wildcard $(WALK_AGG)),--predict-agg $(WALK_AGG),) \
 	    $(if $(ARCHIVE_TIMESTAMP),--archive-timestamp $(ARCHIVE_TIMESTAMP),) \
@@ -1788,7 +1839,7 @@ ARCHIVE_DIR := $(RESULTS_DIR)/archive
 # responses cached at the time). Removing them is now something you have to ask
 # for by name.
 clean:
-	@rm -f $(REPORT) $(REPORT_DATA) $(SUMMARY) $(RUST_MERGED) $(CORE_MERGED) $(PLAN) $(wildcard $(RESULTS_DIR)/validation_plan.leg-*.json) $(wildcard $(RESULTS_DIR)/*_merged_comparators.json) $(wildcard $(RESULTS_DIR)/comparators-absent.txt)
+	@rm -f $(REPORT) $(REPORT_DATA) $(REPORT_FITS) $(SUMMARY) $(RUST_MERGED) $(CORE_MERGED) $(PLAN) $(wildcard $(RESULTS_DIR)/validation_plan.leg-*.json) $(wildcard $(RESULTS_DIR)/*_merged_comparators.json) $(wildcard $(RESULTS_DIR)/comparators-absent.txt)
 	@echo "Removed the derived report / summary / merge / plan from $(RESULTS_DIR)."
 	@echo "Per-channel results are PRESERVED — 'make clean-results' removes those,"
 	@echo "'make archive' snapshots them to $(ARCHIVE_DIR)/<timestamp>/ first."

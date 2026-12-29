@@ -1172,7 +1172,7 @@ fn od_emp_cells(
 
 /// The reference channel's plain orbit-determination row of each object (no uncertainty method),
 /// which carries every tool's merged fit.
-fn plain_od_rows(results: &[ValidationResult]) -> BTreeMap<&str, &ValidationResult> {
+pub(super) fn plain_od_rows(results: &[ValidationResult]) -> BTreeMap<&str, &ValidationResult> {
     results
         .iter()
         .filter(|r| {
@@ -1367,7 +1367,7 @@ const TOOL_KEYS: [(&str, &str); 7] = [
 
 /// Why a tool has no scored fit for an object, in the run's own words, read off
 /// the object's plain orbit-determination row of the reference channel.
-fn not_run_reason(tool: &str, object: &str, row: Option<&ValidationResult>) -> String {
+pub(super) fn not_run_reason(tool: &str, object: &str, row: Option<&ValidationResult>) -> String {
     let Some(r) = row else {
         return "no orbit-determination row".to_string();
     };
@@ -1978,12 +1978,18 @@ fn axis_html(axis: &Axis) -> String {
 
 /// The one key above the cards: the marks every card's rows are drawn in, named once.
 pub fn shared_key_html() -> String {
+    shared_key_html_with("")
+}
+
+/// [`shared_key_html`] with more key items after the ones every card shares (the bar of the
+/// RMS cards' calls).
+pub fn shared_key_html_with(extra: &str) -> String {
     format!(
         "<div class=\"vr-sharedkey\" role=\"group\" aria-label=\"Key to the cards\">\
 <span class=\"sk\"><span class=\"skg\" aria-hidden=\"true\"><i class=\"rng\" style=\"left:8%;width:84%\"></i><i class=\"dot\" style=\"left:8%\"></i><i class=\"tick\" style=\"left:92%\"></i></span><b>tool</b> median to p90</span>\
 <span class=\"sk\"><span class=\"skg\" aria-hidden=\"true\"><i class=\"eb\" style=\"left:8%;width:84%\"></i><i class=\"ed\" style=\"left:8%\"></i></span><b class=\"em\">empyrean</b> on the same objects</span>\
 <span class=\"sk\"><span class=\"skg help\" aria-hidden=\"true\"><i class=\"rng\" style=\"left:8%;width:84%\"></i><i class=\"dot\" style=\"left:8%\"></i><i class=\"tick\" style=\"left:92%\"></i></span>{NEEDED_HELP_LABEL}</span>\
-<span class=\"sk\"><span class=\"vr-bar skbar\" aria-hidden=\"true\"><i class=\"fit\" style=\"width:62%\"></i><i class=\"na\" style=\"width:38%\"></i></span>objects run</span>\
+<span class=\"sk\"><span class=\"vr-bar skbar\" aria-hidden=\"true\"><i class=\"fit\" style=\"width:62%\"></i><i class=\"na\" style=\"width:38%\"></i></span>objects run</span>{extra}\
 </div>"
     )
 }
@@ -2335,8 +2341,18 @@ fn od_facts_html(card: &LflCard) -> String {
 
 /// The Details tables of the orbit-determination card: the score against JPL, the
 /// arcs-fit counts and the post-fit RMS.
-pub fn od_details_html(c: &OdCard, od_arcs: &[crate::jpl_arc::ArcRow]) -> String {
-    let mut h = details_table_html(&c.accuracy, "");
+pub fn od_details_html(c: &OdCard, od_arcs: &[crate::jpl_arc::ArcRow], labelled: bool) -> String {
+    // Where the fit scores are on the page, the tables below are the older measures: each is
+    // headed with what it measures, the distance from JPL's orbit first.
+    let sub = |t: &str| {
+        if labelled {
+            format!("<div class=\"fp-sub\">{t}</div>")
+        } else {
+            String::new()
+        }
+    };
+    let mut h = sub("Distance from JPL's orbit");
+    h.push_str(&details_table_html(&c.accuracy, ""));
     h.push_str(&od_facts_html(&c.accuracy));
     let mut rms = c.rms.clone();
     rms.anchor = "s08b-rms".to_string();
@@ -2349,7 +2365,9 @@ pub fn od_details_html(c: &OdCard, od_arcs: &[crate::jpl_arc::ArcRow]) -> String
             ));
         }
     }
+    h.push_str(&sub("RMS each tool reports for itself"));
     h.push_str(&details_table_html(&rms, ""));
+    h.push_str(&sub("Arcs fit"));
     h.push_str(&format!(
         "<div class=\"grid-scroll\"><table class=\"agrid r1grid lfl\" data-lfl=\"s08b-arcs\"><thead><tr><th class=\"gobj\">tool</th><th title=\"of {} arcs: {} optical, {} with radar{}\">arcs fit</th><th>no fit</th><th>not attempted</th></tr></thead><tbody>",
         c.total_arcs,
@@ -3275,7 +3293,7 @@ mod tests {
             assert!(!html.contains(gone), "`{gone}` on the card: {html}");
         }
         assert!(html.contains("<h3>Orbit determination vs JPL</h3>"));
-        let details = od_details_html(&c, &[]);
+        let details = od_details_html(&c, &[], false);
         assert!(
             details.contains(">arcs fit</th><th>no fit</th><th>not attempted</th>"),
             "{details}"
@@ -3492,7 +3510,7 @@ mod tests {
             rms: card,
             chi2_only: vec!["layup".into(), "adam-core".into()],
         };
-        let html = od_details_html(&od, &[]);
+        let html = od_details_html(&od, &[], false);
         // The reason is on each name's hover, in the row's disclosure.
         let row = lfl_card_html(&od.rms);
         assert!(
@@ -3530,7 +3548,7 @@ mod tests {
             arc("Apophis", "radar", false),
             arc("Eros", "optical", true),
         ];
-        let html = od_details_html(&od, &ledger);
+        let html = od_details_html(&od, &ledger, false);
         assert_eq!(
             html.matches(
                 "<td class=\"r1c\">1972-11-17 to 2025-09-30</td><td class=\"r1c\">1864-05-27 to 2025-10-01</td>"
@@ -3558,7 +3576,8 @@ mod tests {
             "nothing on the card"
         );
         assert!(
-            !od_details_html(&od, &[arc("Eros", "optical", true)]).contains("s08b-arc-coverage")
+            !od_details_html(&od, &[arc("Eros", "optical", true)], false)
+                .contains("s08b-arc-coverage")
         );
 
         // The observation floor: named in the details whenever the run cut its fixtures
@@ -3571,7 +3590,7 @@ mod tests {
             r.floor = "1962-02-01".into();
             r
         };
-        let html = od_details_html(&od, &[floored("Eros", 4765), floored("Nysa", 488)]);
+        let html = od_details_html(&od, &[floored("Eros", 4765), floored("Nysa", 488)], false);
         assert!(
             html.contains("<td class=\"r1c\">4765</td>")
                 && html.contains("<td class=\"r1c\">488</td>"),
@@ -3585,14 +3604,14 @@ mod tests {
         // A run the floor cut nothing from still names the floor once, and has no short-arc table.
         let mut covering = arc("Eros", "optical", true);
         covering.floor = "1962-02-01".into();
-        let html = od_details_html(&od, &[covering]);
+        let html = od_details_html(&od, &[covering], false);
         assert!(
             html.contains("with radar; observation floor 1962-02-01: observations dated before it"),
             "{html}"
         );
         assert!(!html.contains("s08b-arc-coverage"), "{html}");
         // No ledger, no floor line (a run that cut nothing).
-        assert!(!od_details_html(&od, &[]).contains("observation floor"));
+        assert!(!od_details_html(&od, &[], false).contains("observation floor"));
     }
 
     #[test]

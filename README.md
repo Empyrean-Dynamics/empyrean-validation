@@ -27,9 +27,11 @@ Cite that URL, not the bare domain, which lists the bucket.
 The suite replays one canonical test plan through every distribution channel
 of the stack and through independent external tools, and renders everything
 into a single HTML report: cross-channel parity at bit and ULP resolution,
-accuracy against JPL Horizons, orbit-determination quality against external
-fitters, fitted orbit and covariance comparisons (per-element Δ, σ ratios,
-Mahalanobis distances), and timing.
+accuracy against JPL Horizons, every fitted orbit scored against the
+observations it was given and the later ones no fit saw (RMS residual by object
+and tool, residuals over time), how often empyrean's predictions land outside
+the ellipse it states, fitted orbit and covariance comparisons (per-element Δ,
+σ ratios, Mahalanobis distances; distance from JPL's orbit), and timing.
 
 ## The catalog
 

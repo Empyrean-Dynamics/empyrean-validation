@@ -1306,7 +1306,7 @@ const STRIP_KINDS: [ExceptionKind; 3] = [
 
 /// The summary layer's body: the lede, the six cards, the exceptions strip and the
 /// cite block, then the data the cards were rendered from.
-pub fn layer_html(data: &SummaryData) -> String {
+pub fn layer_html(data: &SummaryData, fit: Option<&super::fit_page::FitPage>) -> String {
     let run = &data.run;
     let mut h = String::new();
     h.push_str("<section class=\"vr-layer\" id=\"vr-summary\"><div class=\"vr-wrap\">");
@@ -1321,23 +1321,49 @@ pub fn layer_html(data: &SummaryData) -> String {
         years_label(run.horizon_min_years),
         years_label(run.horizon_max_years)
     ));
-    h.push_str(&super::cards::shared_key_html());
     let c = &data.cards;
-    h.push_str("<div class=\"vr-cards g6\">");
-    h.push_str(&super::cards::lfl_card_html(&c.propagation));
-    h.push_str(&super::cards::lfl_card_html(&c.ephemeris));
-    h.push_str(&super::cards::od_card_html(&c.orbit_determination));
-    h.push_str(&super::cards::lfl_card_html(&c.propagation_timing));
-    h.push_str(&super::cards::lfl_card_html(&c.ephemeris_timing));
-    h.push_str(&super::cards::lfl_card_html(&c.orbit_determination_timing));
-    h.push_str("</div><div class=\"vr-cards g2\">");
-    h.push_str(&fidelity_card_html(&c.channel_fidelity).replacen(
-        "<article class=\"vr-card\"",
-        "<article class=\"vr-card w2\"",
-        1,
-    ));
-    h.push_str(&uncertainty_card_html(&c.uncertainty));
-    h.push_str("</div>");
+    match fit {
+        // Three rows of three: propagation, ephemeris, channel fidelity; the RMS residual on the
+        // fit data and on the unseen data, and the stated uncertainty; the three timings. The
+        // orbit-determination card is not here: its tables are in section 1.3.
+        Some(fp) => {
+            h.push_str(&super::cards::shared_key_html_with(
+                &super::fit_page::key_bar_html(),
+            ));
+            h.push_str("<div class=\"vr-cards g9\">");
+            h.push_str(&super::cards::lfl_card_html(&c.propagation));
+            h.push_str(&super::cards::lfl_card_html(&c.ephemeris));
+            h.push_str(&fidelity_card_html(&c.channel_fidelity));
+            h.push_str(&fp.rms_cards[0]);
+            h.push_str(&fp.rms_cards[1]);
+            match &fp.coverage_card {
+                Some(card) => h.push_str(card),
+                None => h.push_str(&uncertainty_card_html(&c.uncertainty)),
+            }
+            h.push_str(&super::cards::lfl_card_html(&c.propagation_timing));
+            h.push_str(&super::cards::lfl_card_html(&c.ephemeris_timing));
+            h.push_str(&super::cards::lfl_card_html(&c.orbit_determination_timing));
+            h.push_str("</div>");
+        }
+        None => {
+            h.push_str(&super::cards::shared_key_html());
+            h.push_str("<div class=\"vr-cards g6\">");
+            h.push_str(&super::cards::lfl_card_html(&c.propagation));
+            h.push_str(&super::cards::lfl_card_html(&c.ephemeris));
+            h.push_str(&super::cards::od_card_html(&c.orbit_determination));
+            h.push_str(&super::cards::lfl_card_html(&c.propagation_timing));
+            h.push_str(&super::cards::lfl_card_html(&c.ephemeris_timing));
+            h.push_str(&super::cards::lfl_card_html(&c.orbit_determination_timing));
+            h.push_str("</div><div class=\"vr-cards g2\">");
+            h.push_str(&fidelity_card_html(&c.channel_fidelity).replacen(
+                "<article class=\"vr-card\"",
+                "<article class=\"vr-card w2\"",
+                1,
+            ));
+            h.push_str(&uncertainty_card_html(&c.uncertainty));
+            h.push_str("</div>");
+        }
+    }
 
     // The strip names only empyrean's own gaps no card mark shows; every other chip's fact is
     // on a card row or in the section below (CONTRACT.md rule 5), and stays in the data.
@@ -2357,7 +2383,7 @@ mod tests {
         assert_eq!(pairs, 2);
 
         // Nothing is on a card: no footnote line, in any card of the layer.
-        let layer = layer_html(&d);
+        let layer = layer_html(&d, None);
         let cards = between(
             &layer,
             "<div class=\"vr-cards g6\">",
@@ -2392,7 +2418,7 @@ mod tests {
             "{:?}",
             d.cards.orbit_determination.chi2_only
         );
-        let html = super::super::cards::od_details_html(&d.cards.orbit_determination, &[]);
+        let html = super::super::cards::od_details_html(&d.cards.orbit_determination, &[], false);
         assert!(
             html.contains("title=\"reports a reduced chi-square, no RMS\""),
             "{html}"
@@ -2456,7 +2482,7 @@ mod tests {
                 ..facts_for(&rows)
             },
         );
-        let layer = layer_html(&d);
+        let layer = layer_html(&d, None);
         let strip = between(&layer, "id=\"vr-exceptions\"", "</section>");
         assert!(
             strip.contains("<a href=\"#refused-messages\">1 ephemeris row refused</a>"),
@@ -2465,7 +2491,7 @@ mod tests {
         // No exception, no strip.
         let mut empty = d.clone();
         empty.exceptions.clear();
-        assert!(!layer_html(&empty).contains("vr-exceptions"));
+        assert!(!layer_html(&empty, None).contains("vr-exceptions"));
     }
 
     /// The floor-exception verdict `ci-check` gates on is the one the strip names.
@@ -2709,7 +2735,7 @@ mod tests {
             "the card key carries n"
         );
         assert!(
-            super::super::cards::od_details_html(&d.cards.orbit_determination, &[])
+            super::super::cards::od_details_html(&d.cards.orbit_determination, &[], false)
                 .contains(">arcs fit</th><th>no fit</th><th>not attempted</th>"),
             "the arcs-fit rows say what they count"
         );
@@ -2965,13 +2991,90 @@ mod tests {
             "{face}"
         );
         assert!(!face.contains("99.73%"), "{face}");
-        let details = super::super::cards::od_details_html(&d.cards.orbit_determination, &[]);
+        let details =
+            super::super::cards::od_details_html(&d.cards.orbit_determination, &[], false);
         for want in [
             "<span title=\"3 fits\">1/3</span>",
             "<span title=\"3 fits; 2 shared with empyrean\">0/3</span>",
         ] {
             assert!(details.contains(want), "{want}: {details}");
         }
+    }
+
+    /// With the fit scores the layer is three rows of three cards (propagation, ephemeris and
+    /// channel fidelity; the two RMS cards and the coverage card; the three timing cards), the
+    /// orbit determination accuracy card is gone from it, and without a coverage file the
+    /// Uncertainty card stands in the coverage place. Without the scores the old layout stays.
+    #[test]
+    fn the_layer_with_fit_scores_is_three_rows_of_three_cards() {
+        let (rows, cmps) = fixture();
+        let d = summary_for(&rows, &cmps);
+        let page = |coverage: Option<&str>| {
+            super::super::fit_page::FitPage {
+            rms_cards: [
+                "<article class=\"vr-card\" data-card=\"fit-rms-fit\"><header><h3>RMS residual, fit data</h3></header></article>".into(),
+                "<article class=\"vr-card\" data-card=\"fit-rms-unseen\"><header><h3>RMS residual, unseen data</h3></header></article>".into(),
+            ],
+            coverage_section: None,
+            coverage_card: coverage.map(|h| {
+                format!("<article class=\"vr-card\" data-card=\"fit-coverage\"><header><h3>{h}</h3></header></article>")
+            }),
+            table: String::new(),
+            plot: String::new(),
+            sidecar: String::new(),
+            inline: String::new(),
+        }
+        };
+        let titles = |html: &str| -> Vec<String> {
+            html.split("<h3>")
+                .skip(1)
+                .map(|t| t[..t.find("</h3>").unwrap()].to_string())
+                .collect()
+        };
+        let with = layer_html(
+            &d,
+            Some(&page(Some(
+                "empyrean: predictions outside the stated ellipse",
+            ))),
+        );
+        let t = titles(&with);
+        let at = |name: &str| {
+            t.iter()
+                .position(|x| x == name)
+                .unwrap_or_else(|| panic!("{name} missing from {t:?}"))
+        };
+        assert!(
+            at("Propagation vs JPL") < at("Ephemeris vs JPL")
+                && at("Ephemeris vs JPL") < at("Channel fidelity")
+        );
+        assert!(at("Channel fidelity") < at("RMS residual, fit data"));
+        assert!(at("RMS residual, fit data") < at("RMS residual, unseen data"));
+        assert!(
+            at("RMS residual, unseen data")
+                < at("empyrean: predictions outside the stated ellipse")
+        );
+        assert!(at("empyrean: predictions outside the stated ellipse") < at("Propagation timing"));
+        assert!(
+            at("Propagation timing") < at("Ephemeris timing")
+                && at("Ephemeris timing") < at("Orbit determination timing")
+        );
+        assert_eq!(t.len(), 9, "{t:?}");
+        assert!(
+            !t.iter().any(|x| x == "Orbit determination vs JPL"),
+            "{t:?}"
+        );
+        assert!(with.contains("vr-cards g9"));
+        let bare = layer_html(&d, Some(&page(None)));
+        let t = titles(&bare);
+        assert_eq!(t.len(), 9, "{t:?}");
+        assert!(t.iter().any(|x| x.starts_with("Uncertainty")), "{t:?}");
+        let old = layer_html(&d, None);
+        assert!(
+            !old.contains("vr-cards g9")
+                && titles(&old)
+                    .iter()
+                    .any(|x| x == "Orbit determination vs JPL")
+        );
     }
 
     /// Each object's catalog epoch and the zero-propagation check come from the
@@ -3002,7 +3105,7 @@ mod tests {
         }
         let d = summary_for(&rows, &cmps);
         assert_eq!(d.run.catalog, checks);
-        let html = layer_html(&d);
+        let html = layer_html(&d, None);
         // The scope line states the run's size only; the epoch table is in empyrean's section at
         // the end of the report, one row per object.
         assert!(
@@ -3377,7 +3480,7 @@ mod tests {
         );
         // layup's flag tally on its headline.
         assert!(
-            html.contains("; no fit: 1 FLAG_BUILDUP_FAILED, 1 FLAG_NO_ROOT_CONVERGED; "),
+            html.contains("; no fit: 1 buildup failed, 1 no root converged; "),
             "layup tally"
         );
         // The declined radar rows, in empyrean's caveats.

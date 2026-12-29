@@ -1774,6 +1774,13 @@ jobs:
         with:
           name: prep-plan-and-rust
           path: empyrean-validation/results
+      # The cut observations the fits were given (results/od-inputs/psv) are not in the plan artifacts
+      # the way the arc ledger is: `score-fits` scores every fit against them and against the pinned
+      # rows after JPL's last day, so this job cuts them from the restored pinned snapshot with the
+      # same function every other job uses. Offline; the ledger it rewrites is the one just downloaded.
+      - name: Cut the OD fixtures (the observations the fits were given)
+        working-directory: empyrean-validation
+        run: make od-fixtures INPUTS_OFFLINE=1
       # The channel artifacts are NOT merged by pattern: `merge-multiple` flattens every match
       # into one directory and the last writer of a file name wins, so an external tool's leg (it
       # runs upstream code) could upload `channel-x` holding another leg's file and have its rows
@@ -1929,6 +1936,10 @@ jobs:
       # report names every one it skipped as "failed: <reason>").
       # WITH_CORE=1 so REPORT_INPUTS is core-keyed (the empyrean job always
       # produces core under a precheck-gated run).
+      # `make reduce` merges, then runs `score-fits` (every tool's fit, and JPL's own, against the
+      # observations; writes results/fit_scores.json), then renders. A failing score-fits fails this
+      # step, and so the job, with `ERROR: score-fits failed` in the log; nothing downstream (the gate,
+      # the upload, the publish) runs on a report that lacks its scores.
       - name: Merge + report
         working-directory: empyrean-validation
         run: make reduce PREBUILT_BIN=1 PLAN_PREBUILT=1 WITH_CORE=1
@@ -2073,6 +2084,9 @@ jobs:
           if [ -f results/validation_report.predict.json ]; then
             gcloud storage cp results/validation_report.predict.json "${{ env.GCS_BUCKET }}/latest/validation_report.predict.json"
           fi
+          # The residuals the page's plot fetches beside itself; the page names this file, so a
+          # run that rendered it without the file is a stop, not a missing plot.
+          gcloud storage cp results/validation_report.fits.json "${{ env.GCS_BUCKET }}/latest/validation_report.fits.json"
           gcloud storage cp results/validation_summary.json    ${{ env.GCS_BUCKET }}/latest/validation_summary.json
           copy_channels "${{ env.GCS_BUCKET }}/latest/channels"
 
@@ -2085,6 +2099,9 @@ jobs:
           if [ -f results/validation_report.predict.json ]; then
             gcloud storage cp results/validation_report.predict.json "${{ env.GCS_BUCKET }}/archive/${TIMESTAMP}/validation_report.predict.json"
           fi
+          # The residuals the page's plot fetches beside itself; the page names this file, so a
+          # run that rendered it without the file is a stop, not a missing plot.
+          gcloud storage cp results/validation_report.fits.json "${{ env.GCS_BUCKET }}/archive/${TIMESTAMP}/validation_report.fits.json"
           gcloud storage cp results/validation_summary.json    ${{ env.GCS_BUCKET }}/archive/${TIMESTAMP}/validation_summary.json
           copy_channels "${{ env.GCS_BUCKET }}/archive/${TIMESTAMP}/channels"
 
@@ -2110,7 +2127,7 @@ jobs:
       # so a copy that died part-way leaves no page and the next run completes
       # the set; every copy is also --no-clobber, so no object is ever replaced.
       # The page loads its dataset sidecars relatively (src/report.rs
-      # dataset_path_for / predict_path_for), so they travel with it.
+      # dataset_path_for / predict_path_for / fits_path_for), so they travel with it.
       - name: Publish the per-release report (write once; the one-time supersede)
         id: release
         if: steps.publish-gate.outputs.publish == 'true'
@@ -2127,6 +2144,7 @@ jobs:
           python3 empyrean-validation/scripts/require_paths.py \
             empyrean-validation/results/validation_report.html \
             empyrean-validation/results/validation_report.data.json \
+            empyrean-validation/results/validation_report.fits.json \
             empyrean-validation/results/validation_summary.json
       - name: Upload report artifact
         uses: actions/upload-artifact@v4
@@ -2135,6 +2153,7 @@ jobs:
           path: |
             empyrean-validation/results/validation_report.html
             empyrean-validation/results/validation_report.data.json
+            empyrean-validation/results/validation_report.fits.json
             empyrean-validation/results/validation_summary.json
             empyrean-validation/results/*.json
             empyrean-validation/results/*.jsonl

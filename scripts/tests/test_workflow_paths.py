@@ -78,7 +78,7 @@ STAGED = {f"validation_{c}{r}.json" for r in ("", "_radar") for c in (
     "python", "c", "cli", "core", "assist", "findorb", "oorb", "kete", "jorbit", "grss", "orbfit",
     "layup", "adam-core-rust")}
 MADE_BY_REDUCE = {"validation_core_merged.json", "validation_rust_merged.json",
-                  "validation_catalog_od_compare.jsonl", "validation_summary.json"}
+                  "validation_catalog_od_compare.jsonl", "validation_summary.json", "fit_scores.json"}
 
 
 def test_every_results_file_reduce_reads_is_in_the_artifact_it_downloads():

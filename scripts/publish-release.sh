@@ -2,7 +2,8 @@
 # Publish the per-release report: releases/v<version>/ is WRITE-ONCE, except for the one-time
 # supersede the owner dispatches (validation.yml inputs supersede_release + errata).
 #
-#   - normal run, page absent    : the report, its data and the predict file are copied no-clobber.
+#   - normal run, page absent    : the report and the files beside it (its data, the predict file, the
+#                                  fit-scores residuals) are copied no-clobber.
 #   - normal run, page present   : nothing is copied (a re-run never rewrites a published release).
 #   - supersede, page present    : every top-level file of the old release is copied, no-clobber, to
 #                                  releases/v<version>/superseded-<UTC date>/ (never deleted), then
@@ -26,6 +27,15 @@ page="${dest}/validation_report.html"
 refuse() { echo "::error title=$1::$2" >&2; exit 1; }
 emit() { if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "release_written=$1" >> "$GITHUB_OUTPUT"; fi; }
 
+# The files the page fetches from beside itself. One the page names and this run did not write
+# is a stop: a page published without its residuals draws an empty plot.
+SIDECARS=(validation_report.predict.json validation_report.fits.json)
+for f in validation_report.data.json "${SIDECARS[@]}"; do
+  if [ ! -f "$RESULTS/$f" ] && grep -q -F "$f" "$RESULTS/validation_report.html" 2>/dev/null; then
+    refuse "page_names_missing_sidecar" "validation_report.html names ${f} and ${RESULTS}/${f} does not exist; the page would fetch a file that is not published"
+  fi
+done
+
 exists=0
 if out="$("$GCLOUD" storage ls "$page" 2>&1)"; then
   exists=1
@@ -43,9 +53,11 @@ if [ "$SUPERSEDE" != "true" ]; then
     exit 0
   fi
   "$GCLOUD" storage cp --no-clobber "$RESULTS/validation_report.data.json" "${dest}/validation_report.data.json"
-  if [ -f "$RESULTS/validation_report.predict.json" ]; then
-    "$GCLOUD" storage cp --no-clobber "$RESULTS/validation_report.predict.json" "${dest}/validation_report.predict.json"
-  fi
+  for f in "${SIDECARS[@]}"; do
+    if [ -f "$RESULTS/$f" ]; then
+      "$GCLOUD" storage cp --no-clobber "$RESULTS/$f" "${dest}/$f"
+    fi
+  done
   "$GCLOUD" storage cp --no-clobber "$RESULTS/validation_report.html" "$page"
   echo "Published the release report to ${page}"
   emit true
@@ -68,6 +80,11 @@ if [ ! -f "$RESULTS/validation_report.predict.json" ]; then
     refuse "supersede_would_leave_stale_predict" "${dest}/validation_report.predict.json exists but this run produced none; the new page would sit beside the old page's data"
   fi
 fi
+if [ ! -f "$RESULTS/validation_report.fits.json" ]; then
+  if "$GCLOUD" storage ls "${dest}/validation_report.fits.json" >/dev/null 2>&1; then
+    refuse "supersede_would_leave_stale_fits" "${dest}/validation_report.fits.json exists but this run produced none; the new page would sit beside the old page's residuals"
+  fi
+fi
 
 # Archive every top-level object of the old release (a directory line ends in `/`).
 files="$("$GCLOUD" storage ls "${dest}/")"
@@ -85,9 +102,11 @@ done <<< "$files"
 
 # Only now is the release overwritten.
 "$GCLOUD" storage cp "$RESULTS/validation_report.data.json" "${dest}/validation_report.data.json"
-if [ -f "$RESULTS/validation_report.predict.json" ]; then
-  "$GCLOUD" storage cp "$RESULTS/validation_report.predict.json" "${dest}/validation_report.predict.json"
-fi
+for f in "${SIDECARS[@]}"; do
+  if [ -f "$RESULTS/$f" ]; then
+    "$GCLOUD" storage cp "$RESULTS/$f" "${dest}/$f"
+  fi
+done
 "$GCLOUD" storage cp "$RESULTS/validation_report.html" "$page"
 echo "Superseded ${page}: the old release is at ${archive}/ (${n} files), the new page is published."
 emit true

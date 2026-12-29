@@ -221,7 +221,7 @@ recorded in the row's note when nonzero. The post-fit RMS table counts a GRSS or
 (`grss_converged`, `kete_od_converged`) and lists the others under the OD card's reason; find_orb and OrbFit write an RMS only for a
 fit that produced one and are read as they are.
 
-On every card where their fits appear (the OD accuracy, post-fit RMS and timing cards, the arcs-fit bars, the OD panels), their bars
+On every card where their fits appear (the RMS residual cards, the OD timing card, the OD accuracy and post-fit RMS tables, the arcs-fit bars, the OD panels), their bars
 are drawn in another tone with hatching, with the text "needed help to start" and a legend ("needed help to start:
 started from an IOD-sized offset of JPL's orbit"), never the colour alone. The Uncertainty card
 plots empyrean's sigma_eq only and carries no tool bars. empyrean's second, A2-triggered fit and its non_grav_recovery axis and panel are deleted.
@@ -257,12 +257,43 @@ Engineering review fixes (owner's rulings 2026-12-17, independent review at b903
   any other host, or an address directly, is not stopped. It keeps the validation jobs off JPL, NAIF and the MPC (the three sources of the
   inputs the suite pins); it does not prove a tool talks to nobody else. No egress firewall is built (owner's ruling).
 
+Fits are judged by the observations, not by distance from JPL's orbit (owner, 2026-12-26). `empyrean-validation score-fits`
+(`src/fit_score.rs`) carries every tool's fitted orbit, and JPL's own catalog orbit, to every optical observation with the engine
+(standard force model, the object's own perturber left out, never an SPK ephemeris, the non-gravitational terms the tool solved)
+and writes `results/fit_scores.json`, which the report reads alone. The same method for every tool: residual = observed minus
+predicted on the sky, observed positions debiased once (EFCC2020), each component clipped to 5 arcsec, averaged by station and local
+observing night; the RMS is weighted by 1/(sigma^2 + 0.1^2) of the night (`weights::pinned_scoring_sigma`, plus 0.1 arcsec for errors a night shares); a row is left out for every tool
+alike, and counted by cause, when its station cannot be placed or the object is closer than 0.05 au to the observer on JPL's orbit,
+never because of a residual. Two sets: the `fit` set is what the fits were given (`results/od-inputs/psv`), the `unseen` set the
+pinned observations dated after JPL's last observation day. empyrean is compared with a tool only where there are 15 or more
+station-nights: the ratio of the RMS values and a paired sign-flip permutation test (4000 draws, a seed from the object, set and
+tool), Benjamini-Hochberg at 5% over every comparison; a call needs the corrected p and a ratio beyond 5%. JPL's orbit is left out
+only where JPL's model holds a term the engine does not (`src/adapter.rs`); find_orb's orbit from under half its observations stays a
+placeholder, not a fit. The summary's two RMS cards read `fit_scores.json` (each row: the tool's and empyrean's median on the objects
+both ran, the bar of calls over the objects), section 1.3 draws the table of objects by tool and the residuals over time from it
+(the residuals are `validation_report.fits.json`, beside the page, fetched when the plot is first needed and published wherever the
+page is: `scripts/publish-release.sh`, the workflow's latest and archive copies and its artifact, with a test that the lists and the
+page agree), and the distance from JPL's orbit stays in the section's older tables, labelled as such. Every gap in the table has one
+plain reason on its hover (`fit_page::plain_reason`, a fixed vocabulary: never a log line, a path or a flag).
+
+`empyrean-validation coverage` (`src/coverage.rs`, `make coverage`, local only) reads scored walk files (`*.scored.jsonl`, each with
+its `.agg.json` beside it) and writes `results/coverage.json`, the third card of the summary's second row: per group (asteroids,
+comets, interstellar objects) the share of empyrean's predictions beyond 1, 2 and 3 sigma of the ellipse it states, the expected
+share exp(-k^2/2), and a 95% interval from resampling the objects (4000 draws, fixed seed). A prediction counts only when it is not in
+the fit's sample, carries none of `same_night_continuation`, `d2_invalid_large_separation`, `behind_tangent_plane`, has
+`pred_obs_trace_ratio >= 1`, and belongs to the arm `efcc.adap.vfc.n`. The engine version is read from the aggregates and recorded;
+files from different versions are refused, and the report refuses a file whose engine is not the engine it is about (`fit_page::check_engine`),
+naming both. The file also holds one row per object (group, predictions, share outside 1, 2 and 3 sigma); section 4.2 (4.3 where
+"Predictive power" is 4.2) prints them, worst at 3 sigma first, and the card is titled "Partial-arc predictions outside empyrean's stated
+ellipse" because the predictions come from fits to partial arcs. Without the file the summary shows the Uncertainty card there.
+
 Summary cards (owner, 2026-12-21; `src/report/cards.rs`, `src/report/summary.rs`): a row prints the
 tool's median and, beside it, empyrean's median on the same objects; p90 is the tick and is in the
 row's disclosure. empyrean's headline leaves out the objects the run's merged rows mark unsupported
 for empyrean (read off the rows, never named in code), and the Details name them. A cell whose two
 values differ by under 5% of the larger is a tie; closer counts show closer, tie and farther. One
-σ_eq on every surface: the Cartesian combined score at JPL's epoch the orbit-determination card
+σ_eq on every surface: the Cartesian combined score at JPL's epoch the orbit-determination card (no longer in the summary where
+the fit scores are; its data is in section 1.3's tables and Part 2)
 reads (`unify_sigma_eq`); a run with none shows no σ_eq and s12 says why on hover, an object with none has none. It is
 the same 6-degree-of-freedom √(d²/6) under Σ_fit + Σ_JPL, so the χ(6)/√6 expectations and the
 99.73% bound (σ_eq ≤ 1.83) apply to it unchanged. σ_eq is withheld, with the run's radar counts as

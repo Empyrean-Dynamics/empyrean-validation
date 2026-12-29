@@ -100,6 +100,58 @@ enum Command {
     Windows(WindowsArgs),
     /// Score walk-forward prediction sidecars against the window manifest.
     ScorePredictions(ScorePredictionsArgs),
+    /// Score every tool's fitted orbit, and JPL's own, against the observations: those the fits
+    /// were given and the later ones no fit saw. Writes `fit_scores.json`. Offline.
+    ScoreFits(ScoreFitsArgs),
+    /// How often empyrean's predictions land outside the ellipse it states: reads scored walk
+    /// files (`*.scored.jsonl`, each with its `.agg.json` beside it) and writes the summary
+    /// card's input. Offline.
+    Coverage(CoverageArgs),
+}
+
+#[derive(Parser, Debug)]
+struct CoverageArgs {
+    /// Scored walk files; repeat the flag or comma-separate.
+    #[arg(long, value_delimiter = ',', required = true)]
+    scored: Vec<PathBuf>,
+    /// Output file.
+    #[arg(short, long, default_value = "results/coverage.json")]
+    output: PathBuf,
+}
+
+#[derive(Parser, Debug)]
+struct ScoreFitsArgs {
+    /// The merged core rows (`validation_core_merged.json`).
+    #[arg(long)]
+    input: PathBuf,
+    /// empyrean's captured fit orbits (`validation_rust_od_orbits.jsonl`).
+    #[arg(long)]
+    od_orbits: PathBuf,
+    /// The rust channel's results, read for empyrean's plain orbit-determination rows.
+    #[arg(long)]
+    od_fit_rows: PathBuf,
+    /// The pinned SBDB snapshot (`fixtures/sbdb`).
+    #[arg(long)]
+    sbdb_dir: PathBuf,
+    /// The arc ledger (`results/od-arcs.json`).
+    #[arg(long)]
+    od_arcs: PathBuf,
+    /// The observations the fits were given (`results/od-inputs/psv`).
+    #[arg(long)]
+    cut_psv_dir: PathBuf,
+    /// The pinned observations, the whole history (`fixtures/psv`).
+    #[arg(long)]
+    pinned_psv_dir: PathBuf,
+    /// The engine data directory, which holds the EFCC2020 bias table (`bias.dat`).
+    #[arg(long)]
+    data_dir: PathBuf,
+    /// Output file.
+    #[arg(short, long, default_value = "results/fit_scores.json")]
+    output: PathBuf,
+    /// Night by UTC day instead of the local observing night. Only to compare the numbers with an
+    /// independent scoring that used UTC days; never part of a published run.
+    #[arg(long, hide = true, default_value_t = false)]
+    utc_nights: bool,
 }
 
 #[derive(Parser, Debug)]
@@ -505,6 +557,17 @@ struct ReportArgs {
     /// and no file the report fails (a shorter arc is never left unsaid).
     #[arg(long)]
     od_arcs: Option<PathBuf>,
+    /// `fit_scores.json` (`score-fits`): every tool's fitted orbit, and JPL's, scored against the
+    /// observations. With it the summary carries the two RMS cards, section 1.3 the table of
+    /// objects by tool and the plot of residuals over time (its data beside the page, as
+    /// `<output stem>.fits.json`). Without it the page keeps the older cards.
+    #[arg(long)]
+    fit_scores: Option<PathBuf>,
+    /// `coverage.json` (`coverage`): how often empyrean's predictions land outside the ellipse it
+    /// states. With it the summary's third card of the second row is that, and without it the
+    /// Uncertainty card. Requires `--fit-scores`.
+    #[arg(long, requires = "fit_scores")]
+    coverage: Option<PathBuf>,
     /// The rust reference's dropped-row files (`validation_rust_dropped.json` and
     /// `validation_rust_heavy_dropped.json` in a reduce, the runner's `<output>.dropped.json` in a
     /// local run; repeat the flag or comma-separate). REQUIRED, and each file must exist: a report
@@ -633,6 +696,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .map_err(Into::into)
         }
+        Command::ScoreFits(args) => score_fits_command(&args),
+        Command::Coverage(args) => coverage_command(&args),
         Command::ScorePredictions(args) => {
             use empyrean_validation::predict_compare::ScoringLawOpt;
             let scoring_law = match args.scoring_law.as_str() {
@@ -1417,60 +1482,6 @@ fn offline_context() -> Result<empyrean::Context, Box<dyn std::error::Error>> {
     )?)
 }
 
-/// empyrean's plain fit of each object as the rust channel's plain orbit-determination
-/// row records it: convergence, what the fit solved for, and the fitted A terms.
-fn read_empyrean_fit_rows(
-    path: &std::path::Path,
-) -> Result<
-    std::collections::HashMap<String, empyrean_validation::jpl_fit::EmpyreanFitRow>,
-    Box<dyn std::error::Error>,
-> {
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let v: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
-    let list = match &v {
-        serde_json::Value::Array(a) => a,
-        serde_json::Value::Object(m) => m
-            .get("results")
-            .and_then(|r| r.as_array())
-            .ok_or_else(|| format!("{}: no `results` array", path.display()))?,
-        _ => return Err(format!("{}: not a results file", path.display()).into()),
-    };
-    let mut out = std::collections::HashMap::new();
-    for r in list {
-        if r["channel"].as_str() != Some("rust")
-            || r["test_type"].as_str() != Some("orbit_determination")
-            || !r["propagation_uncertainty"].is_null()
-        {
-            continue;
-        }
-        let Some(obj) = r["object"].as_str() else {
-            continue;
-        };
-        out.insert(
-            obj.to_string(),
-            empyrean_validation::jpl_fit::EmpyreanFitRow {
-                converged: bool_of(&r["od_converged"], "od_converged"),
-                solve_for_used: string_of(&r["od_solve_for_used"], "od_solve_for_used"),
-                a: [
-                    f64_of(&r["od_a1"], "od_a1"),
-                    f64_of(&r["od_a2"], "od_a2"),
-                    f64_of(&r["od_a3"], "od_a3"),
-                ],
-                g: [
-                    f64_of(&r["od_g_alpha"], "od_g_alpha"),
-                    f64_of(&r["od_g_r0"], "od_g_r0"),
-                    f64_of(&r["od_g_m"], "od_g_m"),
-                    f64_of(&r["od_g_n"], "od_g_n"),
-                    f64_of(&r["od_g_k"], "od_g_k"),
-                ],
-                dt: f64_of(&r["od_fit_dt"], "od_fit_dt"),
-            },
-        );
-    }
-    Ok(out)
-}
-
 /// Compare every tool's fitted orbit with JPL's solution at ONE common epoch per
 /// object, JPL's covariance epoch (see `jpl_fit`), and fold the results onto each
 /// object's plain orbit-determination row of the reference channel as
@@ -1485,7 +1496,7 @@ fn merge_fit_vs_jpl(
     sbdb_dir: &std::path::Path,
 ) -> Result<(usize, Vec<empyrean_validation::schema::OrbitComparison>), Box<dyn std::error::Error>>
 {
-    use empyrean_validation::jpl_fit::{self, FitFrame, FitOrigin, NonGrav, Outcome, ToolFit};
+    use empyrean_validation::jpl_fit::{self, Outcome, ToolFit};
     use empyrean_validation::schema::FitVsJpl;
     let ctx = offline_context()?;
     let query_of: std::collections::HashMap<&str, &str> = all_objects()
@@ -1493,45 +1504,8 @@ fn merge_fit_vs_jpl(
         .map(|o| (o.name, o.sbdb_query))
         .collect();
     // empyrean's own fits: the captured orbit at its fit epoch.
-    let raw = std::fs::read_to_string(orbits_path)
-        .map_err(|e| format!("read {}: {e}", orbits_path.display()))?;
-    let mut emp: std::collections::HashMap<String, ToolFit> = Default::default();
-    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
-        let c: empyrean_validation::schema::CapturedOrbit = serde_json::from_str(line)
-            .map_err(|e| format!("parse {}: {e}", orbits_path.display()))?;
-        if c.source != empyrean_validation::schema::orbit_sources::EMPYREAN_OD {
-            continue;
-        }
-        let frame = match c.native_frame.as_str() {
-            "icrf" => FitFrame::Icrf,
-            "ecliptic_j2000" => FitFrame::Ecliptic,
-            other => return Err(format!("{}: unknown native frame `{other}`", c.object).into()),
-        };
-        let origin = match c.native_origin_naif {
-            0 => FitOrigin::Ssb,
-            10 => FitOrigin::Sun,
-            other => return Err(format!("{}: unknown origin NAIF {other}", c.object).into()),
-        };
-        if c.native_repr != "cartesian" {
-            return Err(format!("{}: native representation is {}", c.object, c.native_repr).into());
-        }
-        emp.insert(
-            c.object.clone(),
-            ToolFit {
-                tool: "empyrean",
-                epoch_mjd_tdb: c.epoch_mjd_tdb,
-                state: c.native_state,
-                frame,
-                origin,
-                cov: c.native_cov_6x6,
-                cov_frame: frame,
-                position_only: false,
-                nongrav: NonGrav::GravityOnly,
-                note: None,
-            },
-        );
-    }
-    let emp_rows = read_empyrean_fit_rows(emp_rows_path)?;
+    let emp = jpl_fit::read_empyrean_orbits(orbits_path)?;
+    let emp_rows = jpl_fit::read_empyrean_fit_rows(emp_rows_path)?;
     // The plan row of each object (JPL's non-gravitational terms and the object's
     // perturber exclusions) and the SBDB solution ids the plan's rows were seeded
     // from, to check against the covariance block's.
@@ -1559,30 +1533,12 @@ fn merge_fit_vs_jpl(
             continue;
         }
         // Every tool's outcome for the object, in the order the card lists them.
-        let mut outcomes: Vec<(&'static str, Outcome)> = Vec::new();
-        outcomes.push((
-            "empyrean",
-            match (emp.get(&r.object), emp_rows.get(&r.object)) {
-                (Some(orbit), Some(row)) => jpl_fit::empyrean_fit(orbit.clone(), row),
-                (Some(_), None) => Outcome::Refused(
-                    "the rust channel has no plain orbit-determination row for it".to_string(),
-                ),
-                (None, _) => Outcome::Absent,
-            },
-        ));
-        for tool in [
-            "findorb",
-            "orbfit",
-            "grss",
-            "adam-core-rust",
-            "layup",
-            "kete",
-        ] {
-            outcomes.push((
-                tool,
-                jpl_fit::tool_fit(tool, r, &empyrean_validation::adapter::ContextEngine(&ctx)),
-            ));
-        }
+        let outcomes = jpl_fit::tool_outcomes(
+            r,
+            emp.get(&r.object),
+            emp_rows.get(&r.object),
+            &empyrean_validation::adapter::ContextEngine(&ctx),
+        );
         // What stops the object being compared at all, named on every tool's row.
         let plan = plan_of.get(&r.object);
         let seed = match query_of.get(r.object.as_str()) {
@@ -1724,6 +1680,109 @@ fn merge_fit_vs_jpl(
         r.fit_vs_jpl = Some(out);
     }
     Ok((n, cmps))
+}
+
+/// `coverage`: the share of predictions outside the stated ellipse, per group of objects.
+fn coverage_command(args: &CoverageArgs) -> Result<(), Box<dyn std::error::Error>> {
+    use empyrean_validation::coverage;
+    let (cov, n) = coverage::coverage(&args.scored, coverage::ARM)?;
+    if let Some(dir) = args.output.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&args.output, serde_json::to_string(&cov)?)
+        .map_err(|e| format!("write {}: {e}", args.output.display()))?;
+    eprintln!(
+        "coverage: {} rows read, {} kept (other arm {}, in sample {}, flagged {}, no d2 {}, below the noise {}); engine {} -> {}",
+        n.read,
+        n.kept,
+        n.other_arm,
+        n.in_sample,
+        n.flagged,
+        n.no_d2,
+        n.below_noise,
+        cov.engine_version.replace('\n', " / "),
+        args.output.display()
+    );
+    for g in &cov.groups {
+        eprintln!(
+            "  {}: {} objects, {} predictions, outside 1/2/3 sigma {}",
+            g.group,
+            g.objects,
+            g.predictions,
+            g.levels
+                .iter()
+                .map(|l| format!("{:.1}%", 100.0 * l.observed))
+                .collect::<Vec<_>>()
+                .join(" / ")
+        );
+    }
+    Ok(())
+}
+
+/// `score-fits`: read the merged rows, the orbit sidecar, the arc ledger and both observation
+/// sets, score every fit, write `fit_scores.json`. An object that could not be scored is named in
+/// the file and on stderr and fails the command (after the file is written).
+fn score_fits_command(args: &ScoreFitsArgs) -> Result<(), Box<dyn std::error::Error>> {
+    use empyrean_validation::{debias::DebiasTable, fit_score, jpl_arc::ArcRow, jpl_fit};
+    let ctx = offline_context()?;
+    let raw = std::fs::read_to_string(&args.input)
+        .map_err(|e| format!("read {}: {e}", args.input.display()))?;
+    let rows = empyrean_validation::schema::read_result_rows(&raw)?;
+    drop(raw);
+    let emp_orbits = jpl_fit::read_empyrean_orbits(&args.od_orbits)?;
+    let emp_rows = jpl_fit::read_empyrean_fit_rows(&args.od_fit_rows)?;
+    let arcs: Vec<ArcRow> = serde_json::from_str(
+        &std::fs::read_to_string(&args.od_arcs)
+            .map_err(|e| format!("read {}: {e}", args.od_arcs.display()))?,
+    )
+    .map_err(|e| format!("parse {}: {e}", args.od_arcs.display()))?;
+    let debias = DebiasTable::load(&args.data_dir)?;
+    let started = std::time::Instant::now();
+    let scores = fit_score::score_fits(
+        &ctx,
+        &fit_score::Sources {
+            rows: &rows,
+            emp_orbits: &emp_orbits,
+            emp_rows: &emp_rows,
+            sbdb_dir: &args.sbdb_dir,
+            arcs: &arcs,
+            cut_dir: &args.cut_psv_dir,
+            pinned_dir: &args.pinned_psv_dir,
+            debias: &debias,
+            utc_nights: args.utc_nights,
+        },
+    )?;
+    let json = serde_json::to_string(&scores)?;
+    if let Some(dir) = args.output.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&args.output, &json)
+        .map_err(|e| format!("write {}: {e}", args.output.display()))?;
+    let n_tools: usize = scores
+        .objects
+        .values()
+        .flat_map(|o| o.sets.values())
+        .map(|s| s.tools.len())
+        .sum();
+    eprintln!(
+        "score-fits: {} objects, {} tool scores, {} comparisons ({} bytes, {:.1} s) -> {}",
+        scores.objects.len(),
+        n_tools,
+        scores.multiple_testing.n_comparisons,
+        json.len(),
+        started.elapsed().as_secs_f64(),
+        args.output.display()
+    );
+    if !scores.errors.is_empty() {
+        let names: Vec<&str> = scores.errors.keys().map(String::as_str).collect();
+        return Err(format!(
+            "score-fits: {} objects could not be scored: {}",
+            names.len(),
+            names.join(", ")
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn merge_external(args: MergeExternalArgs) -> Result<(), Box<dyn std::error::Error>> {
@@ -4284,6 +4343,34 @@ fn report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
         None => None,
     };
+    let fits = match &args.fit_scores {
+        Some(f) => {
+            let text = std::fs::read_to_string(f)
+                .map_err(|e| format!("--fit-scores {}: {e}", f.display()))?;
+            let scores = empyrean_validation::report::fit_page::read_fit_scores(&text)?;
+            let coverage = match &args.coverage {
+                Some(c) => {
+                    let text = std::fs::read_to_string(c)
+                        .map_err(|e| format!("--coverage {}: {e}", c.display()))?;
+                    let cov: empyrean_validation::coverage::Coverage = serde_json::from_str(&text)
+                        .map_err(|e| format!("--coverage {}: {e}", c.display()))?;
+                    if cov.schema_version != empyrean_validation::coverage::SCHEMA_VERSION {
+                        return Err(format!(
+                            "--coverage {} is layout {}, this report reads layout {}",
+                            c.display(),
+                            cov.schema_version,
+                            empyrean_validation::coverage::SCHEMA_VERSION
+                        )
+                        .into());
+                    }
+                    Some(cov)
+                }
+                None => None,
+            };
+            Some(empyrean_validation::report::fit_page::FitPageInput { scores, coverage })
+        }
+        None => None,
+    };
     empyrean_validation::report::generate_report_corrected(
         &all,
         &orbit_comparisons,
@@ -4297,6 +4384,7 @@ fn report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
         errata.as_deref(),
         &dropped,
         &od_arcs,
+        fits.as_ref(),
     )
     .map_err(|e| format!("report: {e}"))?;
     eprintln!("Wrote report to {}", args.output.display());
@@ -5858,6 +5946,8 @@ mod tests {
                 errata_file: None,
                 od_compare: None,
                 od_arcs: None,
+                fit_scores: None,
+                coverage: None,
                 dropped: Vec::new(),
             })
             .expect("report");
@@ -6749,6 +6839,8 @@ mod tests {
             errata_file: None,
             od_compare: None,
             od_arcs: None,
+            fit_scores: None,
+            coverage: None,
             dropped: Vec::new(),
         })
         .expect("report");
@@ -6822,6 +6914,8 @@ mod tests {
             errata_file: None,
             od_compare: None,
             od_arcs: None,
+            fit_scores: None,
+            coverage: None,
             dropped: Vec::new(),
         })
         .expect_err("no core rows");
@@ -6851,6 +6945,8 @@ mod tests {
             errata_file: None,
             od_compare: None,
             od_arcs: None,
+            fit_scores: None,
+            coverage: None,
             dropped: Vec::new(),
         })
         .expect_err("absent sidecar must fail");
@@ -6880,6 +6976,8 @@ mod tests {
             errata_file: None,
             od_compare: None,
             od_arcs: None,
+            fit_scores: None,
+            coverage: None,
             dropped: Vec::new(),
         })
         .expect_err("a runner sidecar must not stand in for the catalog comparison");
@@ -6909,6 +7007,8 @@ mod tests {
             errata_file: None,
             od_compare: Some(cmp),
             od_arcs: Some(arcs),
+            fit_scores: None,
+            coverage: None,
             dropped: Vec::new(),
         })
         .expect("staged sidecar");
@@ -6934,6 +7034,8 @@ mod tests {
             errata_file: None,
             od_compare: Some(cmp),
             od_arcs: None,
+            fit_scores: None,
+            coverage: None,
             dropped: Vec::new(),
         })
         .expect_err("no ledger");
@@ -6962,6 +7064,8 @@ mod tests {
             errata_file: None,
             od_compare: None,
             od_arcs: None,
+            fit_scores: None,
+            coverage: None,
             dropped: Vec::new(),
         })
         .expect("prop-only run needs no sidecar");
@@ -7413,6 +7517,8 @@ mod tests {
             errata_file: None,
             od_compare: None,
             od_arcs: None,
+            fit_scores: None,
+            coverage: None,
             dropped: Vec::new(),
         })
         .unwrap();
@@ -8591,6 +8697,8 @@ mod tests {
             errata_file: None,
             od_compare: None,
             od_arcs: None,
+            fit_scores: None,
+            coverage: None,
             dropped: Vec::new(),
         })
         .unwrap();
@@ -8633,6 +8741,8 @@ mod tests {
             errata_file: None,
             od_compare: None,
             od_arcs: None,
+            fit_scores: None,
+            coverage: None,
             dropped: Vec::new(),
         })
         .unwrap();
@@ -9061,6 +9171,8 @@ mod tests {
             errata_file: None,
             od_compare: None,
             od_arcs: None,
+            fit_scores: None,
+            coverage: None,
             dropped: Vec::new(),
         })
         .unwrap();

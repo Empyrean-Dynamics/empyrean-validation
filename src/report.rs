@@ -20,6 +20,7 @@ use crate::tool_registry::Field;
 /// against the Rust reference exceeds this is flagged as a failure.
 /// Applied directly in whatever unit each metric is in.
 pub mod cards;
+pub mod fit_page;
 mod part2;
 mod runners;
 pub mod summary;
@@ -241,11 +242,40 @@ fn part1_section(
     c_cost: &str,
     fold: &str,
 ) -> String {
+    part1_section_labelled(
+        sec_id,
+        num,
+        title,
+        title_attr,
+        readout,
+        a_grid,
+        b_slot,
+        c_cost,
+        fold,
+        ["by object", "by population", "cost"],
+    )
+}
+
+/// [`part1_section`] with the three slot names given (section 1.3 names its B slot "over time"
+/// where the fit scores are on the page).
+#[allow(clippy::too_many_arguments)]
+fn part1_section_labelled(
+    sec_id: &str,
+    num: &str,
+    title: &str,
+    title_attr: &str,
+    readout: &str,
+    a_grid: &str,
+    b_slot: &str,
+    c_cost: &str,
+    fold: &str,
+    names: [&str; 3],
+) -> String {
     format!(
         "<div class=\"section\" id=\"{sec_id}\">\n  <div class=\"section-num\">{num}</div>\n  <div class=\"section-title\" id=\"{sec_id}-title\" title=\"{title_attr}\">{title}</div>\n  {readout}{a_eye}\n  {a_grid}\n  {b_eye}\n  {b_slot}\n  {c_eye}\n  {c_cost}\n  {fold}\n</div>\n",
-        a_eye = slot_eyebrow(&format!("{sec_id}-a"), "A", "by object"),
-        b_eye = slot_eyebrow(&format!("{sec_id}-b"), "B", "by population"),
-        c_eye = slot_eyebrow(&format!("{sec_id}-c"), "C", "cost"),
+        a_eye = slot_eyebrow(&format!("{sec_id}-a"), "A", names[0]),
+        b_eye = slot_eyebrow(&format!("{sec_id}-b"), "B", names[1]),
+        c_eye = slot_eyebrow(&format!("{sec_id}-c"), "C", names[2]),
     )
 }
 
@@ -253,12 +283,12 @@ fn part1_section(
 /// entry plus the three sub-entries (A · B · C) that scroll to the slot anchors
 /// `{sec}-a/-b/-c`. Shared by `part1_rail_html` and `build_rail_html` so the
 /// rail and the DOM cannot drift.
-fn rail_section_abc(sec: &str, num: &str, title: &str) -> String {
+fn rail_section_abc(sec: &str, num: &str, title: &str, b_name: &str) -> String {
     let mut h = format!("  <a data-target=\"{sec}\" href=\"#{sec}\">{num} {title}</a>\n");
     for (letter, name) in [
-        ("a", "A · by object"),
-        ("b", "B · by population"),
-        ("c", "C · cost"),
+        ("a", "A · by object".to_string()),
+        ("b", format!("B · {b_name}")),
+        ("c", "C · cost".to_string()),
     ] {
         h.push_str(&format!(
             "  <a data-target=\"{sec}-{letter}\" href=\"#{sec}-{letter}\">&nbsp;&nbsp;{name}</a>\n"
@@ -275,14 +305,20 @@ fn rail_entry(sec: &str, label: &str) -> String {
 
 /// S6 item 3: the Part 1 rail block, generated from the same (section, slot)
 /// tree the sections are built from (1.1/1.2/1.3, each A · B · C).
-fn part1_rail_html() -> String {
+fn part1_rail_html(has_fits: bool) -> String {
     let mut h = String::new();
     for (sec, num, title) in [
         ("s02", "1.1", "Propagation"),
         ("s06", "1.2", "Ephemeris"),
         ("s08b", "1.3", "Orbit determination"),
     ] {
-        h.push_str(&rail_section_abc(sec, num, title));
+        // Section 1.3's B slot is the plot over time where the fit scores are on the page.
+        let b = if has_fits && sec == "s08b" {
+            "over time"
+        } else {
+            "by population"
+        };
+        h.push_str(&rail_section_abc(sec, num, title, b));
     }
     h
 }
@@ -292,17 +328,23 @@ fn part1_rail_html() -> String {
 /// are the fixed-slot sections (A · B · C sub-entries); Parts 3–4 and the
 /// appendix are flat entries whose text matches their section title. Rail text
 /// lives in <nav class="rail"> and is uncounted by H5.
-fn build_rail_html(present: &[(&str, &str)], has_partials: bool, has_predict: bool) -> String {
+fn build_rail_html(
+    present: &[(&str, &str)],
+    has_partials: bool,
+    has_predict: bool,
+    has_fits: bool,
+    coverage_num: Option<&str>,
+) -> String {
     let mut h = String::new();
     h.push_str(&format!("  <div class=\"rail-part\">{PART_NAME_1}</div>\n"));
-    h.push_str(&part1_rail_html());
+    h.push_str(&part1_rail_html(has_fits));
     h.push_str(&format!("  <div class=\"rail-part\">{PART_NAME_2}</div>\n"));
     for (sec, num, title) in [
         ("s-prop", "2.1", "Propagation"),
         ("s-eph", "2.2", "Ephemeris"),
         ("s-od", "2.3", "Orbit determination"),
     ] {
-        h.push_str(&rail_section_abc(sec, num, title));
+        h.push_str(&rail_section_abc(sec, num, title, "by population"));
     }
     h.push_str(&format!("  <div class=\"rail-part\">{PART_NAME_3}</div>\n"));
     h.push_str(&rail_entry("s10", "3.1 Channel fidelity"));
@@ -313,6 +355,12 @@ fn build_rail_html(present: &[(&str, &str)], has_partials: bool, has_predict: bo
     h.push_str(&rail_entry("s12", "4.1 Consistency with JPL at epoch"));
     if has_predict {
         h.push_str(&rail_entry("s15", "4.2 Predictive power"));
+    }
+    if let Some(n) = coverage_num {
+        h.push_str(&rail_entry(
+            "s-cov",
+            &format!("{n} Predictions outside the ellipse"),
+        ));
     }
     h.push_str(&format!(
         "  <div class=\"rail-part\">{PART_NAME_APPENDIX}</div>\n"
@@ -5768,6 +5816,15 @@ fn grss_convergence_cell(r: &ValidationResult) -> ConvergenceCell {
     }
 }
 
+/// adam-core was handed the arc, ran, and ended without an orbit. Its runner writes that under the
+/// key it also uses for an object the tool cannot model (a self-perturber), so the reason's own
+/// opening tells the two apart: a failed fit is not an arc the tool never tried.
+fn adam_core_ran_without_an_orbit(why: &str) -> bool {
+    ["no orbit", "run_od refused", "timed out", "od subprocess"]
+        .iter()
+        .any(|p| why.starts_with(p))
+}
+
 /// An external fitter's cell for one arc: the reference-channel row carries
 /// its folded fields. No reference row at all means the fitter was never
 /// asked about this arc.
@@ -5784,6 +5841,11 @@ fn fitter_convergence_cell(
         };
     };
     if let Some(why) = r.unsupported_by(key) {
+        if key == "adam-core-rust" && adam_core_ran_without_an_orbit(why) {
+            return ConvergenceCell::NotConverged {
+                reason: Some(why.to_string()),
+            };
+        }
         return ConvergenceCell::Unsupported {
             reason: why.to_string(),
         };
@@ -9885,6 +9947,7 @@ pub fn generate_report(
         None,
         &crate::schema::DroppedRows::default(),
         &[],
+        None,
     )
 }
 
@@ -9907,6 +9970,7 @@ pub fn generate_report_corrected(
     errata: Option<&str>,
     dropped: &crate::schema::DroppedRows,
     od_arcs: &[crate::jpl_arc::ArcRow],
+    fits: Option<&fit_page::FitPageInput>,
 ) -> Result<(), String> {
     // One σ_eq everywhere: the Cartesian score at JPL's epoch the orbit-determination card reads.
     let unified_comparisons = unify_sigma_eq(results, orbit_comparisons);
@@ -10094,6 +10158,31 @@ pub fn generate_report_corrected(
     // Part 4.2: the walk-forward predictive-power section. Server-rendered static
     // families; the per-object timeline travels to the client as a sidecar.
     let has_predict = predict_agg.is_some() || !predict_runs.is_empty();
+    // The fit scores' pieces of the page: two summary cards, the coverage card, and section 1.3's
+    // table and plot. Absent without the scores file; the page then carries the older cards.
+    let fits_path = fits_path_for(output);
+    let fit_page = match fits {
+        Some(input) => {
+            let name = fits_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .ok_or_else(|| {
+                    format!(
+                        "fits sidecar path has no file name: {}",
+                        fits_path.display()
+                    )
+                })?;
+            Some(fit_page::build(
+                input,
+                results,
+                &od_panel_set(results, orbit_comparisons),
+                &name,
+                VERSION_EMPYREAN_CORE,
+                if has_predict { "4.3" } else { "4.2" },
+            )?)
+        }
+        None => None,
+    };
     let predictive_section = if has_predict {
         let predictive_power_html = build_predictive_power_html(predict_agg, predict_runs);
         format!(
@@ -10207,17 +10296,40 @@ pub fn generate_report_corrected(
     );
     // 1.3 Orbit determination, A the σ_eq closeness grid (1.3A), B the
     // fit-quality population marginal, C the per-fit cost.
-    let s1_3 = part1_section(
-        "s08b",
-        "1.3",
-        "Orbit determination",
-        "Orbit determination, convergence &amp; closeness",
-        "<!--LFL:s08b-->",
-        &od_closeness_grid_html,
-        &od_fit_quality_html,
-        &t3_od_timing_html,
-        "",
-    );
+    let s1_3 = match &fit_page {
+        // A: the table of objects by tool; B: the residuals over time, then the older tables
+        // (distance from JPL's orbit, fit quality); C: the cost.
+        Some(fp) => part1_section_labelled(
+            "s08b",
+            "1.3",
+            "Orbit determination",
+            "Orbit determination, fit to the observations",
+            "",
+            &fp.table,
+            &format!(
+                "{}<!--LFL:s08b-->{od_closeness_grid_html}{od_fit_quality_html}",
+                fp.plot
+            ),
+            &t3_od_timing_html,
+            "",
+            [
+                "RMS residual by object, arcsec",
+                "Residuals over time",
+                "cost",
+            ],
+        ),
+        None => part1_section(
+            "s08b",
+            "1.3",
+            "Orbit determination",
+            "Orbit determination, convergence &amp; closeness",
+            "<!--LFL:s08b-->",
+            &od_closeness_grid_html,
+            &od_fit_quality_html,
+            &t3_od_timing_html,
+            "",
+        ),
+    };
     let part1_sections = format!("{s1_1}{s1_2}{s1_3}");
     let part1_head = part1_head_html();
     let p1_facts = part1_facts(results);
@@ -10259,10 +10371,19 @@ pub fn generate_report_corrected(
         )
     };
     let masthead_html = summary::masthead_html(&summary_data, "validation.json");
-    let summary_layer = summary::layer_html(&summary_data);
+    let summary_layer = summary::layer_html(&summary_data, fit_page.as_ref());
     let cite_block = summary::cite_html(&summary_data);
     // S7 item 3: the whole sidebar generated from the part/section tree.
-    let rail_html = build_rail_html(&runners::present(results), has_partials, has_predict);
+    let rail_html = build_rail_html(
+        &runners::present(results),
+        has_partials,
+        has_predict,
+        fit_page.is_some(),
+        fit_page
+            .as_ref()
+            .and_then(|f| f.coverage_section.as_ref())
+            .map(|_| if has_predict { "4.3" } else { "4.2" }),
+    );
 
     // ── Hero "quality summary" line, features the cross-channel
     // pass counts and OD convergence rather than raw throughput. Built
@@ -10353,7 +10474,7 @@ pub fn generate_report_corrected(
 <tr><td>debiasing</td><td>EFCC2020</td></tr>
 <tr><td>outlier rejection</td><td>adaptive &chi;&sup2;</td></tr>
 <tr><td>reference</td><td>JPL Horizons, SBDB ({jpl})</td></tr>
-{facts}
+{facts}{scoring}
 <tr><td>report generated</td><td>{report_run_date}</td></tr>"##,
         channels_line = channels
             .iter()
@@ -10363,6 +10484,11 @@ pub fn generate_report_corrected(
             .join(", "),
         jpl = cards::JPL_GRAVITY,
         facts = part1_facts_rows(&p1_facts),
+        scoring = if let Some(f) = fits {
+            fit_page::scoring_rows_html(f.coverage.as_ref())
+        } else {
+            String::new()
+        },
     );
     let provenance_footer_html = format!(
         r##"
@@ -10878,7 +11004,7 @@ pub fn generate_report_corrected(
   :root.theme-light .grid-key .gk-sw.st-tol {{ background: #e6d3a0; }}
   :root.theme-light .grid-key .gk-sw.st-diff {{ background: #e8b3a8; }}
   :root.theme-light .grid-key .gk-sw.rw {{ background: #d3e3f0; }}
-{summary_css}{cards_css}
+{summary_css}{cards_css}/*FIT_CSS*/
 </style>
 </head>
 <body class="shownums">
@@ -10932,6 +11058,7 @@ pub fn generate_report_corrected(
 </div>
 
 {predictive_section}
+{coverage_section}
 <div class="part-head" id="appendix">{appendix_head}</div>
 
 {runner_sections}
@@ -12563,6 +12690,7 @@ try {{ wireMarginalMetric(); }} catch (e) {{ console.error('wireMarginalMetric f
 loadDataset();
 loadPredict();
 </script>
+<!--FIT_SCRIPT-->
 </body>
 </html>"##,
         brand_tokens_css = BRAND_TOKENS_CSS,
@@ -12588,8 +12716,23 @@ loadPredict();
         covariance_realism_html = covariance_realism_html,
         derivatives_section = derivatives_section,
         predictive_section = predictive_section,
+        coverage_section = fit_page
+            .as_ref()
+            .and_then(|f| f.coverage_section.clone())
+            .unwrap_or_default(),
         provenance_footer_html = provenance_footer_html,
     );
+
+    // The fit page's sidecar, written beside the page and verified by the page like the dataset
+    // (byte length and FNV-1a-32).
+    if let Some(fp) = &fit_page {
+        if let Some(parent) = output.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create output directory: {e}"))?;
+        }
+        std::fs::write(&fits_path, fp.sidecar.as_bytes())
+            .map_err(|e| format!("Failed to write fits sidecar {}: {e}", fits_path.display()))?;
+    }
 
     // Write the dataset (and fail loudly) BEFORE the HTML, and hand the page a
     // descriptor (name, byte length, row count, FNV-1a-32 hash) so it can verify
@@ -12692,6 +12835,20 @@ loadPredict();
     // Last: the summary layer carries tool names and error text, which no
     // placeholder above may rewrite.
     let html = html.replace("<!--SUMMARY_LAYER-->", &summary_layer);
+    // The fit page's style and script, with its inline data, after every placeholder above.
+    let html = match &fit_page {
+        Some(fp) => html.replace("/*FIT_CSS*/", fit_page::FIT_CSS).replace(
+            "<!--FIT_SCRIPT-->",
+            &format!(
+                "<script id=\"fit-page-data\" type=\"application/json\">{}</script>\n<script>\n{}</script>",
+                fp.inline,
+                fit_page::FIT_JS
+            ),
+        ),
+        None => html
+            .replace("/*FIT_CSS*/", "")
+            .replace("<!--FIT_SCRIPT-->", ""),
+    };
     // The Details tables of the cards: the same numbers as the cards, printed by
     // the same functions, at the top of each section a card links to.
     let c = &summary_data.cards;
@@ -12712,7 +12869,7 @@ loadPredict();
         ),
         (
             "s08b",
-            cards::od_details_html(&c.orbit_determination, od_arcs),
+            cards::od_details_html(&c.orbit_determination, od_arcs, fit_page.is_some()),
         ),
         (
             "s-prop-c",
@@ -12744,6 +12901,8 @@ loadPredict();
         ),
     );
     let html = html.replace("<!--CITE_BLOCK-->", &cite_block);
+    // Last: no hover of the page carries a tool's own message.
+    let html = fit_page::plain_titles(&html);
 
     std::fs::write(output, html).map_err(|e| format!("Failed to write report: {e}"))
 }
@@ -12858,6 +13017,17 @@ fn predict_path_for(output: &Path) -> std::path::PathBuf {
         .map(|s| s.to_os_string())
         .unwrap_or_default();
     name.push(".predict.json");
+    output.with_file_name(name)
+}
+
+/// The sidecar of the fit scores' residuals for a report output: the output with its extension
+/// replaced by `.fits.json` (`validation_report.html` -> `validation_report.fits.json`).
+pub fn fits_path_for(output: &Path) -> std::path::PathBuf {
+    let mut name = output
+        .file_stem()
+        .map(|s| s.to_os_string())
+        .unwrap_or_default();
+    name.push(".fits.json");
     output.with_file_name(name)
 }
 
@@ -13373,6 +13543,7 @@ mod tests {
                 ..Default::default()
             },
             &[],
+            None,
         )
         .unwrap();
         let page = std::fs::read_to_string(&html).unwrap();
@@ -13461,6 +13632,7 @@ mod tests {
                 ..Default::default()
             },
             &[],
+            None,
         )
         .unwrap();
         generate_report(&rows, &[], &html_b, Some(&sum_b), None, &[], &[], None).unwrap();
@@ -17953,6 +18125,77 @@ mod tests {
         );
     }
 
+    /// Mutation: drop the adam-core branch of `fitter_convergence_cell` and a fit that ran and
+    /// failed reads as one adam-core never tried.
+    #[test]
+    fn an_adam_core_fit_that_found_no_orbit_is_a_failed_fit_and_a_self_perturber_is_not() {
+        let cell = |why: &str| {
+            let mut r = conv_od_row("2008 TC3", "core", test_types::ORBIT_DETERMINATION);
+            r.tool_unsupported = Some([("adam-core-rust".to_string(), why.to_string())].into());
+            fitter_convergence_cell("adam-core-rust", "adam-core", Some(&r))
+        };
+        for why in [
+            "no orbit [iod/no_solution]: no finite Gauss candidate from 32 triplets",
+            "run_od refused: propagation: expected covariance unavailable",
+            "timed out after 15 min",
+        ] {
+            assert!(
+                matches!(cell(why), ConvergenceCell::NotConverged { .. }),
+                "{why}"
+            );
+        }
+        assert!(matches!(
+            cell("self-perturber: it cannot leave the object out of its own forces"),
+            ConvergenceCell::Unsupported { .. }
+        ));
+    }
+
+    /// No hover of the whole page prints a tool's own message: an exception, a traceback, an exit
+    /// status or a home path, in any table or grid. The rows carry such messages for four tools.
+    /// Mutation: drop `plain_titles` from the end of `generate_report_corrected` and this fails.
+    #[test]
+    fn no_hover_of_the_whole_page_carries_a_tools_own_message() {
+        let mut rows = vec![synthetic_rust_prop_row("Apophis", 0.0)];
+        for name in ["Hygiea", "Vesta", "Eros", "Ceres"] {
+            let mut r = synthetic_core_od_row(name);
+            r.od_converged = Some(true);
+            rows.push(r);
+        }
+        rows[1].orbfit_error = Some(
+            "orbitfit exit 1: ValueError: Observatory code 'W84' is not in the station list".into(),
+        );
+        rows[2].grss_error = Some("fit failed: LinAlgError: SVD did not converge".into());
+        rows[2].grss_error_kind = Some("fit_failed".into());
+        rows[3].kete_od_error = Some("fit failed: KeyError: 'O59'".into());
+        rows[4].layup_error = Some(
+            "Traceback (most recent call last):\n  File \"/Users/x/layup.py\", line 3\nValueError: bad".into(),
+        );
+        rows[3].findorb_error = Some("stdout tail: Name (Ctrl-D to quit)? stderr: no".into());
+        rows[1].layup_flag = Some(3);
+        rows[1].layup_flag_name = Some("FLAG_NO_ROOT_CONVERGED".into());
+        rows[1].layup_converged = Some(false);
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("report.html");
+        generate_report(&rows, &[], &out, None, None, &[], &[], None).unwrap();
+        let html = std::fs::read_to_string(&out).unwrap();
+        let mut titles = 0;
+        for piece in html.split(" title=\"").skip(1) {
+            let t = &piece[..piece.find('"').unwrap()];
+            titles += 1;
+            for bad in ["Error:", "Traceback", "/Users", "stdout", "stderr", "Ctrl-"] {
+                assert!(!t.contains(bad), "{bad} in a hover: {t}");
+            }
+            for lead in ["exit ", "flag "] {
+                assert!(
+                    !t.match_indices(lead)
+                        .any(|(i, _)| t[i + 5..].starts_with(|c: char| c.is_ascii_digit())),
+                    "{lead}status in a hover: {t}"
+                );
+            }
+        }
+        assert!(titles > 100, "the page has hovers to check: {titles}");
+    }
+
     /// OrbFit's arc with no start (the runner's `no_start` kind) is not attempted, with its
     /// reason; any other OrbFit error is a fit that ran and did not converge. Mutation: dropping
     /// the kind check makes the first assert fail.
@@ -19901,10 +20144,10 @@ mod tests {
 
     #[test]
     fn s7_rail_is_generated_for_every_part() {
-        let rail = build_rail_html(&[("assist", "ASSIST")], true, true);
+        let rail = build_rail_html(&[("assist", "ASSIST")], true, true, false, None);
         assert!(rail.contains("href=\"#run-assist\">ASSIST</a>"));
         // A section the run holds nothing for is not drawn, so the rail does not name it.
-        let bare = build_rail_html(&[], false, false);
+        let bare = build_rail_html(&[], false, false, false, None);
         for (sec, present) in [("s05", &rail), ("s15", &rail)] {
             assert!(present.contains(&format!("data-target=\"{sec}\"")));
             assert!(!bare.contains(&format!("data-target=\"{sec}\"")));
