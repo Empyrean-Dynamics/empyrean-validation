@@ -7,7 +7,7 @@ Covers scripts/schedule.py (pack-external, validate-external),
 scripts/channel-chunks.py (external-objects, concat-external), the runner flags
 the object legs use (run_jorbit.py --only, run_orbfit.py --only /
 --defer-all-failed, run_kete.py --only), `make run-kete EXT_LEG=` and
-`make run-adam-core EXT_LEG=` / `make run-adam-core-rust EXT_LEG=`."""
+`make run-adam-core-rust EXT_LEG=`."""
 
 import importlib.util
 import json
@@ -223,17 +223,14 @@ def test_external_objects_names_a_legs_objects_and_refuses_a_stale_plan(cc, sc, 
 
 
 def jorbit_like(objects):
-    """What run_jorbit.py writes over `objects` of the plan: its replayed rows in
-    plan order (OD rows ride along unreplayed), then one summary row per object
-    for its ground-site ephemeris, which is not a plan row (no dt_days)."""
-    rows = []
-    for r in plan():
-        if r["object"] not in objects or r.get("observer") == "W84":
-            continue
-        rows.append(dict(r, channel="jorbit", jorbit_vs_horizons_km=0.001 * float(r["dt_days"]) + ord(r["object"])))
-    for o in [o for o in OBJECTS if o in objects]:
-        rows.append({"object": o, "test_type": "ephemeris", "propagation_uncertainty": "none_detection_on", "channel": "jorbit", "jorbit_not_attempted": "ground sites", "jorbit_not_attempted_rows": 1})
-    return rows
+    """What run_jorbit.py writes over `objects` of the plan: its replayed rows in plan order
+    (OD rows ride along unreplayed). Every site is a plan row now, so none is dropped and no
+    per-object summary row follows."""
+    return [
+        dict(r, channel="jorbit", jorbit_vs_horizons_km=0.001 * float(r["dt_days"]) + ord(r["object"]))
+        for r in plan()
+        if r["object"] in objects
+    ]
 
 
 def stage_legs(world, s, tool, writer):
@@ -342,16 +339,22 @@ def test_a_refused_decoupled_row_is_discarded_from_an_external_too(cc, sc, world
 # ── the runner flags the object legs use ────────────────────────────────────
 
 
+def empty_sidecar(world):
+    p = world["dir"] / "tool_inputs.json"
+    p.write_text("[]")
+    return p
+
+
 def test_jorbit_refuses_an_only_naming_an_object_outside_the_plan(world):
     r = subprocess.run(
-        [sys.executable, str(ROOT / "runners/jorbit/run_jorbit.py"), "--input", str(world["pp"]), "--only", "A,Nope", "--output", str(world["dir"] / "x.json")],
+        [sys.executable, str(ROOT / "runners/jorbit/run_jorbit.py"), "--input", str(world["pp"]), "--tool-inputs", str(empty_sidecar(world)), "--only", "A,Nope", "--output", str(world["dir"] / "x.json")],
         capture_output=True,
         text=True,
         check=False,
     )
     assert r.returncode == 2 and "['Nope']" in r.stderr
     r = subprocess.run(
-        [sys.executable, str(ROOT / "runners/jorbit/run_jorbit.py"), "--input", str(world["pp"]), "--only", " , ", "--output", str(world["dir"] / "x.json")],
+        [sys.executable, str(ROOT / "runners/jorbit/run_jorbit.py"), "--input", str(world["pp"]), "--tool-inputs", str(empty_sidecar(world)), "--only", " , ", "--output", str(world["dir"] / "x.json")],
         capture_output=True,
         text=True,
         check=False,
@@ -373,19 +376,12 @@ def run_orbfit(orbfit, monkeypatch, world, *flags, fail=True):
             d.update(orbfit_rms_arcsec=0.5, orbfit_n_obs_used=10, orbfit_n_obs_rejected=0, orbfit_is_nongrav=False)
         return d
 
-    class FakeSun:  # the runner seeds from the registered DE440 Sun; no SPK needed here
-        def __init__(self, path):
-            self.path = path
-
-        def sha256(self):
-            return "0" * 64
-
     monkeypatch.setattr(orbfit, "process_od_row", fake)
     monkeypatch.setattr(orbfit, "orbfit_source_version", lambda image: "orbfit test")
-    monkeypatch.setattr(orbfit, "SunEphemeris", FakeSun)
     out = world["dir"] / "orbfit.json"
+    (world["dir"] / "tool_inputs.json").write_text("[]")
     monkeypatch.setattr(sys, "argv", ["run_orbfit.py", "--plan", str(world["pp"]), "--output", str(out), "--psv-dir", str(world["dir"]),
-                                      "--de440", str(world["dir"] / "de440.bsp"), *flags])
+                                      "--tool-inputs", str(world["dir"] / "tool_inputs.json"), *flags])
     return orbfit.main(), out
 
 
@@ -431,13 +427,15 @@ def test_make_run_kete_replays_only_its_legs_objects(sc, world, leg):
     results = world["dir"] / "results"
     results.mkdir()
     (results / "validation_plan.json").write_text(world["pp"].read_text())
+    # kete is told the NAMES JPL estimated: the prebuilt plan carries the sidecar beside it.
+    (results / "validation_tool_inputs.json").write_text("[]")
     s["plan_sha256"] = sc.file_sha256(results / "validation_plan.json")
     sp.write_text(json.dumps(s))
     stub = world["dir"] / "kete-python"
     stub.write_text(ARGV_STUB.format(py=sys.executable))
     stub.chmod(0o755)
     r = subprocess.run(
-        ["make", "-o", "fixtures", "run-kete", "PLAN_PREBUILT=1", f"EXT_LEG={leg}", f"RESULTS_DIR={results}",
+        ["make", "-o", "fixtures", "-o", "od-fixtures", "run-kete", "PLAN_PREBUILT=1", f"EXT_LEG={leg}", f"RESULTS_DIR={results}",
          f"EXTERNAL_SCHEDULE={sp}", f"KETE_PY={stub}"],
         cwd=ROOT,
         capture_output=True,
@@ -455,11 +453,10 @@ def test_make_run_kete_replays_only_its_legs_objects(sc, world, leg):
 
 @pytest.mark.skipif(shutil.which("make") is None, reason="make unavailable")
 @pytest.mark.parametrize("leg", ["01", "02", ""])
-@pytest.mark.parametrize("tool,runner_var", [("adam-core", "ADAM_CORE_PY"), ("adam-core-rust", "ADAM_CORE_RUST_BIN")])
+@pytest.mark.parametrize("tool,runner_var", [("adam-core-rust", "ADAM_CORE_RUST_BIN")])
 def test_make_run_adam_core_replays_only_its_legs_objects_under_the_cap(sc, world, leg, tool, runner_var):
-    """An object leg hands each adam-core channel its objects as --objects, and
-    both take their per-object cap from the one ADAM_CORE_TIMEOUT_MIN; with no
-    EXT_LEG the whole plan runs."""
+    """An object leg hands adam-core its objects as --objects, and it takes its
+    per-object cap from ADAM_CORE_TIMEOUT_MIN; with no EXT_LEG the whole plan runs."""
     costs = json.loads(world["cp"].read_text())
     costs["tools"][tool] = {"setup_min": 1.0, "leg_overhead_min": 0.5, "default_object_min": 3.0, "object_min": {"A": 9.0}}
     world["cp"].write_text(json.dumps(costs))
@@ -468,13 +465,15 @@ def test_make_run_adam_core_replays_only_its_legs_objects_under_the_cap(sc, worl
     results = world["dir"] / "results"
     results.mkdir()
     (results / "validation_plan.json").write_text(world["pp"].read_text())
+    # The prebuilt plan artifact carries the tool-inputs sidecar strip-plan writes beside it.
+    (results / "validation_tool_inputs.json").write_text("[]")
     s["plan_sha256"] = sc.file_sha256(results / "validation_plan.json")
     sp.write_text(json.dumps(s))
     stub = world["dir"] / f"{tool}-runner"
     stub.write_text(ARGV_STUB.format(py=sys.executable))
     stub.chmod(0o755)
     r = subprocess.run(
-        ["make", "-o", "fixtures", f"run-{tool}", "PLAN_PREBUILT=1", f"EXT_LEG={leg}", f"RESULTS_DIR={results}",
+        ["make", "-o", "fixtures", "-o", "od-fixtures", f"run-{tool}", "PLAN_PREBUILT=1", f"EXT_LEG={leg}", f"RESULTS_DIR={results}",
          f"EXTERNAL_SCHEDULE={sp}", f"{runner_var}={stub}", "ADAM_CORE_TIMEOUT_MIN=7"],
         cwd=ROOT,
         capture_output=True,
@@ -492,11 +491,11 @@ def test_make_run_adam_core_replays_only_its_legs_objects_under_the_cap(sc, worl
 
 
 def test_the_committed_table_prices_adam_core_per_object_at_most_its_cap():
-    """A fit is killed at the 30-minute cap both adam-core channels share, so no
+    """A fit is killed at the 30-minute cap adam-core runs under, so no
     object is priced above it, and every object the table names is priced (a
     capped one at the cap)."""
     tools = json.loads((ROOT / "fixtures" / "external-costs.json").read_text())["tools"]
-    for tool in ("adam-core", "adam-core-rust"):
+    for tool in ("adam-core-rust",):
         t = tools[tool]
         assert len(t["object_min"]) >= 50, tool
         assert all(0.0 <= v <= 30.0 for v in t["object_min"].values()), tool

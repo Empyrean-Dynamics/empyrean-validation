@@ -48,33 +48,34 @@ URL_RE = re.compile(
 ENGINE_JOBS = ["prep", "reference", "reference-heavy", "assemble", "assemble-final", "empyrean", "empyrean-heavy", "reduce"]
 
 
+# Named exemptions: the suite's own Horizons client (owner-approved 2026-12-15) and the MPC and
+# radar pull (owner ruling 2026-12-21: the mint pulls everything, on one date, by hand). They are
+# the only code that reaches those hosts for the snapshot. They are invoked by the manual
+# mint-inputs workflow and by nothing else (see the guard test below).
+MINT_CLIENT = "horizons_mint.py"
+MINT_CLIENTS = (MINT_CLIENT, "mpc_mint.py")
+# The local mint (`make mint-inputs`) records the four endpoints its clients read in its local
+# manifest's provenance, as the workflow's assemble job does; it makes no request itself.
+LOCAL_MINT_SCRIPT = "mint_local.sh"
+MINT_CLIENT_REASON = "the suite's own mint clients; run only by mint-inputs.yml"
+
+
 def scanned_files():
     files = [p for p in WF.glob("*.yml") if p.name != "mint-inputs.yml"]
     files += sorted(ACTIONS.rglob("*.yml"))
     files.append(ROOT / "Makefile")
-    files += sorted(p for p in (ROOT / "scripts").glob("*") if p.suffix in (".py", ".sh"))
+    files += sorted(
+        p for p in (ROOT / "scripts").glob("*") if p.suffix in (".py", ".sh") and p.name not in (*MINT_CLIENTS, LOCAL_MINT_SCRIPT)
+    )
     files += sorted((ROOT / "runners").glob("*/setup.sh"))
     files += sorted((ROOT / "runners").glob("*/stage_data.py"))
     files += sorted((ROOT / "runners").glob("*/*_offline.py"))
     return files
 
 
-def makefile_mint_recipe_lines(text):
-    """Line numbers of the `mint-inputs` recipe: the local twin of the manual
-    mint workflow, run by hand and never by a validation job."""
-    lines = text.splitlines()
-    start = next(i for i, ln in enumerate(lines) if ln.startswith("mint-inputs:"))
-    out = set()
-    for i in range(start + 1, len(lines)):
-        if not lines[i].startswith("\t"):
-            break
-        out.add(i)
-    return out
-
-
 def upstream_urls(path):
     text = path.read_text()
-    exempt = makefile_mint_recipe_lines(text) if path.name == "Makefile" else set()
+    exempt: set[int] = set()  # no Makefile recipe is exempt: there is no local mint
     hits = []
     for i, ln in enumerate(text.splitlines()):
         if ln.lstrip().startswith("#") or i in exempt:
@@ -144,7 +145,7 @@ def test_the_allowlist_only_shrinks_and_the_workflow_agrees():
     assert sorted(json.loads(m.group(1))) == sorted(ALLOWLIST), "the workflow's allowlist and this file's disagree"
 
 
-def test_every_engine_job_seals_all_six_hosts_before_any_setup():
+def test_every_engine_job_seals_all_seven_hosts_before_any_setup():
     all_jobs = jobs(VALIDATION)
     for name in ENGINE_JOBS:
         st = steps(all_jobs[name])
@@ -154,7 +155,7 @@ def test_every_engine_job_seals_all_six_hosts_before_any_setup():
             cmds = [ln.strip() for ln in run.splitlines() if ln.strip() and ln.strip() != "|" and not ln.strip().startswith("#")]
             assert cmds and all(c.startswith("echo ") for c in cmds), f"{name}: only logging may precede the checkout and the seal"
         assert is_seal(st[i + 1]), f"{name}: the step after the checkout must be the seal"
-        assert re.search(r"run: \./scripts/seal-upstream\.sh\s*$", st[i + 1], re.MULTILINE), f"{name}: an engine job seals all six hosts"
+        assert re.search(r"run: \./scripts/seal-upstream\.sh\s*$", st[i + 1], re.MULTILINE), f"{name}: an engine job seals all seven hosts"
         assert sum(is_seal(s) for s in st) == 1, f"{name}: one seal, before setup"
 
 
@@ -164,7 +165,7 @@ def test_external_legs_seal_before_setup_unless_allowlisted():
     early, late = st[1], [s for s in st if is_seal(s)]
     assert is_seal(early), "an external leg seals right after its checkout"
     assert "if: ${{ !contains(fromJSON(env.UPSTREAM_FETCH_ALLOWLIST), matrix.tool) }}" in early
-    assert re.search(r"run: \./scripts/seal-upstream\.sh\s*$", early, re.MULTILINE), "the early seal covers all six hosts"
+    assert re.search(r"run: \./scripts/seal-upstream\.sh\s*$", early, re.MULTILINE), "the early seal covers all seven hosts"
     assert len(late) == 2
     late = late[1]
     assert "if: ${{ contains(fromJSON(env.UPSTREAM_FETCH_ALLOWLIST), matrix.tool) }}" in late
@@ -173,15 +174,24 @@ def test_external_legs_seal_before_setup_unless_allowlisted():
     i_run = next(i for i, n in enumerate(names) if n.startswith("name: Run ${{ matrix.tool }}"))
     i_late = st.index(late)
     assert i_setup < i_late < i_run, "the allowlisted tools seal after setup and before the run"
-    assert re.search(r"run: \./scripts/seal-upstream\.sh\s*$", late, re.MULTILINE), "the late seal covers all six hosts too"
+    assert re.search(r"run: \./scripts/seal-upstream\.sh\s*$", late, re.MULTILINE), "the late seal covers all seven hosts too"
     assert "--allow-naif" not in VALIDATION, "no leg leaves NAIF open"
 
 
-def test_the_seal_script_always_covers_all_six_hosts():
+def test_the_seal_script_always_covers_all_seven_hosts():
     text = SEAL.read_text()
     hosts = re.search(r"HOSTS=\(\n(.*?)\n\)", text, re.DOTALL).group(1).split()
     assert sorted(hosts) == sorted(
-        ["ssd.jpl.nasa.gov", "ssd-api.jpl.nasa.gov", "naif.jpl.nasa.gov", "data.minorplanetcenter.net", "minorplanetcenter.net", "www.minorplanetcenter.net"]
+        [
+            "ssd.jpl.nasa.gov",
+            "ssd-api.jpl.nasa.gov",
+            "naif.jpl.nasa.gov",
+            "data.minorplanetcenter.net",
+            "minorplanetcenter.net",
+            "www.minorplanetcenter.net",
+            # `import grss` asks the ESA Gaia archive for its status messages (astroquery.gaia).
+            "gea.esac.esa.int",
+        ]
     )
     assert "HOSTS+=" not in text and "--allow-naif" not in text, "the seal has no way to leave a host open"
 
@@ -265,3 +275,19 @@ def test_adam_core_rust_reads_only_its_third_party_folder_by_explicit_path():
                   "earth_latest_high_prec.bpc", "earth_assoc_itrf93.tf", "obscodes_extended.json", "sb441-n16.bsp", "bias.dat")
     }
     assert sentinels == needed, sentinels ^ needed
+
+
+def test_no_validation_job_invokes_the_horizons_mint_client():
+    """The exemption holds only while nothing but mint-inputs.yml runs the client."""
+    for client in MINT_CLIENTS:
+        assert (ROOT / "scripts" / client).is_file(), MINT_CLIENT_REASON
+        offenders = [
+            f"{p.relative_to(ROOT)}"
+            for p in [*WF.glob("*.yml"), *ACTIONS.rglob("*.yml"), ROOT / "Makefile"]
+            if p.name != "mint-inputs.yml"
+            and any(client in ln and not ln.lstrip().startswith("#") for ln in p.read_text().splitlines())
+        ]
+        assert not offenders, f"{client} is invoked outside mint-inputs.yml: {offenders}"
+        # The workflow reaches the clients through the shared steps file it sources.
+        assert client in (ROOT / "scripts" / "mint_steps.sh").read_text()
+        assert ". scripts/mint_steps.sh" in (WF / "mint-inputs.yml").read_text()

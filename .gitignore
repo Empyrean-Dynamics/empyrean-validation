@@ -69,3 +69,6 @@ results/
 # macOS Finder metadata.
 .DS_Store
 fixtures/windows.json
+
+__pycache__/
+*.pyc

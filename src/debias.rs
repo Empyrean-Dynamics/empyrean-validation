@@ -341,9 +341,14 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs ~/.empyrean/data/bias.dat (fetched by the engine)"]
+    // Reads the registered kernel set's bias.dat: `kernel-tests` only, and it fails by name if
+    // EMPYREAN_DATA_DIR is unset or lacks the file.
+    #[cfg(feature = "kernel-tests")]
     fn real_table_sanity() {
-        let dir = dirs_home().join(".empyrean/data");
+        let dir = std::path::PathBuf::from(
+            std::env::var("EMPYREAN_DATA_DIR")
+                .expect("EMPYREAN_DATA_DIR must name the registered kernel set"),
+        );
         let t = DebiasTable::load(&dir).unwrap();
         assert_eq!(t.nside, 64);
         // Probe a few sky positions / catalogs: corrections exist and are
@@ -366,9 +371,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    fn dirs_home() -> std::path::PathBuf {
-        std::path::PathBuf::from(std::env::var("HOME").unwrap())
     }
 }

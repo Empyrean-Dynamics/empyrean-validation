@@ -45,11 +45,12 @@ fi
 
 # ── Install dependencies ────────────────────────────────
 # Pinned exactly: the comparison reference must not move between runs without
-# a reviewed diff. jorbit 1.7.1 (PyPI, 2026-10-26) requires only jax>=0.4.30;
+# a reviewed diff. jorbit 1.7.3 (PyPI, 2026-11-03; 1.7.1 -> 1.7.3 changelog read: no change to nominal integration, frames,
+# time scales, units or the ephemeris path; derivative and performance fixes only) requires only jax>=0.4.30;
 # jax/jaxlib are pinned to the release this runner was verified with, because
 # jorbit's pytree shapes and JAX's numerics both shift between JAX releases.
 # Bump all three deliberately, together.
-JORBIT_VERSION="${JORBIT_VERSION:-1.7.1}"
+JORBIT_VERSION="${JORBIT_VERSION:-1.7.3}"
 JAX_VERSION="${JAX_VERSION:-0.12.0.1}"
 echo "Installing jorbit $JORBIT_VERSION + JAX $JAX_VERSION (CPU)..."
 if command -v uv &>/dev/null; then

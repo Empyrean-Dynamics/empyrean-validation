@@ -153,7 +153,7 @@ def test_ci_check_requires_the_requested_comparators_on_a_full_catalog_run_only(
     full, subset = gate.split("else", 1)
     # The flag is built from the run's EXTERNAL_TOOLS plus the SBDB reference, inside
     # the full-catalog branch, empty in the subset branch, and passed to ci-check.
-    assert 'REQUIRE="--require-comparators ${EXTERNAL_TOOLS},jpl-sbdb"' in full
+    assert 'REQUIRE="--require-comparators ${EXTERNAL_TOOLS},jpl-sbdb,fit-vs-jpl"' in full
     assert 'REQUIRE=""' in subset and "--require-comparators" not in subset
     assert "${FLOORS} ${REQUIRE}" in gate
     assert 'FLOORS="--catalog-floors"' in full

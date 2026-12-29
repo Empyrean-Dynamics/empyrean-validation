@@ -90,8 +90,7 @@ impl SigmaFill {
     }
 }
 
-/// Strip the fixed-width padding from every PSV cell, as the Python channel does
-/// before its reader (`adam_core_common.normalize_psv`). adam-core's Rust reader
+/// Strip the fixed-width padding from every PSV cell before the reader. adam-core's Rust reader
 /// trims most cells but drops the last character of `obsTime` unconditionally
 /// (expecting the `Z`), so a padded `...Z   ` would fail to parse.
 pub fn normalize_psv(text: &str) -> String {
@@ -348,8 +347,7 @@ fn finite(x: f64) -> Option<Value> {
     x.is_finite().then(|| json!(x))
 }
 
-/// The fields of one fit, named as the Python channel names them (with this
-/// runner's prefix added by the caller). A run that produced no orbit carries
+/// The fields of one fit (with this runner's prefix added by the caller). A run that produced no orbit carries
 /// adam-core's own stage, code and message.
 pub fn summarize(
     result: &OdBatchResult,
@@ -423,9 +421,10 @@ pub fn summarize(
         out.insert("state_bcart_eq".into(), json!(state));
     }
     if let Some(t) = bary.times.as_ref() {
-        let tdb = t.rescale(TimeScale::Tdb).map_err(|e| e.to_string())?;
-        if let Some(v) = finite(tdb.epochs[0].mjd()) {
-            out.insert("epoch_mjd_tdb".into(), v);
+        // The epoch as adam-core holds it, in its own scale; the harness converts it.
+        if let Some(v) = finite(t.epochs[0].mjd()) {
+            out.insert("epoch_mjd".into(), v);
+            out.insert("epoch_scale".into(), json!(t.scale.as_str().to_lowercase()));
         }
     }
     if let Some(c) = bary.covariance.as_ref() {
@@ -436,7 +435,7 @@ pub fn summarize(
         }
     }
     // A failure beside a retained best state (refinement that did not converge)
-    // is a fit that did not converge, as the Python channel reports it
+    // is a fit that did not converge
     // (`converged` false with the state's statistics), not an unsupported row;
     // adam-core's stage, code and message ride along as `failure`.
     if !result.failures().is_empty() {

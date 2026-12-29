@@ -71,8 +71,7 @@ class _Shift:
         return (1.8, -3.6) if catalog == "o" else None
 
 
-def test_observations_carry_the_psv_position_time_and_station():
-    kete = pytest.importorskip("kete")
+def test_observations_carry_the_psv_position_time_and_station(kete):
     table = _NoShift()
     ing = ades_psv.to_observations(ades_psv.parse_psv(PSV), table)
     assert ing.n_records == 3 and not ing.dropped
@@ -117,16 +116,14 @@ def test_observations_carry_the_psv_position_time_and_station():
     assert obs[0].band == "V" and math.isnan(obs[0].mag)
 
 
-def test_catalog_debias_shift_is_applied_in_arcseconds():
-    pytest.importorskip("kete")
+def test_catalog_debias_shift_is_applied_in_arcseconds(kete):
     obs = ades_psv.to_observations(ades_psv.parse_psv(PSV), _Shift()).observations
     assert obs[0].ra == pytest.approx(61.53367 - 1.8 / 3600.0, abs=1e-12)
     assert obs[0].dec == pytest.approx(16.91794 + 3.6 / 3600.0, abs=1e-12)
     assert obs[2].ra == pytest.approx(27.94205, abs=1e-12)
 
 
-def test_unusable_rows_are_counted_by_reason_not_dropped_silently():
-    pytest.importorskip("kete")
+def test_unusable_rows_are_counted_by_reason_not_dropped_silently(kete):
     text = PSV + (
         "stn|obsTime|ra|dec\n"
         "ZZZ|2020-01-01T00:00:00Z|10.0|-5.0\n"

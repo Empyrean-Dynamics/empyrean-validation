@@ -99,7 +99,6 @@ Usage (must run under the layup venv's interpreter, see ``layup/setup.sh``):
 from __future__ import annotations
 
 import argparse
-import bisect
 import importlib.util
 import json
 import math
@@ -137,92 +136,9 @@ N_STATE = 6
 # never collides with the fixtures' own (mostly-blank) provID / permID columns.
 _PRIMARY_ID = "layupID"
 
-# ── Time scales ─────────────────────────────────────────────
-# (first MJD UTC of validity, TAI − UTC seconds). Provenance: IERS Bulletin C,
-# the modern integer-offset era; no leap second has been announced since
-# 2017-01-01. Mirrors the table in `src/windows.rs` so the two channels convert
-# identically.
-LEAP_SECONDS: list[tuple[int, float]] = [
-    (41317, 10.0),  # 1972-01-01
-    (41499, 11.0),  # 1972-07-01
-    (41683, 12.0),  # 1973-01-01
-    (42048, 13.0),  # 1974-01-01
-    (42413, 14.0),  # 1975-01-01
-    (42778, 15.0),  # 1976-01-01
-    (43144, 16.0),  # 1977-01-01
-    (43509, 17.0),  # 1978-01-01
-    (43874, 18.0),  # 1979-01-01
-    (44239, 19.0),  # 1980-01-01
-    (44786, 20.0),  # 1981-07-01
-    (45151, 21.0),  # 1982-07-01
-    (45516, 22.0),  # 1983-07-01
-    (46247, 23.0),  # 1985-07-01
-    (47161, 24.0),  # 1988-01-01
-    (47892, 25.0),  # 1990-01-01
-    (48257, 26.0),  # 1991-01-01
-    (48804, 27.0),  # 1992-07-01
-    (49169, 28.0),  # 1993-07-01
-    (49534, 29.0),  # 1994-07-01
-    (50083, 30.0),  # 1996-01-01
-    (50630, 31.0),  # 1997-07-01
-    (51179, 32.0),  # 1999-01-01
-    (53736, 33.0),  # 2006-01-01
-    (54832, 34.0),  # 2009-01-01
-    (56109, 35.0),  # 2012-07-01
-    (57204, 36.0),  # 2015-07-01
-    (57754, 37.0),  # 2017-01-01
-]
-_LEAP_MJDS = [m for m, _ in LEAP_SECONDS]
-# TT − TAI, seconds (IAU definition).
-TT_MINUS_TAI_S = 32.184
-MJD_TO_JD = 2_400_000.5
-
-
-def tai_minus_utc_seconds(mjd_utc: float) -> float:
-    """TAI − UTC at an epoch, seconds, from the pinned IERS table."""
-    i = bisect.bisect_right(_LEAP_MJDS, math.floor(mjd_utc))
-    if i == 0:
-        raise ValueError(
-            f"MJD {mjd_utc:.6f} predates the 1972 integer-leap-second era; "
-            "this corpus has no such observations and the table does not cover it."
-        )
-    return LEAP_SECONDS[i - 1][1]
-
-
-def mjd_utc_to_jd_tdb(mjd_utc: float) -> float:
-    """MJD UTC → JD TDB.
-
-    TT = UTC + (TAI − UTC) + 32.184 s. TDB is taken equal to TT: the periodic
-    TDB − TT term is ≤ 1.7 ms, four orders of magnitude inside the manifest's
-    120-second cut clearance (§2.1), so the approximation cannot move an
-    observation across a window boundary or shift a prediction epoch measurably.
-    The manifest itself carries `cut_mjd_tdb == cut_mjd_tt` for the same reason.
-    """
-    return mjd_utc + (tai_minus_utc_seconds(mjd_utc) + TT_MINUS_TAI_S) / 86_400.0 + MJD_TO_JD
-
-
-def iso_utc_to_mjd(s: str) -> float:
-    """Parse an ISO-8601 UTC instant (`Z` and fractional seconds optional) to MJD UTC."""
-    s = s.strip().rstrip("Z")
-    date, _, time_part = s.partition("T")
-    if not time_part:
-        time_part = "00:00:00"
-    y, m, d = (int(v) for v in date.split("-"))
-    hh, mm, ss = time_part.split(":")
-    days = _days_from_civil(y, m, d)
-    frac = (int(hh) * 3600.0 + int(mm) * 60.0 + float(ss)) / 86_400.0
-    return float(days) + 40_587.0 + frac  # 40587 = MJD of 1970-01-01
-
-
-def _days_from_civil(y: int, m: int, d: int) -> int:
-    """Days from 1970-01-01 for a proleptic-Gregorian date (Hinnant)."""
-    y -= m <= 2
-    era = (y if y >= 0 else y - 399) // 400
-    yoe = y - era * 400
-    mp = (m + 9) % 12
-    doy = (153 * mp + 2) // 5 + d - 1
-    doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
-    return era * 146_097 + doe - 719_468
+# Times are the harness's: the manifest carries every observation's instant as a Julian date in
+# UTC, TT and TDB (`jd_utc`, `jd_tt`, `jd_tdb`) and every cut as an MJD in UTC. This runner
+# converts no time.
 
 
 # ── layup install discovery ─────────────────────────────────
@@ -634,7 +550,7 @@ def _prediction_record(
         "in_sample": bool(in_sample),
         "ra_deg": ra,
         "dec_deg": dec,
-        # `times` handed to layup are JD TDB (see mjd_utc_to_jd_tdb).
+        # `times` handed to layup are the manifest's JD TDB.
         "epoch_scale_used": "tdb",
     }
     xx = float(pred["obs_cov_xx"])
@@ -714,7 +630,7 @@ def _walk_object(
             # lines by (stn, obsTime). The manifest carries the cut in UTC and
             # in TDB; obsTime is UTC and the 120-s clearance makes the two
             # slicings equivalent, so we slice in UTC.
-            cut_mjd_utc = iso_utc_to_mjd(w["cut_utc"])
+            cut_mjd_utc = w["cut_mjd_utc"]
             keep = {
                 (o["stn"], o["obs_time"])
                 for o in observations
@@ -760,7 +676,7 @@ def _walk_object(
             entries: list[tuple[int, bool]] = [(int(t["obs_idx"]), False) for t in w["targets"]]
             entries += [(int(i), True) for i in w["in_sample"]]
             stations = [observations[i]["stn"] for i, _ in entries]
-            times = [mjd_utc_to_jd_tdb(observations[i]["mjd_utc"]) for i, _ in entries]
+            times = [observations[i]["jd_tdb"] for i, _ in entries]
 
             predict_ms: float | None = None
             if entries:

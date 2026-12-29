@@ -80,6 +80,17 @@ ADES_CATALOG_SPELLING = {
 }
 
 
+# JPL's sixteen asteroid perturbers (SB441-N16), by number, the bodies Horizons integrates with. A
+# propagation is measured against Horizons, and environ.def gives ASTEROID_PERT_LIST for exactly that
+# ("replicate results from a particular integrator"). Measured on 14 objects, median distance from
+# Horizons with the sixteen against find_orb's own proximity-culled 300: 0.42 km against 8.5 km past
+# 4000 days, 9 m against 96 m at 200 to 400 days. A fit keeps find_orb's own set.
+JPL_SIXTEEN = "1,2,3,4,7,10,15,16,31,52,65,87,88,107,511,704"
+
+# What a propagation or an ephemeris row of find_orb starts from, as the settings record it.
+PROPAGATION_START = "the catalog state (fo -v), no fit"
+
+
 def sha256_file(path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as fh:
@@ -105,11 +116,24 @@ def findorb_catalog_spelling(line: str, ast_cat_col: int) -> str:
 def home_config_dir() -> Path | None:
     """The directory find_orb falls back to for a config file the ``-x`` directory
     lacks: the first of ~/.find_orb, /software/.find_orb and /root/.find_orb that
-    holds cospar.txt (``default_config_dir_name``, miscell.cpp)."""
+    holds cospar.txt (``default_config_dir_name``, miscell.cpp).
+
+    A directory this user cannot read holds nothing find_orb could read either, so it is
+    skipped like find_orb's own fopen would fail on it. ``Path.is_file`` raises
+    ``PermissionError`` there on Python < 3.14, e.g. /root as a non-root CI user."""
     for d in (Path.home() / ".find_orb", Path("/software/.find_orb"), Path("/root/.find_orb")):
-        if (d / "cospar.txt").is_file():
+        if _readable_file(d / "cospar.txt"):
             return d
     return None
+
+
+def _readable_file(p: Path) -> bool:
+    """Whether ``p`` is a regular file this user can open: False for an absent path and for one
+    behind a directory the user may not enter, on every Python version."""
+    try:
+        return p.is_file() and os.access(p, os.R_OK)
+    except PermissionError:
+        return False
 
 
 def environ_lines(
@@ -211,10 +235,18 @@ def settings_record(data_dir: Path, *, debiasing: bool, pert_list: str = "") -> 
     reasons, the data files by hash, and the model differences from the other tools."""
     data_dir = Path(data_dir)
     rec = {
+        "timer": "the whole find_orb process, program start-up included (no library interface)",
+        # Propagation and ephemeris rows (findorb_state.py). The report reads `propagation_start`:
+        # rows without it come from an older run, in which find_orb propagated an orbit it had fitted.
+        "propagation_start": PROPAGATION_START,
+        "propagation_asteroids": f"JPL's sixteen, positions and masses from BC-405 (ASTEROID_PERT_LIST={JPL_SIXTEEN})",
+        "non_grav": "A1, A2, A3 with an inverse-square g(r) in a propagation; none in a fit",
+        "light_deflection": "off (DISABLE_LIGHT_BENDING=1)",
+        "dynamical_time": "TDB (labelled TT by find_orb, which reads DE440 at that number unconverted)",
         "integrator": "Cowell (ENCKE=0; environ.def advises leaving it at zero)",
         "asteroid_perturbers": (
-            "BC-405, 300 bodies, culled by proximity (ASTEROID_THRESH=10); "
-            "ASTEROID_PERT_LIST empty (find_orb default); the target never perturbs itself"
+            "in a fit: BC-405, 300 bodies, culled by proximity (ASTEROID_THRESH=10); "
+            "ASTEROID_PERT_LIST empty (find_orb default); a numbered target never perturbs itself"
             if not pert_list else f"fixed list {pert_list} (replicating another integrator)"
         ),
         "perturbers_mask": PERTURBERS,

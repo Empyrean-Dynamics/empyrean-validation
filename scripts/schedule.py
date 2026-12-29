@@ -3,7 +3,7 @@
 
 The channel legs (python / c / cli / core, and later the rust reference) used
 to take whole objects, so one leg held the one row that costs 42 minutes per
-run and every channel times it best of three (run 42506609035: the c and cli
+run and every channel then timed best of three (run 42506609035: the c and cli
 legs holding 2020 CD3 hit the 240-minute limit and the run could not go
 green). A leg now takes ROWS. This file decides which rows, and is a pure
 function of (plan, cost table, leg budget): the same inputs give the same
@@ -63,9 +63,10 @@ bytes, so a schedule can be reproduced, diffed and tested.
 Heavy rows (S4). A row whose single timing run costs HEAVY_MIN_S or more is
 fanned out: its timing repetitions run on that many distinct legs, one each,
 and the merge (scripts/replicas.py) checks the results identical and keeps the
-minimum time. The cost table marks such rows (`heavy.rows`; today only the
-2020 CD3 propagation at dt = -5475 d, `auto`); `--heavy-min-s` lowers the
-threshold so a cheap row fans out (the act rehearsal and the tests use it).
+minimum time. The cost table marks such rows (`heavy.rows`), and only a row a
+channel times more than once can be one: every channel times every row once, so
+it marks none today. `--heavy-min-s` lowers the threshold (the act rehearsal and
+the tests use it).
 The fan-out count is the channel's own timed repetitions for the row
 (reps()), so no replica leg runs a repetition the channel did not run before.
 A leg's repetition overrides ride in the schedule (`reps`), and the side file
@@ -123,7 +124,6 @@ LEADER_MAX_S = 10.0
 # Rows costing at least this are stored by name in the cost table; lighter rows
 # are priced at the class median of their (test_type, method).
 EXPLICIT_MIN_S = 1.0
-SAMPLING = {"sigma_point_detection_on", "monte_carlo_detection_on", "gaussian_mixture_detection_on"}
 # The rust runner reuses the legacy fit for these OD tags (no extra solve).
 RUST_OD_REUSE = {"none_detection_on", "first_order_detection_on"}
 # Measured residual per cli row (chunks 02-10 of run 42506609035), seconds.
@@ -173,18 +173,9 @@ def file_sha256(path: Path) -> str:
 
 
 def reps(channel: str, r: dict) -> int:
-    """Timed repetitions the channel runs per row (design, "The cost model")."""
-    tt, m = r["test_type"], r.get("propagation_uncertainty")
-    if tt == "propagation":
-        if channel in ("c", "cli"):
-            return 3
-        return 1 if m in SAMPLING else 3
-    if tt == "ephemeris":
-        if channel == "core":
-            return 1
-        if channel in ("python", "c", "cli"):
-            return 3
-        return 1 if m in SAMPLING else 3  # rust
+    """Timed calls the channel runs per row: one, in every channel (the one timing
+    protocol: a warm-up, then every call timed once). The replica legs below follow
+    this count, so a heavy row runs on one leg."""
     return 1
 
 
@@ -1045,7 +1036,7 @@ def heavy_leg_matrix(sched: dict) -> list[dict]:
 # ── external legs (S7) ──────────────────────────────────────────────────────
 #
 # Each external tool runs as one or more legs. A tool the external cost table
-# prices per object (jorbit, OrbFit, kete, adam-core, adam-core-rust) is cut by
+# prices per object (jorbit, OrbFit, kete, adam-core-rust) is cut by
 # object, longest object first, so no leg replays the whole catalog: jorbit died
 # of memory after 41 to 71 min on two hosted runs, OrbFit took 44 to 51, kete
 # with the sixteen SB441-N16 masses outran its 31-minute leg, and adam-core's
@@ -1062,7 +1053,7 @@ EXTERNAL_SCHEMA = 1
 # asks for (GitHub Actions usage limits, "Job execution time"). A leg's timeout
 # is capped at it, and a leg whose predicted wall reaches it is refused.
 JOB_LIMIT_MIN = 360
-EXTERNAL_TOOLS = ("assist", "findorb", "kete", "jorbit", "layup", "orbfit", "grss", "adam-core", "adam-core-rust")
+EXTERNAL_TOOLS = ("assist", "findorb", "kete", "jorbit", "layup", "orbfit", "grss", "adam-core-rust")
 # The comparator files a tool's leg writes, by stem (validation_<stem>.json).
 EXTERNAL_STEMS = {"findorb": ["findorb", "findorb_radar"], "grss": ["grss", "grss_radar"]}
 # A tool whose run exits nonzero only when every object failed: in a chunked run

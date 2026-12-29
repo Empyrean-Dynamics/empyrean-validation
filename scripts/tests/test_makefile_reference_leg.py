@@ -58,7 +58,7 @@ def run_make(tmp, extra):
     stub.write_text(STUB.format(py=sys.executable, extra=extra))
     stub.chmod(0o755)
     return subprocess.run(
-        ["make", "-o", "fixtures", "shard-reference", "LEG=01", f"RESULTS_DIR={tmp / 'results'}", f"RUST_BIN={stub}", f"EMP_VAL_BIN={shutil.which('true')}"],
+        ["make", "-o", "fixtures", "-o", "od-fixtures", "shard-reference", "LEG=01", f"RESULTS_DIR={tmp / 'results'}", f"RUST_BIN={stub}", f"EMP_VAL_BIN={shutil.which('true')}"],
         cwd=ROOT,
         capture_output=True,
         text=True,

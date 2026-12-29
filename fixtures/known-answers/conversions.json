@@ -1,0 +1,260 @@
+{
+ "object": "Bennu",
+ "tools": {
+  "oorb": {
+   "propagation": {
+    "dt_days": 365.0,
+    "ref_pos_au": [
+     -0.6360685806906179,
+     0.6539256152653169,
+     0.3724308690291566
+    ],
+    "native": {
+     "frame": "ecliptic_j2000",
+     "origin": "sun",
+     "time_scale": "tt",
+     "distance_unit": "au",
+     "epoch_mjd": 55927.00000000105,
+     "pos": [
+      -0.63282602661576,
+      0.74944124101326,
+      0.081582693123515
+     ]
+    },
+    "run3_vs_horizons_km": 4.09433584145524
+   },
+   "ephemeris": {
+    "dt_days": 365.0,
+    "observer": "500",
+    "ref_sky": [
+     3.6071416833208496,
+     -0.023883621701796493,
+     0.52115566814669
+    ],
+    "native": {
+     "frame": "icrf",
+     "angle_unit": "deg",
+     "ra": 206.6739942678,
+     "dec": -1.368431303,
+     "range": 0.5211556948,
+     "range_unit": "au"
+    },
+    "run3_separation_arcsec": 0.002339331490305643,
+    "run3_d_dec_arcsec": -0.0020880000003554613
+   }
+  },
+  "kete": {
+   "propagation": {
+    "dt_days": 365.0,
+    "ref_pos_au": [
+     -0.6360685806906179,
+     0.6539256152653169,
+     0.3724308690291566
+    ],
+    "native": {
+     "frame": "ecliptic_j2000",
+     "origin": "ssb",
+     "time_scale": "tdb",
+     "distance_unit": "au",
+     "epoch_mjd": 55927.0,
+     "pos": [
+      -0.6360686048083787,
+      0.7481095000847146,
+      0.08158196897850356
+     ]
+    },
+    "run3_vs_horizons_km": 4.154808052452097
+   },
+   "ephemeris": {
+    "dt_days": 365.0,
+    "observer": "500",
+    "ref_sky": [
+     3.6071416833208496,
+     -0.023883621701796493,
+     0.52115566814669
+    ],
+    "native": {
+     "frame": "icrf",
+     "angle_unit": "deg",
+     "ra": 206.67399455560536,
+     "dec": -1.368431381718515,
+     "range": 0.5211556952664521,
+     "range_unit": "au"
+    },
+    "run3_separation_arcsec": 0.0023714393990611118,
+    "run3_d_dec_arcsec": -0.0023713866546084465
+   }
+  },
+  "jorbit": {
+   "propagation": {
+    "dt_days": 365.0,
+    "ref_pos_au": [
+     -0.6360685806906179,
+     0.6539256152653169,
+     0.3724308690291566
+    ],
+    "native": {
+     "frame": "icrf",
+     "origin": "ssb",
+     "time_scale": "tdb",
+     "distance_unit": "au",
+     "epoch_mjd": 55927.0,
+     "pos": [
+      -0.6360686042993893,
+      0.6539256034731344,
+      0.372430862552659
+     ]
+    },
+    "run3_vs_horizons_km": 4.06503049818114
+   },
+   "ephemeris": {
+    "dt_days": 365.0,
+    "observer": "500",
+    "ref_sky": [
+     3.6071416833208496,
+     -0.023883621701796493,
+     0.52115566814669
+    ],
+    "native": {
+     "frame": "icrf",
+     "angle_unit": "rad",
+     "ra": 3.607141683206888,
+     "dec": -0.023883632923174195
+    },
+    "run3_separation_arcsec": 0.0023146945886437734,
+    "run3_d_dec_arcsec": -0.002314575297537183
+   }
+  },
+  "grss": {
+   "propagation": {
+    "dt_days": 365.0,
+    "ref_pos_au": [
+     -0.6360685806906179,
+     0.6539256152653169,
+     0.3724308690291566
+    ],
+    "native": {
+     "frame": "icrf",
+     "origin": "ssb",
+     "time_scale": "tdb",
+     "distance_unit": "au",
+     "epoch_mjd": 55927.0,
+     "pos": [
+      -0.6360686043532382,
+      0.65392560343899,
+      0.3724308625283319
+     ]
+    },
+    "run3_vs_horizons_km": 4.075113904308818
+   },
+   "ephemeris": {
+    "dt_days": 365.0,
+    "observer": "500",
+    "ref_sky": [
+     3.6071416833208496,
+     -0.023883621701796493,
+     0.52115566814669
+    ],
+    "native": {
+     "frame": "icrf",
+     "angle_unit": "arcsec",
+     "ra": 744026.3843232788,
+     "dec": -4926.354639633754,
+     "light_time_d": 0.0030099443304162144
+    },
+    "run3_separation_arcsec": 0.005617307855884562,
+    "run3_d_dec_arcsec": -0.004036833754800865
+   }
+  },
+  "adam-core-rust": {
+   "propagation": {
+    "dt_days": 365.0,
+    "ref_pos_au": [
+     -0.6360685806906179,
+     0.6539256152653169,
+     0.3724308690291566
+    ],
+    "native": {
+     "frame": "icrf",
+     "origin": "ssb",
+     "time_scale": "tdb",
+     "distance_unit": "au",
+     "epoch_mjd": 55927.0,
+     "pos": [
+      -0.6360686043288332,
+      0.6539256034549473,
+      0.37243086253676866
+     ]
+    },
+    "run3_vs_horizons_km": 4.070604937077528
+   },
+   "ephemeris": {
+    "dt_days": 365.0,
+    "observer": "500",
+    "ref_sky": [
+     3.6071416833208496,
+     -0.023883621701796493,
+     0.52115566814669
+    ],
+    "native": {
+     "frame": "icrf",
+     "angle_unit": "deg",
+     "ra": 206.6739945535996,
+     "dec": -1.3684313674106556,
+     "range": 0.521155694713406,
+     "range_unit": "au"
+    },
+    "run3_separation_arcsec": 0.002319992719014701,
+    "run3_d_dec_arcsec": -0.0023198783607172755
+   }
+  },
+  "assist": {
+   "propagation": {
+    "dt_days": 365.0,
+    "ref_pos_au": [
+     -0.6360685806906179,
+     0.6539256152653169,
+     0.3724308690291566
+    ],
+    "native": {
+     "frame": "icrf",
+     "origin": "ssb",
+     "time_scale": "tdb",
+     "distance_unit": "au",
+     "epoch_mjd": 55927.0,
+     "pos": [
+      -0.6360686043288223,
+      0.6539256034549532,
+      0.3724308625367718
+     ]
+    },
+    "run3_vs_horizons_km": 4.070603028089216
+   }
+  }
+ },
+ "orbfit_seed": {
+  "epoch_mjd_tdb": 55562.0,
+  "t_mjd_tdb": 50087.0,
+  "ic_pos_au": [
+   -1.1951358497470632,
+   -0.20726169739900782,
+   -0.1120167136684667
+  ],
+  "ic_vel_au_d": [
+   8.88146826996563e-05,
+   -0.013056287625229698,
+   -0.007377625524278554
+  ],
+  "helio_pos_au": [
+   -1.1909613510829609,
+   -0.20790637586048807,
+   -0.11231383869388636
+  ],
+  "helio_vel_au_d": [
+   8.799163324325811e-05,
+   -0.013050631542286164,
+   -0.007375164473896657
+  ],
+  "source": "runners/sunstate (the Sun from DE440 by SPK evaluation), the retired runner-side step"
+ }
+}

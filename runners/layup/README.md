@@ -19,10 +19,11 @@ layup is a useful comparison point because:
 
 ## What it exercises
 
-Optical **orbit determination** only. layup's natural domain is per-arc
-fitting from astrometry; propagation and ephemeris rows are skipped,
-matching the pattern of `run_findorb.py` / `run_orbfit.py`. ASSIST is
-the external reference for propagation; Horizons for ephemeris.
+Optical **orbit determination** only. layup can also propagate a fitted
+orbit (`layup.propagate.propagate_row`, with the covariance carried by the
+state-transition matrix) and predict sky positions (`layup.predict.predict`);
+the suite runs its fit only, so there are no layup propagation or ephemeris
+rows. That is the suite's choice, not a limit of layup.
 
 The runner fits every `fixtures/psv/*.psv` fixture through layup's
 Python API (`fit_one.py`, one process per object) and emits, per object,
@@ -124,23 +125,27 @@ first column, guaranteeing every observation groups into a single fit.
 
 layup is built to fit **many** objects per process (one input file grouped
 by primary id, fanned out over `--num-workers` in `--chunksize` blocks),
-amortizing its heavy ~3 s cold start (import jax/numba/sorcha, JIT,
-SPICE-kernel load, ASSIST init). This runner deliberately does **not** batch:
+amortizing its per-call costs (the imports, the SPICE-kernel load, and in
+every `orbitfit` call the parse of the 594 MB `bias.dat` and the start of a
+`spawn` worker process). This runner deliberately does **not** batch:
 
 - **Individual fit times** — layup's output has no per-object time column,
   so a batch yields only a wall-clock total; per-fixture subprocesses give a
-  real `layup_time_ms` per object (the project rule: batch only where
-  per-fit times stay calculable — layup can't, so it stays per-object).
+  real `layup_time_ms` per object.
 - **Crash isolation** — layup fits via `concurrent.futures` +
   `np.concatenate([f.result() …])`, so one bad object (an internal `np.sort`
   type error, a missing-obscode or satellite-`sys` ingest error) aborts the
   whole batch; separate subprocesses contain the failure to that object.
 
-The trade-off is the repeated cold start, so `layup_time_ms` is
-cold-subprocess wall clock (startup-dominated), **not** a fit-kernel
-benchmark and not comparable to empyrean's warm in-process `emp_time_ms`.
-Batching layup — recovering per-object timing, e.g. via an upstream
-per-object time column — is tracked as a follow-up.
+**What `layup_time_ms` holds.** Loading data is outside the timer. Each public
+`orbitfit` call parses `bias.dat` (about 4 s) and starts a worker process (about
+3 s), which were 95 to 99 % of the time the report gave. `fit_one.py` loads the
+bias table once before the call and runs the call with layup's pool replaced by
+an in-process loop, so the timer holds layup's own per-object fit (`_orbitfit`:
+debiasing, the observations, the initial orbit, the fit) and nothing else. No
+layup code is copied: two names in `layup.orbitfit` are rebound. The result is
+bit-identical to the public call's. The process is fresh for each object, so there
+is no warm-up.
 
 ## Setup
 

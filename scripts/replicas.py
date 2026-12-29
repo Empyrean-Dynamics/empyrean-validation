@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
 """Fold a row's timing replicas into the one row the report reads.
 
-A row whose single run costs more than ten minutes (the 2020 CD3 propagation
-at dt = -5475 d takes 42 minutes in every channel, and every channel times it
-best of three) runs its three timing repetitions on three legs, one each, so
-no leg holds a 125-minute unit. The three legs compute the same row; this
-module is the merge:
+A row whose single run costs more than ten minutes and that a channel times more
+than once runs its repetitions on as many legs, one each, so no leg holds them
+all. No channel times a row more than once today (scripts/schedule.py, reps), so
+there is one replica to fold. The legs compute the same row; this module is the
+merge:
 
   * the replicas must be IDENTICAL in every field but the volatile set (the
     timestamp and the wall-clock measurements), bit for bit, or the fold fails
     naming the row, the field and the legs. A replica that disagrees means the
     engine is not deterministic, or a leg ran different code or inputs, and
     averaging it away would publish a number nobody can reproduce;
-  * the folded row keeps the MINIMUM emp_time_ms, which is the best-of-three
-    statistic the channel reported before, measured across three runners of
-    one class instead of one;
+  * the folded row keeps the MINIMUM emp_time_ms, measured across runners
+    of one class;
   * the other volatile fields come from the first replica in leg order, so the
     result does not depend on the order legs finished.
 

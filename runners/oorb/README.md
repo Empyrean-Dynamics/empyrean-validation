@@ -6,8 +6,8 @@ CLI in a subprocess. OpenOrb is GPL-3.0 and is never linked into empyrean.
 
 ## Build
 
-`setup.sh` clones OpenOrb, checks out the pinned commit `02278424` (master of
-2026-08-20) and builds the binary with gfortran (`./configure gfortran opt`,
+`setup.sh` clones OpenOrb, checks out the pinned commit `2334c5c0` (master of
+2026-11-26) and builds the binary with gfortran (`./configure gfortran opt`,
 `make`). It builds nothing else: `make ephem`, which downloads JPL's ASCII
 ephemeris, is never run. A failed build fails the script. The commit is
 written to `install/COMMIT` and stamped on every row.
@@ -21,32 +21,35 @@ set (`--data-dir`, the Makefile's `OORB_DATA_DIR`), linked into a private
 | File | What it is |
 |---|---|
 | `de440.dat` | DE440 in OpenOrb's binary form (built by OpenOrb's own `make ephem` from JPL's ASCII DE440) |
-| `OBSCODE.dat`, `ET-UT.dat`, `TAI-UTC.dat` | observatory codes and time tables, as shipped in the OpenOrb repository at `02278424` |
+| `OBSCODE.dat`, `ET-UT.dat`, `TAI-UTC.dat` | observatory codes and time tables, as shipped in the OpenOrb repository at `2334c5c0` |
 | `asteroid_indices.txt`, `asteroid_ephemeris.txt`, `asteroid_masses.txt` | the BC430 asteroid perturbers, read when `perturber.asteroids: T` |
-| `de440.bsp` | the Sun's barycentric state for the frame conversion (`runners/sunstate`) |
 
 ## Model
 
 The shipped `oorb.conf` with its dynamical model set to n-body (it ships
-2-body) and `perturber.asteroids: T`: planets, Moon, Pluto, relativity and
-every BC430 asteroid the indices file lists (all 300), integrated with the
-shipped Bulirsch-Stoer, with as many oorb processes at once as there are CPUs
-(`--jobs`; each call costs about 2 s with the 300 perturbers). Every row runs
-that one force model. An object that is itself a BC430 perturber would perturb
-itself (measured: Eros run with the asteroids on is 1.8e8 km from Horizons at
-p50), and OpenOrb's conf switches the asteroids for every body at once, with no
-way to leave one out. So each of its rows is a named unsupported row, never
-run: it carries the reason in `oorb_unsupported` ("self-perturber: BC430
-includes the object ...") and no position, the rule the adam-core and layup
-runners follow. Which objects those are comes from the data: the fixture's
-`permID` against the active lines of the indices file. In this catalog they
-are seven, Eros, Lutetia, Nysa, Iris, Vesta, Pallas and Hygiea, and
-`oorb_settings.self_perturbers` names them. OpenOrb models no
-non-gravitational acceleration, so rows whose plan carries A1/A2/A3 say so in
-`oorb_model_note` (Apophis drifts to 1.2e5 km after its 2029 encounter).
-OpenOrb works in heliocentric coordinates: the plan's barycentric states are
-converted with the Sun's state from the folder's `de440.bsp` at the initial
-and target epochs, never from the plan. Every row carries `oorb_version` and
+2-body) and `perturber.asteroids: T`: planets, Moon, Pluto, relativity and the
+sixteen SB441-N16 asteroids, taken from the BC430 files (Baer and Chesley's own
+masses and ephemerides), integrated with the shipped Bulirsch-Stoer at step 1.0 d.
+The runner stages a private `asteroid_indices.txt` that keeps the file's line
+order (OpenOrb pairs the mass and ephemeris files by line) and comments out
+every asteroid that is not one of the sixteen. A missing one of the sixteen is
+refused by name. The file is read once per process, when `oorb_init` runs.
+
+An object that is itself one of the sixteen runs with its own line commented out,
+in a process of its own, so no other row sees the change. OpenOrb models no
+non-gravitational acceleration, so a row whose plan carries A1/A2/A3 is a named
+unsupported row, never run: `oorb_unsupported` says "force model not
+supported: A1/A2/A3: ...".
+
+OpenOrb's clock is TDB. pyoorb labels TT and TDB with one and the same number
+(`Time_class.f90:494-499`) and reads DE440 with it unconverted
+(`planetary_data.f90:572-613`, `integrators.f90:2185`). empyrean prepares the
+catalog state heliocentric, with its epochs in TDB, into the plan's tool-inputs
+sidecar (`--tool-inputs`); the runner passes pyoorb's scale code unchanged and
+labels what comes back as TDB. An ephemeris takes UTC: pyoorb turns it into TT
+and uses that number as TDB, so true UTC puts the planets up to 1.657 ms early
+(at most about 50 m, 0.07 mas at 1 au; computed from the source, not measured).
+The runner converts nothing. Every row carries `oorb_version` and
 `oorb_settings`.
 
 ## Credit

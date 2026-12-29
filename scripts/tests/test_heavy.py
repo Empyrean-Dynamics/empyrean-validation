@@ -33,6 +33,26 @@ def sc():
     return load("schedule_for_heavy", "schedule.py")
 
 
+@pytest.fixture
+def three_calls(sc, monkeypatch):
+    """Repetition counts above one, as the bindings ran them before the one timing
+    protocol. No channel repeats a row today; these tests keep the replica legs
+    working for a count above one."""
+
+    def reps(channel, r):
+        tt, sampled = r["test_type"], r.get("propagation_uncertainty") in SAMPLED
+        if channel == "rust" or tt not in ("propagation", "ephemeris"):
+            return 1
+        if channel == "core":
+            return 3 if tt == "propagation" and not sampled else 1
+        return 1 if channel == "python" and tt == "propagation" and sampled else 3
+
+    monkeypatch.setattr(sc, "reps", reps)
+
+
+SAMPLED = {"sigma_point_detection_on", "monte_carlo_detection_on", "gaussian_mixture_detection_on"}
+
+
 @pytest.fixture(scope="module")
 def cc():
     return load("channel_chunks_for_heavy", "channel-chunks.py")
@@ -127,6 +147,7 @@ def test_only_heavy_propagation_rows_decouple(sc, world):
     assert all(cands[i]["test_type"] == "propagation" for i in slow) and len(slow) == 16
 
 
+@pytest.mark.usefixtures("three_calls")
 def test_leaders_are_distinct_light_rows_of_the_object_ahead_of_the_heavy_row(sc, world):
     heavy = sc.build_heavy(world["cp"], world["tp"], CHANNELS, None)
     (h,) = heavy["rows"]
@@ -147,8 +168,8 @@ def test_the_reference_puts_the_heavy_row_on_its_own_legs_only(sc, world):
     i = heavy["rows"][0]["index"]
     assert light["decoupled"] == [i]
     assert all(i not in leg["rows"] for leg in light["legs"])
-    assert [leg["leg"] for leg in hs["legs"]] == ["h01", "h02", "h03"]
-    assert all(leg["rows"] == [i] and leg["reps"] == {str(i): 1} and leg["od_objects"] == [] for leg in hs["legs"])
+    assert [leg["leg"] for leg in hs["legs"]] == ["h01"]  # one timed call: no replicas
+    assert all(leg["rows"] == [i] and "reps" not in leg and leg["od_objects"] == [] for leg in hs["legs"])
     assert sc.validate_reference(cands, OBJECTS, light["candidates_sha256"], light, table) == []
     assert sc.validate_heavy_reference(cands, light["candidates_sha256"], hs, light) == []
     # Mutations the validators must catch.
@@ -157,7 +178,7 @@ def test_the_reference_puts_the_heavy_row_on_its_own_legs_only(sc, world):
     assert any("decoupled row" in b for b in sc.validate_reference(cands, OBJECTS, light["candidates_sha256"], bad_light, table))
     bad_heavy = json.loads(json.dumps(hs))
     bad_heavy["legs"].pop()
-    assert any("the reference times it 3 times" in b for b in sc.validate_heavy_reference(cands, light["candidates_sha256"], bad_heavy, light))
+    assert any("the reference times it 1 times" in b for b in sc.validate_heavy_reference(cands, light["candidates_sha256"], bad_heavy, light))
 
 
 def test_the_channel_schedule_leaves_the_decoupled_row_out_of_every_light_leg(sc, world):
@@ -175,6 +196,7 @@ def test_the_channel_schedule_leaves_the_decoupled_row_out_of_every_light_leg(sc
     assert any("decoupled row" in b for b in sc.validate(plan, s["plan_sha256"], s, table))
 
 
+@pytest.mark.usefixtures("three_calls")
 def test_the_heavy_channel_legs_run_one_replica_each_behind_a_leader_of_their_own(sc, world):
     _, hp, hplan = write_heavy(sc, world)
     s, plan = sc.build_heavy_channel_schedule(hplan, hp, world["tp"], CHANNELS)
@@ -248,6 +270,7 @@ def concat(cc, st, ch, *extra, out_name="merged.json"):
     return cc.main(args + list(extra) + [str(p) for p in legs])
 
 
+@pytest.mark.usefixtures("three_calls")
 def test_the_decoupled_row_lands_at_its_place_folded_and_no_leader_is_kept(cc, staged, capsys):
     for ch in ("python", "c"):
         assert concat(cc, staged, ch) == 0
@@ -260,6 +283,7 @@ def test_the_decoupled_row_lands_at_its_place_folded_and_no_leader_is_kept(cc, s
     assert "warm-up leader row(s) not kept" in out and "3 warm-up leader" in out
 
 
+@pytest.mark.usefixtures("three_calls")
 def test_replicas_that_disagree_or_a_missing_heavy_leg_fail_the_channel(cc, staged):
     f = staged["out"] / "validation_python_heavy.legh02.json"
     rows = json.loads(f.read_text())
@@ -339,10 +363,10 @@ def test_the_final_reference_folds_the_heavy_legs_and_refuses_one_missing(ar, re
     a = ar.assemble(ref["cands"], ref["light"], ref["legs"], heavy=ref["hs"])
     keys = [ar.sched.key_str(ar.sched.row_key(r)) for r in a["propeph"]]
     row = a["propeph"][keys.index(HEAVY_KEY)]
-    assert row["emp_time_ms"] == 500.0 and any("folded " + HEAVY_KEY in f for f in a["folded"])
+    assert row["emp_time_ms"] == 500.0 and not any(HEAVY_KEY in f for f in a["folded"]), "one timed call: nothing is folded"
     import shutil
 
-    shutil.rmtree(ref["legs"] / "h02")
+    shutil.rmtree(ref["legs"] / "h01")
     with pytest.raises(SystemExit):
         ar.assemble(ref["cands"], ref["light"], ref["legs"], heavy=ref["hs"])
 

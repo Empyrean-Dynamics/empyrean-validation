@@ -1,0 +1,87 @@
+name: Python tests
+
+# The suite's Python tests, which no other workflow ran: scripts/tests (the plan, schedule,
+# workflow-graph and Makefile tests) and every runner suite that needs no tool installed. The
+# tool-dependent suites run in the external legs, with the tool installed (`make test-runner`),
+# where a skip fails the leg. Every suite runs with `-rs` and its skips go through
+# scripts/check_skips.py, which fails on any skip CONTRACT.md does not name ("Named
+# skip-conditional tests"; "Where each test suite runs" there shows every suite's job).
+# Cost: about 3 minutes on one runner, in parallel with Build & Lint.
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+jobs:
+  python:
+    name: Python tests (no tool installed)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # The declared test dependencies (scripts/requirements-python-tests.txt: pytest, numpy, the
+      # pinned astropy for jorbit's input wrapper test, the mint client's pyerfa), through the one helper.
+      - name: Install the test dependencies
+        run: make ensure-test-deps PY=python3 TEST_REQ=scripts/requirements-python-tests.txt
+      # scripts/tests read the pinned inputs snapshot (the horizons mint, the fixture provenance, the
+      # optical start-scale tests): restore, then fetch and verify it exactly as rust.yml does. Public
+      # bucket, no credential.
+      - name: Read inputs snapshot id
+        id: inputs-id
+        run: python3 -c "import json; print('id=' + json.load(open('fixtures/manifest.json'))['snapshot_id'])" >> "$GITHUB_OUTPUT"
+      - name: Restore inputs snapshot
+        id: cache-inputs
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            fixtures/psv
+            fixtures/psv-radar
+            fixtures/horizons
+            fixtures/sbdb
+            fixtures/snapshot-manifest.json
+          key: inputs-${{ steps.inputs-id.outputs.id }}
+      - name: Fetch + verify the pinned inputs snapshot
+        run: make fixtures
+      - name: Save inputs snapshot
+        if: steps.cache-inputs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            fixtures/psv
+            fixtures/psv-radar
+            fixtures/horizons
+            fixtures/sbdb
+            fixtures/snapshot-manifest.json
+          key: inputs-${{ steps.inputs-id.outputs.id }}
+      - name: scripts/tests (those that need no build; the rest run in validation prep)
+        run: |
+          mkdir -p "$EMPYREAN_DATA_DIR"
+          set -o pipefail
+          python3 -m pytest -q -rs -m "not needs_build" scripts/tests | python3 scripts/check_skips.py
+        env:
+          EMPYREAN_OFFLINE: "1"
+          EMPYREAN_DATA_DIR: ${{ github.workspace }}/data
+      # CONTRACT.md rule 2: runners convert nothing and compare nothing. Fails the build on any finding.
+      - name: Runner conversion lint
+        run: python3 scripts/lint_runner_conversions.py
+      - name: Runner suites that need no installed tool
+        env:
+          EMPYREAN_OFFLINE: "1"
+          EMPYREAN_DATA_DIR: ${{ github.workspace }}/data
+        run: |
+          set -e
+          set -o pipefail
+          mkdir -p "$EMPYREAN_DATA_DIR"
+          for t in toolinputs orbfit oorb findorb sigmafill layup kete jorbit assist cli sunstate; do
+            echo "== runners/$t"
+            python3 -m pytest -q -rs "runners/$t/tests" | python3 scripts/check_skips.py
+          done

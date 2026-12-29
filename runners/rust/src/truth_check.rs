@@ -206,11 +206,14 @@ pub fn run(ctx: &Context, args: &TruthCheckArgs) -> Result<usize, String> {
                 d2_state6: m.as_ref().map(|x| x.d2_6),
                 d2_pos3: m.as_ref().map(|x| x.d2_3),
                 z_per_axis: m.as_ref().map(|x| x.z),
-                dpos_km: (delta[0].powi(2) + delta[1].powi(2) + delta[2].powi(2)).sqrt()
-                    * 149_597_870.7,
-                sigma_pos_km: cap
-                    .cov_cart_icrf_sun_6x6
-                    .map(|c| (c[0][0] + c[1][1] + c[2][2]).max(0.0).sqrt() * 149_597_870.7),
+                dpos_km: empyrean_validation::compare::au_to_km(
+                    (delta[0].powi(2) + delta[1].powi(2) + delta[2].powi(2)).sqrt(),
+                ),
+                sigma_pos_km: cap.cov_cart_icrf_sun_6x6.map(|c| {
+                    empyrean_validation::compare::au_to_km(
+                        (c[0][0] + c[1][1] + c[2][2]).max(0.0).sqrt(),
+                    )
+                }),
                 failure: match (&cap.cov_cart_icrf_sun_6x6, &m) {
                     (None, _) => Some("no fitted covariance".into()),
                     (Some(_), None) => Some("covariance not positive definite".into()),

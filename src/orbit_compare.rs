@@ -91,38 +91,113 @@ pub fn compare_orbits(
     comparisons
 }
 
+/// Compare one fitted orbit with one reference orbit, both already at the same
+/// epoch and given in Sun-centred ecliptic-J2000 Keplerian elements. The one
+/// public way into the kernel for callers that hold elements rather than
+/// [`CapturedOrbit`] records.
+pub fn compare_kep(
+    object: &str,
+    reference_source: &str,
+    epoch_mjd_tdb: f64,
+    fit: ([f64; 6], Option<[[f64; 6]; 6]>),
+    reference: ([f64; 6], Option<[[f64; 6]; 6]>),
+) -> OrbitComparison {
+    let rec = |source: &str, (state, cov): ([f64; 6], Option<[[f64; 6]; 6]>)| CapturedOrbit {
+        object: object.to_string(),
+        source: source.to_string(),
+        source_version: None,
+        epoch_mjd_tdb,
+        native_repr: "keplerian".to_string(),
+        native_frame: "ecliptic_j2000".to_string(),
+        native_origin_naif: 10,
+        native_state: state,
+        native_cov_6x6: cov,
+        state_cart_icrf_sun: [f64::NAN; 6],
+        cov_cart_icrf_sun_6x6: None,
+        state_kep_ecliptic_sun: state,
+        cov_kep_ecliptic_sun_6x6: cov,
+    };
+    compare_pair(
+        &rec("fit", fit),
+        &rec(reference_source, reference),
+        Vec::new(),
+    )
+}
+
 fn compare_pair(
     fit: &CapturedOrbit,
     reference: &CapturedOrbit,
-    mut notes: Vec<String>,
+    notes: Vec<String>,
 ) -> OrbitComparison {
-    let state_fit = fit.state_kep_ecliptic_sun;
-    let state_ref = reference.state_kep_ecliptic_sun;
-    let delta = delta_keplerian(&state_fit, &state_ref);
+    compare_core(
+        &fit.object,
+        &reference.source,
+        fit.epoch_mjd_tdb,
+        (fit.state_kep_ecliptic_sun, fit.cov_kep_ecliptic_sun_6x6),
+        (
+            reference.state_kep_ecliptic_sun,
+            reference.cov_kep_ecliptic_sun_6x6,
+        ),
+        notes,
+        "keplerian",
+        delta_keplerian,
+    )
+}
 
-    let (sigma_fit, sigma_ref) = (
-        diag_sigmas(fit.cov_kep_ecliptic_sun_6x6.as_ref()),
-        diag_sigmas(reference.cov_kep_ecliptic_sun_6x6.as_ref()),
-    );
+/// Compare one fitted orbit with one reference orbit in Cartesian ICRF about the
+/// SSB (au, au/day), both at the same epoch. EVERY field of the record, the
+/// Mahalanobis distances, the marginal, the eigen-spectra, the principal-axis angle
+/// and the delta, is in that one basis (`repr = "cartesian_icrf_ssb"`), so the
+/// report's fingerprints compare like with like.
+pub fn compare_cart(
+    object: &str,
+    reference_source: &str,
+    epoch_mjd_tdb: f64,
+    fit: ([f64; 6], Option<[[f64; 6]; 6]>),
+    reference: ([f64; 6], Option<[[f64; 6]; 6]>),
+) -> OrbitComparison {
+    compare_core(
+        object,
+        reference_source,
+        epoch_mjd_tdb,
+        fit,
+        reference,
+        Vec::new(),
+        "cartesian_icrf_ssb",
+        |f, r| std::array::from_fn(|i| f[i] - r[i]),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compare_core(
+    object: &str,
+    reference_source: &str,
+    epoch_mjd_tdb: f64,
+    fit: ([f64; 6], Option<[[f64; 6]; 6]>),
+    reference: ([f64; 6], Option<[[f64; 6]; 6]>),
+    mut notes: Vec<String>,
+    repr: &str,
+    delta_fn: fn(&[f64; 6], &[f64; 6]) -> [f64; 6],
+) -> OrbitComparison {
+    let (state_fit, cov_fit) = fit;
+    let (state_ref, cov_ref) = reference;
+    let delta = delta_fn(&state_fit, &state_ref);
+
+    let (sigma_fit, sigma_ref) = (diag_sigmas(cov_fit.as_ref()), diag_sigmas(cov_ref.as_ref()));
 
     // Three Mahalanobis flavors. Each is f64::NAN if the corresponding
     // covariance is missing or ill-conditioned.
-    let d2_fit_metric = fit
-        .cov_kep_ecliptic_sun_6x6
+    let d2_fit_metric = cov_fit
         .as_ref()
         .map(|c| mahalanobis_d2_6(c, &delta))
         .unwrap_or(None)
         .unwrap_or(f64::NAN);
-    let d2_ref_metric = reference
-        .cov_kep_ecliptic_sun_6x6
+    let d2_ref_metric = cov_ref
         .as_ref()
         .map(|c| mahalanobis_d2_6(c, &delta))
         .unwrap_or(None)
         .unwrap_or(f64::NAN);
-    let d2_combined_metric = match (
-        &fit.cov_kep_ecliptic_sun_6x6,
-        &reference.cov_kep_ecliptic_sun_6x6,
-    ) {
+    let d2_combined_metric = match (&cov_fit, &cov_ref) {
         (Some(a), Some(b)) => {
             let sum = mat6_add(a, b);
             mahalanobis_d2_6(&sum, &delta).unwrap_or(f64::NAN)
@@ -159,9 +234,15 @@ fn compare_pair(
     // pointing different directions) from the "correlation" pathology
     // (small rotation angle, scaled spectrum: same shape, different
     // size).
-    let (eig_fit, eigvecs_fit) = eigen_of_kep_cov(&fit.cov_kep_ecliptic_sun_6x6, &mut notes, "fit");
-    let (eig_ref, eigvecs_ref) =
-        eigen_of_kep_cov(&reference.cov_kep_ecliptic_sun_6x6, &mut notes, "reference");
+    // Units: the spectrum is of the UNSCALED Cartesian 6x6, whose position block is au^2 and
+    // velocity block (au/day)^2, so one spectrum mixes two units. It is labelled, not rescaled:
+    // fingerprints compare only like with like (both sides are in this one basis).
+    notes.push(
+        "eigenvalues are of the unscaled Cartesian covariance (position block au^2, velocity block (au/day)^2, mixed in one spectrum)"
+            .to_string(),
+    );
+    let (eig_fit, eigvecs_fit) = eigen_of_kep_cov(&cov_fit, &mut notes, "fit");
+    let (eig_ref, eigvecs_ref) = eigen_of_kep_cov(&cov_ref, &mut notes, "reference");
     let principal_axis_rotation_deg = match (eigvecs_fit, eigvecs_ref) {
         (Some(vs), Some(vr)) => {
             // First column of each = eigenvector of largest eigenvalue.
@@ -175,10 +256,7 @@ fn compare_pair(
     };
 
     // Covariance volume ratio. det(Σ) = (∏ L_ii)² for cholesky factor L.
-    let vol_ratio = match (
-        &fit.cov_kep_ecliptic_sun_6x6,
-        &reference.cov_kep_ecliptic_sun_6x6,
-    ) {
+    let vol_ratio = match (&cov_fit, &cov_ref) {
         (Some(a), Some(b)) => {
             let det_a = det_via_cholesky_6(a);
             let det_b = det_via_cholesky_6(b);
@@ -194,11 +272,11 @@ fn compare_pair(
     };
 
     OrbitComparison {
-        object: fit.object.clone(),
-        reference: reference.source.clone(),
-        common_epoch_mjd_tdb: fit.epoch_mjd_tdb,
+        object: object.to_string(),
+        reference: reference_source.to_string(),
+        common_epoch_mjd_tdb: epoch_mjd_tdb,
         common_epoch_source: "fit".to_string(),
-        repr: "keplerian".to_string(),
+        repr: repr.to_string(),
         state_fit,
         state_ref,
         delta,
@@ -283,7 +361,7 @@ fn diag_sigmas(cov: Option<&[[f64; 6]; 6]>) -> [f64; 6] {
     out
 }
 
-fn mat6_add(a: &[[f64; 6]; 6], b: &[[f64; 6]; 6]) -> [[f64; 6]; 6] {
+pub fn mat6_add(a: &[[f64; 6]; 6], b: &[[f64; 6]; 6]) -> [[f64; 6]; 6] {
     let mut s = [[0.0_f64; 6]; 6];
     for i in 0..6 {
         for j in 0..6 {
@@ -295,7 +373,7 @@ fn mat6_add(a: &[[f64; 6]; 6], b: &[[f64; 6]; 6]) -> [[f64; 6]; 6] {
 
 /// `d² = Δᵀ Σ⁻¹ Δ` via Cholesky: factor Σ = L Lᵀ, forward-solve
 /// `L y = Δ`, then `d² = ‖y‖²`. Returns `None` if Σ is not SPD.
-fn mahalanobis_d2_6(sigma: &[[f64; 6]; 6], delta: &[f64; 6]) -> Option<f64> {
+pub fn mahalanobis_d2_6(sigma: &[[f64; 6]; 6], delta: &[f64; 6]) -> Option<f64> {
     let l = hyperjet::linalg::mat_cholesky(sigma)?;
     let mut y = *delta;
     // Forward sub: y_i = (Δ_i − Σ_{j<i} L_ij y_j) / L_ii

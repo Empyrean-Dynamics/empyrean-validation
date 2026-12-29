@@ -48,3 +48,16 @@ History, briefly, because this directory has now lived in all four states:
    hard-fail on any snapshot miss, and the upstream seal keep the "no hidden
    fallbacks" property. Tags from eras 2–3 still fetch (or carry) their
    fixtures as they did; history was not rewritten.
+
+## What the next mint changes
+
+The snapshot pinned today carries the curated set of record (observations from 1972, no radar
+refresh). The next manual mint (`.github/workflows/mint-inputs.yml`, job `mpc`,
+`scripts/mpc_mint.py`) pulls every catalog object's whole observation history from the MPC on the
+mint's one date, with no date floor and no arc cut: the PSVs then start where the MPC's history
+does (Nysa 1864, Eros 1893, 2P 1852). Two cuts happen at plan time, identically for every tool
+(`trim-psv`, `results/od-arcs.json`): JPL's solution arc (`first_obs` to `last_obs`), and the
+observation floor `jpl_arc::OBS_FLOOR_DAY` (1960-01-01), because empyrean 0.11.0 refuses any
+observation before it and fails the whole object. The PSV carries the columns the suite's tools read;
+the MPC elements it does not carry (`subFrm`, `rmsTime`, `ref`, ...) are counted per object in the
+snapshot manifest's provenance. See `scripts/mpc_mint.py` for why.

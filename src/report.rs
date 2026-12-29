@@ -19,6 +19,10 @@ use crate::tool_registry::Field;
 /// Numerical-fidelity threshold: any metric whose absolute difference
 /// against the Rust reference exceeds this is flagged as a failure.
 /// Applied directly in whatever unit each metric is in.
+pub mod cards;
+pub mod fit_page;
+mod part2;
+mod runners;
 pub mod summary;
 
 pub const FIDELITY_THRESHOLD: f64 = 1e-10;
@@ -35,28 +39,12 @@ const VERSION_C_ABI: &str = "1100";
 /// stored in AU) to km for display.
 const AU_KM: f64 = 149_597_870.700;
 
-/// The one label every disclosure summary carries, so the affordance reads the
-/// same everywhere; the specific method and caveats live in the collapsed body.
-const DISCLOSURE_SUMMARY: &str = "Method";
-
-/// The non-grav coefficient axes, stated ONCE on the s09b "Coeff" column header's
-/// hover (the per-row cells now read only A1/A2/A3). A1/A2/A3 are the Marsden
-/// radial/transverse/normal acceleration components.
-const NG_COEFF_DEFS: &str = "A1 radial · A2 transverse · A3 normal";
-
-/// The s09b verdict rule, on the "Result" column header's hover: the per-cell
-/// marks (· pass, ✕ fail, hatched n/a) reuse the OD grid's glyph vocabulary, and
-/// each cell's own hover restates its word and rule.
-const NG_VERDICT_RULE: &str = "· pass (|z| ≤ 3σ on every coefficient) · ✕ fail · hatched where there is no non-zero JPL reference to test";
-
 /// Hatched-state reason: a tool that produced no rows in this run.
 const HATCH_NOT_IN_RUN: &str = "not in this run";
 /// Hatched-state reason: a tool or axis with no wall clock in this run.
 const HATCH_NOT_TIMED: &str = "not timed";
 /// Hatched-state reason: a (tool, reference) pair with no stored comparison.
 const HATCH_NOT_COMPARED: &str = "not compared";
-/// Hatched-state reason: a comparison whose record is missing.
-const HATCH_NO_RECORD: &str = "no record";
 /// Hatched-state reason: an orbit-determination arc a tool never ran, stated as
 /// an understatement (the three-state discipline: never charged as a failure).
 const HATCH_NOT_ATTEMPTED: &str = "not attempted";
@@ -85,7 +73,7 @@ const PART_NAME_3: &str = "Part 3 · Internals";
 /// Part 4 name, shared by rail and part head.
 const PART_NAME_4: &str = "Part 4 · Covariance realism";
 /// Appendix name, shared by rail and part head.
-const PART_NAME_APPENDIX: &str = "Appendix";
+const PART_NAME_APPENDIX: &str = "Runners";
 
 /// S5 item 1: a Part head reads as a mono eyebrow over a Syne title. The part
 /// name is `"Part N · Title"`; split it so `"Part N"` becomes the eyebrow and
@@ -101,37 +89,6 @@ fn part_head_inner(name: &str) -> String {
     }
 }
 
-/// Delta 9 item 1: Part 3's scope line, the channels the Internals part
-/// compares against core, stated once in the eyebrow role under the Part 3
-/// title, so the masthead no longer carries "Rust channel under test". It reuses
-/// the shared `.ph-facts` idiom (the Part 1 head facts): the "CHANNELS" label
-/// and the "·" separators are CSS, the channel names are the only words that
-/// count, all lowercase. `rust` is the channel under test (Parts 1–2, against
-/// JPL); `core` is the validation reference. Derived from the rows, so an absent
-/// distribution channel (here `c`) does not appear. Terse, never a sentence.
-fn part3_scope_html(results: &[ValidationResult]) -> String {
-    const CHANNELS: [&str; 4] = ["rust", "python", "cli", "c"];
-    let mut present: BTreeSet<&str> = BTreeSet::new();
-    for r in results {
-        if let Some(&ch) = CHANNELS.iter().find(|&&c| c == r.channel) {
-            present.insert(ch);
-        }
-    }
-    let mut vals = String::new();
-    for &ch in CHANNELS.iter().filter(|c| present.contains(*c)) {
-        let label = if ch == "rust" {
-            "rust (under test)"
-        } else {
-            ch
-        };
-        vals.push_str(&format!("<span class=\"phf-v\">{label}</span>"));
-    }
-    vals.push_str("<span class=\"phf-v\">core</span>");
-    format!(
-        "<div class=\"ph-facts\"><span class=\"phf\" data-k=\"channels\" title=\"every distribution channel is compared against empyrean-core; rust is the channel under test in Parts 1–2 against JPL\">{vals}</span></div>"
-    )
-}
-
 /// S6: the Part 1 head-line facts, read from the rows and stated once in the
 /// sticky Part 1 bar under the title (the eyebrow role). The per-fact label and
 /// the " · " separators are CSS, not DOM text; the terse values below are the
@@ -144,6 +101,10 @@ struct Part1Facts {
     epoch_utc: String,
     /// Distinct ephemeris observer MPC codes, first-seen order, slash-joined.
     sites: String,
+    /// Each object's own IC epoch (MJD TDB) over its propagation/ephemeris rows, in
+    /// object-name order. One entry per object; when they differ the head states
+    /// the span and lists them on demand instead of one modal epoch.
+    object_epochs: Vec<(String, f64)>,
 }
 
 /// Gather the Part 1 head facts from the rows (never hand-typed). The epoch is
@@ -178,11 +139,35 @@ fn part1_facts(results: &[ValidationResult]) -> Part1Facts {
             sites.push(o);
         }
     }
+    let mut per_object: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+    for r in results {
+        if r.test_type == "propagation" || r.test_type == "ephemeris" {
+            per_object
+                .entry(r.object.clone())
+                .or_insert(r.epoch_mjd_tdb);
+        }
+    }
     Part1Facts {
         epoch_mjd,
         epoch_utc,
         sites: sites.join("/"),
+        object_epochs: per_object.into_iter().collect(),
     }
+}
+
+/// An MJD as the head prints it: one decimal for a whole day, three otherwise.
+fn mjd_text(mjd: f64) -> String {
+    if mjd.fract() == 0.0 {
+        format!("{mjd:.1}")
+    } else {
+        format!("{mjd:.3}")
+    }
+}
+
+/// The UTC calendar date of an MJD.
+fn utc_date(mjd: f64) -> String {
+    let (y, m, d) = ymd_from_unix_days(mjd.floor() as i64 - 40587);
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// S6 item 2: the Part 1 head line, the mono eyebrow + Syne title (as every
@@ -193,31 +178,34 @@ fn part1_facts(results: &[ValidationResult]) -> Part1Facts {
 /// free-standing sentence; the fact label and separators are CSS.
 fn part1_head_html() -> String {
     // S8 item 3: the head line is the eyebrow + title ONLY. The facts render as a
-    // full-width second row of the sticky bar (part1_facts_html), so the title
+    // full-width second row of the sticky bar (part1_facts_rows), so the title
     // line and the two Compare selects share one line that never wraps.
     "<span class=\"ph-eyebrow\">Part 1</span><span class=\"ph-title\">Reference agreement</span>"
         .to_string()
 }
 
-/// S8 item 3: the Part 1 head facts as the sticky bar's full-width second row
-/// (own line under the title/Compare line). Same four facts, same eyebrow role,
-/// same words as before, only their position moved.
-fn part1_facts_html(f: &Part1Facts) -> String {
-    let mjd = if f.epoch_mjd.fract() == 0.0 {
-        format!("{:.1}", f.epoch_mjd)
+/// The run's epoch and observing sites, read off the rows, as configuration rows. Per-object catalog
+/// epochs are a span; the table under it lists them.
+fn part1_facts_rows(f: &Part1Facts) -> String {
+    let (lo, hi) = f
+        .object_epochs
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (_, e)| {
+            (lo.min(*e), hi.max(*e))
+        });
+    let epoch = if f.object_epochs.is_empty() || (hi - lo).abs() < 1e-9 {
+        format!("MJD {} TDB", mjd_text(f.epoch_mjd))
     } else {
-        format!("{:.3}", f.epoch_mjd)
+        format!("MJD {} to {} TDB", mjd_text(lo), mjd_text(hi))
+    };
+    let utc = if f.object_epochs.is_empty() || (hi - lo).abs() < 1e-9 {
+        f.epoch_utc.clone()
+    } else {
+        format!("{} to {}", utc_date(lo), utc_date(hi))
     };
     format!(
-        "<div class=\"ph-facts\">\
-<span class=\"phf\" data-k=\"epoch\" title=\"propagation / ephemeris t0; OD fits use each object's own IC epoch\"><span class=\"phf-v\">MJD {mjd} TDB</span><span class=\"phf-v\">{utc} UTC</span></span>\
-<span class=\"phf\" data-k=\"frames\" title=\"propagation: ICRF/J2000 barycentric Cartesian · ephemeris: topocentric astrometric RA/Dec · orbit determination: Sun-centred ecliptic J2000\"><span class=\"phf-v\">prop ICRF/J2000</span><span class=\"phf-v\">eph RA/Dec</span><span class=\"phf-v\">OD ecliptic J2000</span></span>\
-<span class=\"phf\" data-k=\"force\" title=\"empyrean: DE440 + 16 SB441-N16 asteroids, 1PN GR, Marsden non-grav; reference: JPL Horizons/SBDB on DE441\"><span class=\"phf-v\">empyrean DE440+16ast</span><span class=\"phf-v\">JPL DE441</span></span>\
-<span class=\"phf\" data-k=\"sites\" title=\"ephemeris observing sites (MPC codes), from the rows\"><span class=\"phf-v\">{sites}</span></span>\
-</div>",
-        mjd = mjd,
-        utc = f.epoch_utc,
-        sites = f.sites,
+        "<tr><td>epochs</td><td title=\"{utc} UTC\">{epoch}</td></tr>\n<tr><td>observing sites</td><td>{}</td></tr>",
+        f.sites
     )
 }
 
@@ -254,11 +242,40 @@ fn part1_section(
     c_cost: &str,
     fold: &str,
 ) -> String {
+    part1_section_labelled(
+        sec_id,
+        num,
+        title,
+        title_attr,
+        readout,
+        a_grid,
+        b_slot,
+        c_cost,
+        fold,
+        ["by object", "by population", "cost"],
+    )
+}
+
+/// [`part1_section`] with the three slot names given (section 1.3 names its B slot "over time"
+/// where the fit scores are on the page).
+#[allow(clippy::too_many_arguments)]
+fn part1_section_labelled(
+    sec_id: &str,
+    num: &str,
+    title: &str,
+    title_attr: &str,
+    readout: &str,
+    a_grid: &str,
+    b_slot: &str,
+    c_cost: &str,
+    fold: &str,
+    names: [&str; 3],
+) -> String {
     format!(
         "<div class=\"section\" id=\"{sec_id}\">\n  <div class=\"section-num\">{num}</div>\n  <div class=\"section-title\" id=\"{sec_id}-title\" title=\"{title_attr}\">{title}</div>\n  {readout}{a_eye}\n  {a_grid}\n  {b_eye}\n  {b_slot}\n  {c_eye}\n  {c_cost}\n  {fold}\n</div>\n",
-        a_eye = slot_eyebrow(&format!("{sec_id}-a"), "A", "by object"),
-        b_eye = slot_eyebrow(&format!("{sec_id}-b"), "B", "by population"),
-        c_eye = slot_eyebrow(&format!("{sec_id}-c"), "C", "cost"),
+        a_eye = slot_eyebrow(&format!("{sec_id}-a"), "A", names[0]),
+        b_eye = slot_eyebrow(&format!("{sec_id}-b"), "B", names[1]),
+        c_eye = slot_eyebrow(&format!("{sec_id}-c"), "C", names[2]),
     )
 }
 
@@ -266,12 +283,12 @@ fn part1_section(
 /// entry plus the three sub-entries (A · B · C) that scroll to the slot anchors
 /// `{sec}-a/-b/-c`. Shared by `part1_rail_html` and `build_rail_html` so the
 /// rail and the DOM cannot drift.
-fn rail_section_abc(sec: &str, num: &str, title: &str) -> String {
+fn rail_section_abc(sec: &str, num: &str, title: &str, b_name: &str) -> String {
     let mut h = format!("  <a data-target=\"{sec}\" href=\"#{sec}\">{num} {title}</a>\n");
     for (letter, name) in [
-        ("a", "A · by object"),
-        ("b", "B · by population"),
-        ("c", "C · cost"),
+        ("a", "A · by object".to_string()),
+        ("b", format!("B · {b_name}")),
+        ("c", "C · cost".to_string()),
     ] {
         h.push_str(&format!(
             "  <a data-target=\"{sec}-{letter}\" href=\"#{sec}-{letter}\">&nbsp;&nbsp;{name}</a>\n"
@@ -288,14 +305,20 @@ fn rail_entry(sec: &str, label: &str) -> String {
 
 /// S6 item 3: the Part 1 rail block, generated from the same (section, slot)
 /// tree the sections are built from (1.1/1.2/1.3, each A · B · C).
-fn part1_rail_html() -> String {
+fn part1_rail_html(has_fits: bool) -> String {
     let mut h = String::new();
     for (sec, num, title) in [
         ("s02", "1.1", "Propagation"),
         ("s06", "1.2", "Ephemeris"),
         ("s08b", "1.3", "Orbit determination"),
     ] {
-        h.push_str(&rail_section_abc(sec, num, title));
+        // Section 1.3's B slot is the plot over time where the fit scores are on the page.
+        let b = if has_fits && sec == "s08b" {
+            "over time"
+        } else {
+            "by population"
+        };
+        h.push_str(&rail_section_abc(sec, num, title, b));
     }
     h
 }
@@ -305,43 +328,45 @@ fn part1_rail_html() -> String {
 /// are the fixed-slot sections (A · B · C sub-entries); Parts 3–4 and the
 /// appendix are flat entries whose text matches their section title. Rail text
 /// lives in <nav class="rail"> and is uncounted by H5.
-fn build_rail_html() -> String {
+fn build_rail_html(
+    present: &[(&str, &str)],
+    has_partials: bool,
+    has_predict: bool,
+    has_fits: bool,
+    coverage_num: Option<&str>,
+) -> String {
     let mut h = String::new();
     h.push_str(&format!("  <div class=\"rail-part\">{PART_NAME_1}</div>\n"));
-    h.push_str(&part1_rail_html());
+    h.push_str(&part1_rail_html(has_fits));
     h.push_str(&format!("  <div class=\"rail-part\">{PART_NAME_2}</div>\n"));
     for (sec, num, title) in [
         ("s-prop", "2.1", "Propagation"),
         ("s-eph", "2.2", "Ephemeris"),
         ("s-od", "2.3", "Orbit determination"),
     ] {
-        h.push_str(&rail_section_abc(sec, num, title));
+        h.push_str(&rail_section_abc(sec, num, title, "by population"));
     }
     h.push_str(&format!("  <div class=\"rail-part\">{PART_NAME_3}</div>\n"));
-    for (sec, label) in [
-        ("s10", "3.1 Channel fidelity"),
-        ("s05", "3.2 Derivatives"),
-        ("s09b", "3.3 Non-grav recovery"),
-    ] {
-        h.push_str(&rail_entry(sec, label));
+    h.push_str(&rail_entry("s10", "3.1 Channel fidelity"));
+    if has_partials {
+        h.push_str(&rail_entry("s05", "3.2 Derivatives"));
     }
     h.push_str(&format!("  <div class=\"rail-part\">{PART_NAME_4}</div>\n"));
-    for (sec, label) in [
-        ("s12", "4.1 Consistency with JPL at epoch"),
-        ("s15", "4.2 Predictive power"),
-    ] {
-        h.push_str(&rail_entry(sec, label));
+    h.push_str(&rail_entry("s12", "4.1 Consistency with JPL at epoch"));
+    if has_predict {
+        h.push_str(&rail_entry("s15", "4.2 Predictive power"));
+    }
+    if let Some(n) = coverage_num {
+        h.push_str(&rail_entry(
+            "s-cov",
+            &format!("{n} Predictions outside the ellipse"),
+        ));
     }
     h.push_str(&format!(
         "  <div class=\"rail-part\">{PART_NAME_APPENDIX}</div>\n"
     ));
-    for (sec, label) in [
-        ("s01", "Run summary"),
-        ("s01b", "External tools"),
-        ("s05c", "Configurations"),
-        ("s13", "Provenance"),
-    ] {
-        h.push_str(&rail_entry(sec, label));
+    for (id, name) in present {
+        h.push_str(&rail_entry(&format!("run-{id}"), name));
     }
     h
 }
@@ -501,19 +526,6 @@ pub const SUMMARY_TEST_TYPES: [&str; 5] = [
     test_types::ORBIT_DETERMINATION_RADAR,
     test_types::NON_GRAV_RECOVERY,
 ];
-
-/// Format a duration in milliseconds.
-fn fmt_ms(ms: f64) -> String {
-    if ms < 0.001 {
-        format!("{:.1} {MICRO}s", ms * 1000.0)
-    } else if ms < 1.0 {
-        format!("{:.2} ms", ms)
-    } else if ms < 1000.0 {
-        format!("{:.1} ms", ms)
-    } else {
-        format!("{:.2} s", ms / 1000.0)
-    }
-}
 
 /// Per-channel summary row used by the channel-fidelity section.
 #[derive(Debug, Clone)]
@@ -679,6 +691,9 @@ struct TestTypeRollup {
     /// Non-OD test types leave it equal to `n_rows`, they carry no
     /// convergence concept.
     n_converged: usize,
+    /// Of `n_converged`, the core fits the runner flagged ([`core_flagged_fit`]): counted as
+    /// fits, and named by `ci-check` so a run of flagged fits never passes unseen.
+    n_flagged: usize,
     n_compared: usize,
     n_bit_identical: usize,
     /// Of this test type's compared pairs, how many were an identical refusal
@@ -705,13 +720,19 @@ struct TestTypeRollup {
     max_dr_km: f64,
 }
 
+/// The `p` quantile of `values`, interpolated linearly between the two nearest order
+/// statistics (numpy's default). Two values have their mean as median, and a p90 between them.
 fn percentile(values: &mut [f64], p: f64) -> f64 {
     if values.is_empty() {
         return f64::NAN;
     }
     values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let idx = ((values.len() - 1) as f64 * p) as usize;
-    values[idx]
+    let x = (values.len() - 1) as f64 * p;
+    let (lo, hi) = (x.floor() as usize, x.ceil() as usize);
+    if lo == hi || values[lo] == values[hi] {
+        return values[lo];
+    }
+    values[lo] + (x - lo as f64) * (values[hi] - values[lo])
 }
 
 /// Vector position difference (km) between channel row and core row.
@@ -787,6 +808,10 @@ fn od_delivery(r: &ValidationResult) -> Delivery {
     }
     // Core channel: no delivery fields, so read the convergence flag. `None`
     // means the row has no fit (propagation / ephemeris).
+    // A core row the runner flagged delivers its fit: the verdict is not a refusal.
+    if core_flagged_fit(r, core_gate()) {
+        return Delivery::Delivered;
+    }
     match r.od_converged {
         Some(true) => Delivery::Delivered,
         Some(false) => Delivery::NotDelivered,
@@ -943,6 +968,84 @@ pub fn normalize_engine(source_version: &str) -> String {
         .join(" ")
 }
 
+/// The reference core runner refs whose `validate-core` writes the engine's
+/// fit-acceptability verdict into `od_converged` (in place of convergence) and
+/// has no `orbit_determination_radar` arm. The one place the list lives; the
+/// owner's ruling of 2026-12-20 is recorded in CONTRACT.md ("Core runner refs
+/// whose `od_converged` is the acceptance verdict"). Changing the list needs
+/// the owner.
+pub const CORE_ACCEPTANCE_VERDICT_REFS: &[&str] = &["pin/v0.11.1-validate"];
+
+/// The ref the core runner is built from: Cargo.toml's
+/// `[package.metadata.empyrean-validation] reference-core-ref`, compiled in by
+/// build.rs (the workflow builds `validate-core` from the same ref).
+pub const REFERENCE_CORE_REF: &str = env!("EMPYREAN_VALIDATION_REFERENCE_CORE_REF");
+
+/// Whether the core runner built from `reference_ref` records the acceptance
+/// verdict in `od_converged` (see [`CORE_ACCEPTANCE_VERDICT_REFS`]). A ref not
+/// listed is read as written.
+fn core_runner_records_acceptance_verdict(reference_ref: &str) -> bool {
+    CORE_ACCEPTANCE_VERDICT_REFS.contains(&reference_ref)
+}
+
+/// Whether the core runner this report is built from records the acceptance verdict in
+/// `od_converged`: [`core_runner_records_acceptance_verdict`] on the compiled-in ref. The gate
+/// every reader of the core channel's convergence reads, the client-side tables included.
+fn core_gate() -> bool {
+    core_runner_records_acceptance_verdict(REFERENCE_CORE_REF)
+}
+
+/// A core row the runner flagged: its `od_converged` is the engine's acceptance verdict (false)
+/// on a core version that records the verdict there, and the row delivers a position, so the fit
+/// is complete and counts as a fit. The ONE rule behind the grid's flag, the client-side outcome
+/// table, the delivery tallies and every count of core fits.
+fn core_flagged_fit(r: &ValidationResult, core_records_verdict: bool) -> bool {
+    core_records_verdict
+        && r.channel == "core"
+        && r.od_converged == Some(false)
+        && r.emp_pos_au.is_some()
+}
+
+/// Whether a core OD row is a fit: converged, or flagged by the acceptance verdict.
+fn core_od_is_fit(r: &ValidationResult, core_records_verdict: bool) -> bool {
+    r.od_converged == Some(true) || core_flagged_fit(r, core_records_verdict)
+}
+
+/// The reason a core OD row the engine refused reads "not delivered": on a core version that
+/// records the acceptance verdict in `od_converged`, an OD row with `od_converged` false and no
+/// delivered position is a refusal (the uncertainty methods the engine declines on a fit), not a
+/// fit that failed to converge. The reason is the runner's own appended text, or says the runner
+/// recorded none. `None` for every other row. The ONE rule behind the client-side outcome table
+/// (via the dataset sidecar) and the delivery tallies ([`od_delivery`] reads the same rows as
+/// not delivered).
+fn core_not_delivered_reason(r: &ValidationResult, core_records_verdict: bool) -> Option<String> {
+    (core_records_verdict
+        && r.channel == "core"
+        && r.test_type.starts_with("orbit_determination")
+        && r.od_converged == Some(false)
+        && r.emp_pos_au.is_none())
+    .then(|| {
+        runner_appended_text(r).unwrap_or_else(|| "the core runner recorded no reason".to_string())
+    })
+}
+
+/// The text a runner appended to a row's `notes` after the object's catalog
+/// note: its outcome, if any. Every row's `notes` begins with the catalog's
+/// description of the object, which is never a reason. The catalog note is
+/// stripped as an exact prefix (it may itself contain `; `), then the `;`
+/// separator. `None` when nothing was appended.
+fn runner_appended_text(r: &ValidationResult) -> Option<String> {
+    let notes = r.notes.trim();
+    let catalog = crate::plan::catalog_note_of(&r.object).trim();
+    let rest = match notes.strip_prefix(catalog) {
+        Some(rest) if !catalog.is_empty() && (rest.is_empty() || rest.starts_with(';')) => {
+            rest.trim_start_matches(';').trim()
+        }
+        _ => notes,
+    };
+    (!rest.is_empty()).then(|| rest.to_string())
+}
+
 /// The uncertainty method a row ran under, named the way the report names it
 /// (reusing [`method_label`]): the human label for the row's
 /// `propagation_uncertainty` tag, or `—` when the row carries no method.
@@ -1066,13 +1169,18 @@ fn rollup_channels(results: &[ValidationResult]) -> Vec<ChannelRollup> {
         // converged so their rollup reads n_converged == n_rows and a
         // floor on them behaves exactly as before.
         let mut by_tt_converged: BTreeMap<String, usize> = BTreeMap::new();
+        let mut by_tt_flagged: BTreeMap<String, usize> = BTreeMap::new();
         let mut by_tt_fit_rows: BTreeMap<String, Vec<FitRow>> = BTreeMap::new();
 
         let mut channel_keys: HashSet<RowKey> = HashSet::new();
         for r in rows {
             *by_tt_rows.entry(r.test_type.clone()).or_default() += 1;
-            if r.od_converged.unwrap_or(true) {
+            let flagged = core_flagged_fit(r, core_gate());
+            if r.od_converged.unwrap_or(true) || flagged {
                 *by_tt_converged.entry(r.test_type.clone()).or_default() += 1;
+            }
+            if flagged {
+                *by_tt_flagged.entry(r.test_type.clone()).or_default() += 1;
             }
             if FLOOR_EXCEPTIONS
                 .iter()
@@ -1332,6 +1440,7 @@ fn rollup_channels(results: &[ValidationResult]) -> Vec<ChannelRollup> {
                 TestTypeRollup {
                     n_rows: by_tt_rows.get(tt).copied().unwrap_or(0),
                     n_converged: by_tt_converged.get(tt).copied().unwrap_or(0),
+                    n_flagged: by_tt_flagged.get(tt).copied().unwrap_or(0),
                     n_compared: n_compared_tt,
                     n_bit_identical,
                     n_refused_identically: by_tt_refused_identically.get(tt).copied().unwrap_or(0),
@@ -1535,6 +1644,7 @@ fn write_summary(
     rollups: &[ChannelRollup],
     results: &[ValidationResult],
     comparators: &[crate::comparators::ComparatorOutcome],
+    dropped: &crate::schema::DroppedRows,
     path: &Path,
 ) -> Result<(), String> {
     let arr: Vec<serde_json::Value> = rollups
@@ -1556,6 +1666,7 @@ fn write_summary(
                         serde_json::json!({
                             "n_rows": x.n_rows,
                             "n_converged": x.n_converged,
+                            "n_flagged": x.n_flagged,
                             "n_compared": x.n_compared,
                             "n_bit_identical": x.n_bit_identical,
                             "n_refused_identically": x.n_refused_identically,
@@ -1662,6 +1773,19 @@ fn write_summary(
         "reference_rows_by_object": reference_rows_by_object(results),
         "n_reference_declined": declined.len(),
         "reference_declined_rows": declined,
+        // Rows no tool ran because JPL Horizons has no ephemeris there: dropped from the plan by
+        // name, counted against no tool. `ci-check` names them.
+        "n_no_reference": dropped.no_reference.len(),
+        "no_reference_rows": dropped.no_reference,
+        // Rows the reference engine itself refused (empyrean's own failures, counted against
+        // empyrean's coverage and no other tool's), rows the pinned snapshot has no reference
+        // for (a gap in the inputs, which `ci-check` fails by name), and the rows an object with no
+        // published covariance does not run (by design). `ci-check` names each.
+        "n_engine_refused": dropped.engine_refused.len(),
+        "engine_refused_rows": dropped.engine_refused,
+        "n_snapshot_gaps": dropped.snapshot_gaps.len(),
+        "snapshot_gap_rows": dropped.snapshot_gaps,
+        "n_not_run_no_covariance": dropped.not_run_no_covariance,
         "comparators": comparators,
     });
     if let Some(parent) = path.parent() {
@@ -1821,8 +1945,7 @@ fn od_tool_present(key: &str, results: &[ValidationResult]) -> bool {
     results.iter().any(|r| r.unsupported_by(key).is_some())
         || results.iter().any(|r| match key {
             "findorb" => {
-                r.findorb_rms_residual.is_some()
-                    || r.findorb_n_obs_used.is_some()
+                r.findorb_attempted()
                     || r.findorb_vs_horizons_km.is_some()
                     || r.findorb_d_ra_arcsec.is_some()
                     || r.findorb_time_ms.is_some()
@@ -1853,10 +1976,23 @@ fn od_tool_present(key: &str, results: &[ValidationResult]) -> bool {
                     || r.grss_separation_arcsec.is_some()
                     || r.grss_time_ms.is_some()
             }
-            "jorbit" => r.jorbit_time_ms.is_some(),
-            "adam-core" | "adam-core-rust" => r.adam_core_fields(key).is_some_and(|f| {
+            "kete" => {
+                r.kete_od_converged.is_some()
+                    || r.kete_od_error.is_some()
+                    || r.kete_od_rms_arcsec.is_some()
+                    || r.kete_vs_horizons_km.is_some()
+                    || r.kete_separation_arcsec.is_some()
+                    || r.kete_time_ms.is_some()
+            }
+            "jorbit" => {
+                r.jorbit_vs_horizons_km.is_some()
+                    || r.jorbit_separation_arcsec.is_some()
+                    || r.jorbit_time_ms.is_some()
+            }
+            "adam-core-rust" => {
+                let f = r.adam_core_fields();
                 f.converged.is_some() || f.reduced_chi2.is_some() || f.time_ms.is_some()
-            }),
+            }
             _ => false,
         })
 }
@@ -1919,26 +2055,14 @@ impl GridAxis {
     }
 }
 
-/// Milliarcsecond formatter for the ephemeris grid (mirrors the km / ms
-/// formatters `fmt_error` / `fmt_ms`).
-fn fmt_mas(mas: f64) -> String {
-    if mas < 1e-3 {
-        format!("{:.1} nas", mas * 1e6)
-    } else if mas < 1.0 {
-        format!("{:.1} {MICRO}as", mas * 1e3)
-    } else if mas < 1e3 {
-        format!("{:.2} mas", mas)
-    } else {
-        format!("{:.2}\"", mas / 1e3)
-    }
-}
-
 /// Value formatter for a grid cell's hover / margin number.
 fn grid_fmt(axis: GridAxis, v: f64) -> String {
+    // One formatter for the cards and every Details number: three significant
+    // figures, the unit on every number, thin-space thousands.
     match axis {
-        GridAxis::PropKm => fmt_error(Some(v)),
-        GridAxis::EphMas => fmt_mas(v),
-        GridAxis::TimingMs => fmt_ms(v),
+        GridAxis::PropKm => cards::Unit::Km.fmt(v),
+        GridAxis::EphMas => cards::Unit::Mas.fmt(v),
+        GridAxis::TimingMs => cards::Unit::Ms.fmt(v),
         GridAxis::SepArcsec => fmt_arcsec(v),
     }
 }
@@ -2111,17 +2235,19 @@ struct GridMarks<'a> {
     model_gap: &'a BTreeSet<&'a str>,
     /// Impactor objects: their forward horizons do not exist (arc ends).
     impactors: &'a BTreeSet<&'a str>,
+    /// `(object, dt) -> reason` for the cells JPL Horizons has no ephemeris for (before its
+    /// boundary): run by no tool, hatched with the reason on hover. Empty on a panel that has
+    /// none.
+    no_reference: &'a HashMap<(String, i64), String>,
 }
 
-/// Median of a slice of finite values (upper median for even counts, matching
-/// the client-side quantile convention the old report used).
+/// Median of a slice of finite values, by the page's one quantile rule (`percentile`).
 fn grid_median(mut xs: Vec<f64>) -> Option<f64> {
     xs.retain(|v| v.is_finite());
     if xs.is_empty() {
         return None;
     }
-    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    Some(xs[xs.len() / 2])
+    Some(percentile(&mut xs, 0.5))
 }
 
 /// Render one cell for `tool` at `(object, dt)`. `is_gap` daggers it, `is_t0`
@@ -2154,8 +2280,7 @@ fn grid_compact(axis: GridAxis, v: f64) -> String {
                     format!("{a:.1}km")
                 }
             } else {
-                // km implied by the decade colour; keeps to ≤4 characters.
-                format!("{a:.0e}")
+                format!("{a:.0e}km")
             }
         }
         GridAxis::EphMas => {
@@ -2164,18 +2289,18 @@ fn grid_compact(axis: GridAxis, v: f64) -> String {
             } else if a < 1.0 {
                 let u = a * 1e3;
                 if u >= 10.0 {
-                    format!("{u:.0}µa")
+                    format!("{u:.0}µas")
                 } else {
-                    format!("{u:.1}µa")
+                    format!("{u:.1}µas")
                 }
             } else if a < 1e3 {
                 if a >= 10.0 {
-                    format!("{a:.0}ma")
+                    format!("{a:.0}mas")
                 } else {
-                    format!("{a:.1}ma")
+                    format!("{a:.1}mas")
                 }
             } else {
-                format!("{a:.0e}")
+                format!("{a:.0e}mas")
             }
         }
         GridAxis::TimingMs => {
@@ -2202,9 +2327,9 @@ fn grid_compact(axis: GridAxis, v: f64) -> String {
             if a < 1.0 {
                 let m = a * 1e3;
                 if m >= 10.0 {
-                    format!("{m:.0}ma")
+                    format!("{m:.0}mas")
                 } else {
-                    format!("{m:.1}ma")
+                    format!("{m:.1}mas")
                 }
             } else if a < 1e3 {
                 if a >= 10.0 {
@@ -2213,7 +2338,7 @@ fn grid_compact(axis: GridAxis, v: f64) -> String {
                     format!("{a:.1}\"")
                 }
             } else {
-                format!("{a:.0e}")
+                format!("{a:.0e}\"")
             }
         }
     }
@@ -2525,6 +2650,16 @@ fn render_grid_table(t: &GridTable, block_order: &[(&str, Vec<&str>)]) -> String
                     continue;
                 }
                 let v = t.vals.get(&(obj.to_string(), dt)).copied();
+                if v.is_none()
+                    && let Some(why) = t.marks.no_reference.get(&(obj.to_string(), dt))
+                {
+                    let t0 = if dt == 0 { " gt0" } else { "" };
+                    h.push_str(&format!(
+                        "<td class=\"gc hatch{t0}\" title=\"{}\"></td>",
+                        attr_escape(why)
+                    ));
+                    continue;
+                }
                 if let Some(x) = v
                     && x.is_finite()
                 {
@@ -2602,10 +2737,7 @@ fn render_agreement_grid(
     // state in view, so the line itself stays lean.
     let summary_for = |tool: &GridTool| -> (String, String) {
         let Some(GridStat { p50, p90, n }) = grid_stat(&tool.vals) else {
-            return (
-                "No comparable rows on this axis in this run.".to_string(),
-                String::new(),
-            );
+            return ("no rows".to_string(), String::new());
         };
         // Tie-break on (object, dt) so the "worst" pick never depends on the
         // map's iteration order, the summary line must be reproducible.
@@ -2661,43 +2793,33 @@ fn render_agreement_grid(
         h.push_str(&format!(
             "<div class=\"pair-panel\" data-tool=\"{tool_slug}\" data-ref=\"{ref_slug}\"{default_attr}{hidden_attr}>"
         ));
+        // The panel's own statistic, computed from its cells and not from the card's: what the
+        // tests hold the card and the Details table to. An empty element: nothing is printed.
+        if tool.present {
+            h.push_str(&format!(
+                "<data class=\"stat\" value=\"{}\"></data>",
+                summary_for(tool).0
+            ));
+        }
         if !tool.present {
             h.push_str(&format!(
-                "<div class=\"pair-notcompared\">{} vs {} is not compared on this axis in this run.</div></div>",
+                "<div class=\"pair-notcompared\" title=\"{} vs {}\">not compared</div></div>",
                 attr_escape(&tool.label),
                 attr_escape(&tool.ref_label)
             ));
             continue;
         }
         let (summary_line, summary_title) = summary_for(tool);
-        // Ephemeris sky-plane only (S3 item 4): the summary line carries the
-        // runaway count, the rows beyond ±100 mas on this pair that §1.2A's
-        // folded `outliers` list itemises. `buildEphScatter` fills the span for
-        // the selected pair from the same rows it lists, so the number and the
-        // list cannot disagree; the em-dash placeholder shows until it runs.
-        let rw_suffix = if id == "h2-eph" {
-            " · <span class=\"rwn\" title=\"rows beyond ±100 mas on this pair, the folded outliers list itemises them\">runaway</span>"
-        } else {
-            ""
-        };
-        h.push_str(&format!(
-            "<div class=\"grid-summary\" id=\"{table_id}-summary\" title=\"{summary_title}\">{summary_line}{rw_suffix}</div>"
-        ));
+        // A pair against JPL has its numbers in the table at the top of the section; two tools
+        // against each other have them here only.
+        if ref_slug != "jpl" {
+            h.push_str(&format!(
+                "<div class=\"grid-summary\" id=\"{table_id}-summary\" title=\"{summary_title}\">{summary_line}</div>"
+            ));
+        }
         // ASSIST omits the Marsden ΔT term some objects need, so mark the model
         // gap whenever ASSIST is on either side.
         let tool_is_assist = tool_slug == "assist" || ref_slug == "assist";
-
-        // Pair-scoped model-gap caveat: emitted only inside the panels whose
-        // pair includes ASSIST, so Section 1 never names a tool outside the
-        // selected pair. The daggered rows and the excl-model-gap footer median
-        // below carry the same information per row.
-        if tool_is_assist
-            && block_order
-                .iter()
-                .any(|(_, m)| m.iter().any(|o| marks.model_gap.contains(o)))
-        {
-            h.push_str("<div class=\"pair-caveat\">&dagger; model gap: ASSIST omits the Marsden ΔT term some objects need; those rows are marked and a second footer median excludes them.</div>");
-        }
 
         h.push_str(&render_grid_table(
             &GridTable {
@@ -2725,7 +2847,7 @@ fn render_agreement_grid(
     // Generic fallback for an illegal or empty pair (non-JPL reference, or the
     // same tool on both sides): the section body collapses to one hatched line,
     // never an empty panel.
-    h.push_str("<div class=\"pair-notcompared generic\" hidden>Not compared: this pair shares no stored comparison on this axis. Choose a tool paired with the reference.</div>");
+    h.push_str("<div class=\"pair-notcompared generic\" hidden>not compared</div>");
     h.push_str("</div>");
 
     h
@@ -2786,7 +2908,7 @@ fn worst_cell(axis: GridAxis, worst: f64) -> String {
 fn obj_label(obj: &str, marks: &GridMarks, show_gap: bool) -> String {
     let mut s = attr_escape(obj);
     if show_gap && marks.model_gap.contains(obj) {
-        s.push_str(" <span class=\"tag-gap\" title=\"model gap: ASSIST omits the Marsden delta-T term this object needs; the excl. model-gap footer median drops these rows\">&dagger;</span>");
+        s.push_str(" <span class=\"tag-gap\" title=\"model gap: ASSIST cannot hold a term of this object's JPL force model; it has no ASSIST number\">&dagger;</span>");
     }
     s
 }
@@ -2827,7 +2949,7 @@ fn grid_key_html(axis: GridAxis) -> String {
             "1–100 km",
             "100 km–1e4 (R⊕)",
             "1e4–1e6 (lunar)",
-            "&gt;1e6 (1 AU)",
+            "&gt;1e6 (1 au)",
         ],
         GridAxis::EphMas => [
             "&lt;1 µas",
@@ -2910,6 +3032,17 @@ fn grid_key_html(axis: GridAxis) -> String {
 /// values, their row order and the cost wall-clock all read the same rows.
 const EMP_SECTION1_ARM: &str = "first_order_detection_on";
 
+/// The uncertainty arm every accuracy and timing number of empyrean is read from:
+/// the no-uncertainty rows. They start from the same state at the plan's epoch as
+/// every other tool, where the first-order arm starts from JPL's own solution and
+/// covariance (that arm feeds the Uncertainty card and the sigma view only). The
+/// summary cards, the agreement grids, the readouts and the Details tables all
+/// read this one arm, so they cannot disagree.
+const EMP_ACCURACY_ARM: &str = "none_detection_on";
+
+/// How the Details timing matrix names the detection-off arm beside the production one.
+const TIMING_ARM_LABEL: &str = "detection off";
+
 /// Owner vocabulary rule (lang/design/validation-report-redesign.md, 2026-10-17):
 /// the page names a derivative order the way a user thinks of it, never the way
 /// the engine implements it. This one function owns the arm-id → method-label
@@ -2917,7 +3050,7 @@ const EMP_SECTION1_ARM: &str = "first_order_detection_on";
 /// names a derivative order routes its wording through here, so "Jet1", "Jet2",
 /// "6×6", "9×9", "STM" and "hyperdual" never reach the page as a label. Widths
 /// are spelled "(N=6)" / "(N=9)" and only where two widths sit side by side.
-/// Crate and type names stay in the Configurations appendix, where a tool's
+/// Crate and type names stay in the runner sections, where a tool's
 /// version is stated.
 fn method_label(arm: &str) -> &str {
     if arm.starts_with("second_order") {
@@ -2955,7 +3088,9 @@ fn is_emp_prop_section1_row(r: &ValidationResult) -> bool {
 fn emp_prop_agreement_vals(results: &[ValidationResult]) -> HashMap<(String, i64), f64> {
     let mut emp: HashMap<(String, i64), f64> = HashMap::new();
     for r in results {
-        if is_emp_prop_section1_row(r)
+        if r.channel == "rust"
+            && r.test_type == "propagation"
+            && r.propagation_uncertainty.as_deref() == Some(EMP_ACCURACY_ARM)
             && let Some(v) = r.emp_vs_horizons_km
         {
             emp.insert((r.object.clone(), r.dt_days as i64), v);
@@ -2972,7 +3107,7 @@ fn emp_eph_agreement_vals(results: &[ValidationResult]) -> HashMap<(String, i64)
     for r in results {
         if r.channel == "rust"
             && r.test_type == "ephemeris"
-            && r.propagation_uncertainty.as_deref() == Some(EMP_SECTION1_ARM)
+            && r.propagation_uncertainty.as_deref() == Some(EMP_ACCURACY_ARM)
             && let Some(v) = r.separation_arcsec
         {
             let e = acc
@@ -2988,12 +3123,38 @@ fn emp_eph_agreement_vals(results: &[ValidationResult]) -> HashMap<(String, i64)
         .collect()
 }
 
+/// `(object, dt) -> "no JPL reference before <date>"` for the rows of `test_type` the reference
+/// dropped: the hover of the hatched cell, never the bare "not compared".
+fn no_reference_cells(
+    rows: &[crate::schema::NoReferenceRow],
+    test_type: &str,
+) -> HashMap<(String, i64), String> {
+    rows.iter()
+        .filter(|r| r.test_type == test_type)
+        .map(|r| {
+            let date = r
+                .reason
+                .split_once(" before ")
+                .and_then(|(_, t)| t.split_whitespace().next())
+                .unwrap_or("its span's start");
+            (
+                (r.object.clone(), r.dt_days as i64),
+                format!("no JPL reference before {date}"),
+            )
+        })
+        .collect()
+}
+
 /// Build the propagation vs-JPL agreement grid (H1).
-fn build_prop_agreement_grid(results: &[ValidationResult]) -> String {
+fn build_prop_agreement_grid(
+    results: &[ValidationResult],
+    no_reference: &[crate::schema::NoReferenceRow],
+) -> String {
     render_prop_like_grid(
         "h1-prop",
         GridAxis::PropKm,
         results,
+        no_reference,
         prop_grid_tools(results),
     )
 }
@@ -3074,8 +3235,17 @@ fn prop_grid_tools(results: &[ValidationResult]) -> Vec<GridTool> {
 /// per-site separation), or empyrean vs an external (the norm of their signed
 /// dRA·cosδ / dDec offsets vs Horizons, differenced per site). ASSIST persists
 /// no sky-plane offset, so it forms no ephemeris pair.
-fn build_eph_agreement_grid(results: &[ValidationResult]) -> String {
-    render_prop_like_grid("h2-eph", GridAxis::EphMas, results, eph_grid_tools(results))
+fn build_eph_agreement_grid(
+    results: &[ValidationResult],
+    no_reference: &[crate::schema::NoReferenceRow],
+) -> String {
+    render_prop_like_grid(
+        "h2-eph",
+        GridAxis::EphMas,
+        results,
+        no_reference,
+        eph_grid_tools(results),
+    )
 }
 
 /// Every pair the ephemeris agreement grid renders (see [`prop_grid_tools`]).
@@ -3189,17 +3359,20 @@ fn render_prop_like_grid(
     id: &str,
     axis: GridAxis,
     results: &[ValidationResult],
+    no_reference: &[crate::schema::NoReferenceRow],
     tools: Vec<GridTool>,
 ) -> String {
     let (objects, dts, model_gap, impactors) = prop_like_axes(results);
-    let marks = GridMarks {
-        model_gap: &model_gap,
-        impactors: &impactors,
-    };
     let test_type = if axis == GridAxis::EphMas {
         "ephemeris"
     } else {
         "propagation"
+    };
+    let no_reference_cells = no_reference_cells(no_reference, test_type);
+    let marks = GridMarks {
+        model_gap: &model_gap,
+        impactors: &impactors,
+        no_reference: &no_reference_cells,
     };
     let unsupported = unsupported_cells(results, test_type);
     render_agreement_grid(id, axis, &objects, &dts, &tools, &marks, &unsupported)
@@ -3264,7 +3437,7 @@ fn od_sigma_bin(s: f64) -> u8 {
 /// shape carries the convergence state; the fill carries the closeness to the
 /// selected reference. `nocov_title` is the hover for the converged-but-no-fill
 /// case, which differs by tool (empyrean's sidecar simply carries no record;
-/// find_orb publishes no covariance at all).
+/// no closeness metric against JPL in this run).
 fn od_state_cell(
     converged: Option<bool>,
     sigma: Option<f64>,
@@ -3296,8 +3469,8 @@ fn od_state_cell(
         }
         Some(false) => {
             let title = match reason {
-                Some(r) => format!("did not converge: {}", attr_escape(r)),
-                None => "ran, did not converge".to_string(),
+                Some(r) => format!("no fit: {}", attr_escape(r)),
+                None => "ran, no fit".to_string(),
             };
             format!("<td class=\"oc fail\" title=\"{title}\"><span class=\"ocg\">✕</span></td>")
         }
@@ -3308,6 +3481,14 @@ fn od_state_cell(
             };
             format!("<td class=\"oc hatch\" title=\"{title}\"></td>")
         }
+    }
+}
+
+impl OdArcCell {
+    /// The cell holds a fit the tool made (it ran and recorded its observations), not a
+    /// declined or absent arc.
+    fn has_fit_row(&self) -> bool {
+        self.converged.is_some()
     }
 }
 
@@ -3327,7 +3508,7 @@ struct OdArcCell {
     /// `layup_flag_name`), for a fit that did not converge.
     flag: Option<String>,
     /// The fit fell under find_orb's observation-coverage floor
-    /// ([`findorb_under_coverage_floor`]): a placeholder orbit, not a fit.
+    /// ([`ValidationResult::findorb_under_coverage_floor`]): a placeholder orbit, not a fit.
     under_coverage_floor: bool,
 }
 
@@ -3422,12 +3603,14 @@ fn od_panel_counts(
     od_group_counts(optical, radar, &all, radar_objs)
 }
 
-/// "35 of 55 arcs fit", then "· 2 did not converge" and "· 20 not attempted"
-/// when there are any: the one count phrase every OD panel headline opens with.
+/// "35 of 55 arcs fit", then "· 2 no fit" and "· 20 not attempted" when there are any: the
+/// one count phrase every OD panel headline opens with. "no fit" is an arc the tool ran that
+/// ended with no converged fit, for whatever reason (it did not converge, crashed, raised or
+/// timed out); each cell's hover names which (owner, 2026-12-20).
 fn od_counts_text(c: OdCounts) -> String {
     let mut t = format!("{} of {} arcs fit", c.fit, c.total());
     if c.not_converged > 0 {
-        t.push_str(&format!(" · {} did not converge", c.not_converged));
+        t.push_str(&format!(" · {} no fit", c.not_converged));
     }
     if c.not_attempted > 0 {
         t.push_str(&format!(" · {} not attempted", c.not_attempted));
@@ -3435,24 +3618,51 @@ fn od_counts_text(c: OdCounts) -> String {
     t
 }
 
-/// One external tool's fit per object, read from the reference channel's rows
-/// (`rows_by_obj`: the optical rows, or the radar rows) under the tool's own
-/// convergence rule. A row the tool was handed is one it fit or failed to; an
-/// object whose attempted rows disagree is returned by name in the second
-/// element and left out of the map, never picked between.
-/// The first clause of a tool's reason: one short sentence for a hover.
-fn short_reason(reason: &str) -> String {
-    let mut t = reason
-        .split("; ")
-        .next()
-        .unwrap_or(reason)
-        .trim()
-        .to_string();
-    // A cut inside a parenthesis closes it.
-    if t.matches('(').count() > t.matches(')').count() {
-        t.push(')');
+/// The counts as numbers alone, `15/16 fit`: the words are on the line's hover.
+fn od_counts_short(c: OdCounts) -> String {
+    format!("{}/{} fit", c.fit, c.total())
+}
+
+/// [`od_counts_text`] with `note` in parentheses after the no-fit count (the arcs the note names).
+fn od_counts_text_noted(c: OdCounts, note: Option<&str>) -> String {
+    let mut t = format!("{} of {} arcs fit", c.fit, c.total());
+    if c.not_converged > 0 {
+        t.push_str(&format!(" · {} no fit", c.not_converged));
+        if let Some(n) = note {
+            t.push_str(&format!(" ({n})"));
+        }
+    }
+    if c.not_attempted > 0 {
+        t.push_str(&format!(" · {} not attempted", c.not_attempted));
     }
     t
+}
+
+/// The tally of a tool's no-fit arcs by the tool's own flag (or, with no flag, the reason it gave,
+/// whole): `18 no root, 6 build-up`, the most frequent first. `None` when no arc ended without a fit.
+fn no_fit_tally<'c>(cells: impl Iterator<Item = &'c OdArcCell>) -> Option<String> {
+    let mut by_flag: BTreeMap<&str, usize> = BTreeMap::new();
+    for c in cells.filter(|c| c.converged == Some(false)) {
+        *by_flag
+            .entry(
+                c.flag
+                    .as_deref()
+                    .or(c.reason.as_deref())
+                    .unwrap_or("no flag or error recorded"),
+            )
+            .or_default() += 1;
+    }
+    if by_flag.is_empty() {
+        return None;
+    }
+    let mut v: Vec<(&str, usize)> = by_flag.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    Some(
+        v.iter()
+            .map(|(f, n)| format!("{n} {f}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
 }
 
 /// What `external_od_arcs` read: the fits, the objects whose rows disagree, and
@@ -3463,6 +3673,11 @@ struct ExternalArcs<'a> {
     absent: HashMap<&'a str, String>,
 }
 
+/// One external tool's fit per object, read from the reference channel's rows
+/// (`rows_by_obj`: the optical rows, or the radar rows) under the tool's own
+/// convergence rule. A row the tool was handed is one it fit or failed to; an
+/// object whose attempted rows disagree is returned by name in `conflicts` and
+/// left out of the map, never picked between. A tool's reason is shown whole.
 fn external_od_arcs<'a>(
     spec: &crate::tool_registry::ToolSpec,
     rows_by_obj: &BTreeMap<&'a str, Vec<&'a ValidationResult>>,
@@ -3475,10 +3690,8 @@ fn external_od_arcs<'a>(
             .iter()
             .copied()
             .filter(|r| {
-                matches!(
-                    fitter_convergence_cell(spec.slug, spec.label, Some(r)),
-                    ConvergenceCell::Converged { .. } | ConvergenceCell::NotConverged { .. }
-                )
+                let cell = fitter_convergence_cell(spec.slug, spec.label, Some(r));
+                cell.is_fit() || matches!(cell, ConvergenceCell::NotConverged { .. })
             })
             .collect();
         if attempted.is_empty() {
@@ -3487,7 +3700,7 @@ fn external_od_arcs<'a>(
                 match fitter_convergence_cell(spec.slug, spec.label, Some(r)) {
                     ConvergenceCell::NotAttempted { reason }
                     | ConvergenceCell::Unsupported { reason } => {
-                        absent.insert(obj, short_reason(&reason));
+                        absent.insert(obj, reason.trim().to_string());
                     }
                     _ => {}
                 }
@@ -3499,11 +3712,24 @@ fn external_od_arcs<'a>(
             continue;
         };
         let (converged, reason) = match fitter_convergence_cell(spec.slug, spec.label, Some(r)) {
-            ConvergenceCell::Converged { .. } => (Some(true), None),
+            c if c.is_fit() => (Some(true), None),
             ConvergenceCell::NotConverged { reason } => {
-                (Some(false), reason.map(|t| short_reason(&t)))
+                (Some(false), reason.map(|t| t.trim().to_string()))
             }
             _ => (Some(false), None),
+        };
+        // A fit of fewer than three observations determines no orbit: its answer varies from run
+        // to run. The no-fit cell's hover says so, read off the observations the row recorded.
+        let n_obs = spec.od_nobs.and_then(|f| (f.get)(r)).map(|v| v as u32);
+        let reason = match (
+            converged,
+            n_obs.filter(|n| *n < summary::MIN_OBS_FOR_A_REPEATABLE_FIT),
+        ) {
+            (Some(false), Some(n)) => Some(match reason {
+                Some(why) => format!("{why}; {n}-observation fits vary run to run"),
+                None => format!("{n}-observation fits vary run to run"),
+            }),
+            _ => reason,
         };
         arcs.insert(
             obj,
@@ -3511,13 +3737,13 @@ fn external_od_arcs<'a>(
                 converged,
                 sigma: None,
                 has_record: false,
-                n_obs: spec.od_nobs.and_then(|f| (f.get)(r)).map(|v| v as u32),
+                n_obs,
                 chi2: spec.chi2(r),
                 reason,
                 flag: (spec.slug == "layup" && converged == Some(false))
                     .then(|| r.layup_flag_name.clone())
                     .flatten(),
-                under_coverage_floor: spec.slug == "findorb" && findorb_under_coverage_floor(r),
+                under_coverage_floor: spec.slug == "findorb" && r.findorb_under_coverage_floor(),
             },
         );
     }
@@ -3525,6 +3751,48 @@ fn external_od_arcs<'a>(
         arcs,
         conflicts,
         absent,
+    }
+}
+
+/// A diagnostic value for the hover of a no-fit arc: three significant figures,
+/// scientific notation from 1e6 up (a last iterate can be astronomically large).
+fn no_fit_value_text(x: f64) -> String {
+    if x.abs() >= 1e6 {
+        format!("{x:.2e}")
+    } else if x == 0.0 {
+        "0".to_string()
+    } else {
+        let decimals = (2 - x.abs().log10().floor() as i32).max(0) as usize;
+        format!("{x:.decimals$}")
+    }
+}
+
+/// One diagnostic cell (`χ²ᵣ` or `σ_eq`) of an arcs table. The cell shows a value only for
+/// an arc the row marks fit. A no-fit arc that still carries a value (the last iterate of a
+/// fit that did not converge) shows "—" with the value in the hover; a no-fit arc without
+/// one stays a plain "—". `fixed` is the value as a fit shows it.
+fn od_diag_cell(
+    c: &OdArcCell,
+    value: Option<f64>,
+    name: &str,
+    fixed: impl Fn(f64) -> String,
+    extra_attr: &str,
+) -> String {
+    let finite = value.filter(|v| v.is_finite());
+    match (c.converged, finite) {
+        (Some(false), Some(v)) => {
+            let why = if c.under_coverage_floor {
+                "placeholder-orbit fallback below the coverage floor"
+            } else {
+                "did not converge"
+            };
+            format!(
+                "<td class=\"od-d\" title=\"no fit: {why}; last-iterate {name} {}\">—</td>",
+                no_fit_value_text(v)
+            )
+        }
+        (_, Some(v)) => format!("<td class=\"od-d\"{extra_attr}>{}</td>", fixed(v)),
+        (_, None) => format!("<td class=\"od-d\"{extra_attr}>—</td>"),
     }
 }
 
@@ -3553,8 +3821,17 @@ fn od_panel_table(
     h.push_str("<div class=\"grid-scroll\"><table class=\"agrid odgrid\"><thead><tr>");
     h.push_str("<th class=\"gobj\">object / arc</th>");
     h.push_str(&format!(
-        "<th class=\"oc-h\"><span class=\"pop-dot\" style=\"background:{}\"></span>{}</th>",
-        panel.tool_color, panel.tool_label
+        "<th class=\"oc-h\"><span class=\"pop-dot\" style=\"background:{}\"></span>{}{}</th>",
+        panel.tool_color,
+        panel.tool_label,
+        if cards::tool_needed_help(panel.tool_slug) {
+            format!(
+                " <small class=\"vq-helptag\">{}</small>",
+                cards::NEEDED_HELP_LABEL
+            )
+        } else {
+            String::new()
+        }
     ));
     h.push_str(&format!(
         "<th class=\"od-d\">{}</th><th class=\"od-d\">{}</th><th class=\"od-d\">{}</th>",
@@ -3588,9 +3865,9 @@ fn od_panel_table(
         // Numbers only in view; "converged"/"median" and the sample size ride the
         // row hover (the column sub-header already names them).
         let fill_vis = if n_med > 0 {
-            format!("{} · σ_eq {med_val} · n {n_med}", od_counts_text(counts))
+            format!("{} · σ_eq {med_val}", od_counts_short(counts))
         } else {
-            od_counts_text(counts)
+            od_counts_short(counts)
         };
         // S8 item 2: the population header is the gpophdr/gpopname form every other
         // grid uses; the converged/median summary rides a second cell on that row.
@@ -3646,8 +3923,8 @@ fn od_panel_table(
                         Some(true) => (hover.clone(), hover.clone()),
                         Some(false) => (
                             match c.reason.as_deref() {
-                                Some(r) => format!("did not converge: {}", attr_escape(r)),
-                                None => "ran, did not converge".to_string(),
+                                Some(r) => format!("no fit: {}", attr_escape(r)),
+                                None => "ran, no fit".to_string(),
                             },
                             String::new(),
                         ),
@@ -3657,9 +3934,9 @@ fn od_panel_table(
                         "<td class=\"oc hatch\" title=\"{state_title}\"><span class=\"ocg\">{glyph}</span></td>"
                     ));
                     let nobs = c.n_obs.map(|n| n.to_string()).unwrap_or_else(|| "—".into());
-                    let chi2 = fmt_num(c.chi2);
+                    let chi2 = od_diag_cell(c, c.chi2, "χ²ᵣ", |v| fmt_num(Some(v)), "");
                     h.push_str(&format!(
-                        "<td class=\"od-d\">{nobs}</td><td class=\"od-d\">{chi2}</td><td class=\"od-d hatch\" title=\"{sigma_title}\"></td></tr>"
+                        "<td class=\"od-d\">{nobs}</td>{chi2}<td class=\"od-d hatch\" title=\"{sigma_title}\"></td></tr>"
                     ));
                 }
                 Some(c) => {
@@ -3671,21 +3948,17 @@ fn od_panel_table(
                         c.reason.as_deref(),
                     ));
                     let nobs = c.n_obs.map(|n| n.to_string()).unwrap_or_else(|| "—".into());
-                    let chi2 = fmt_num(c.chi2);
+                    let chi2 = od_diag_cell(c, c.chi2, "χ²ᵣ", |v| fmt_num(Some(v)), "");
                     // S8 item 1: one null token (—) for "no σ_eq"; when a record
                     // exists but the metric is undefined, the reason rides the hover.
-                    let (seq, seq_attr) = match (c.sigma, c.has_record) {
-                        (Some(s), _) => (format!("{s:.2}"), String::new()),
-                        (None, true) => (
-                            "—".to_string(),
+                    let seq_attr = match (c.sigma, c.has_record) {
+                        (None, true) => {
                             " title=\"σ_eq not determined, Σ_ref not positive-definite at the common epoch\""
-                                .to_string(),
-                        ),
-                        (None, false) => ("—".to_string(), String::new()),
+                        }
+                        _ => "",
                     };
-                    h.push_str(&format!(
-                        "<td class=\"od-d\">{nobs}</td><td class=\"od-d\">{chi2}</td><td class=\"od-d\"{seq_attr}>{seq}</td></tr>"
-                    ));
+                    let seq = od_diag_cell(c, c.sigma, "σ_eq", |v| format!("{v:.2}"), seq_attr);
+                    h.push_str(&format!("<td class=\"od-d\">{nobs}</td>{chi2}{seq}</tr>"));
                 }
                 None => {
                     // This tool ran no optical fit for this object.
@@ -3713,9 +3986,9 @@ fn od_panel_table(
                             c.reason.as_deref(),
                         ));
                         let rnobs = c.n_obs.map(|n| n.to_string()).unwrap_or_else(|| "—".into());
-                        let rchi2 = fmt_num(c.chi2);
+                        let rchi2 = od_diag_cell(c, c.chi2, "χ²ᵣ", |v| fmt_num(Some(v)), "");
                         h.push_str(&format!(
-                            "<td class=\"od-d\">{rnobs}</td><td class=\"od-d\">{rchi2}</td><td class=\"od-d hatch\" title=\"the radar comparison record is not generated yet\"></td></tr>"
+                            "<td class=\"od-d\">{rnobs}</td>{rchi2}<td class=\"od-d hatch\" title=\"the radar comparison record is not generated yet\"></td></tr>"
                         ));
                     }
                     None => {
@@ -3800,7 +4073,7 @@ fn od_unique_row<'a>(
     let print = |r: &ValidationResult| -> String {
         let vals: Vec<Option<f64>> = spec.fields().iter().map(|f| (f.get)(r)).collect();
         let cell = match fitter_convergence_cell(spec.slug, spec.label, Some(r)) {
-            ConvergenceCell::Converged { .. } => 1,
+            ConvergenceCell::Converged { .. } | ConvergenceCell::Flagged { .. } => 1,
             ConvergenceCell::NotConverged { .. } => 2,
             ConvergenceCell::NotAttempted { .. } => 3,
             ConvergenceCell::Unsupported { .. } => 4,
@@ -3952,6 +4225,26 @@ fn od_panel_set<'a>(
             );
         }
 
+        // The fits `ci-check` excuses by name: the cell's hover says so, and the headline names
+        // them beside the no-fit count.
+        let mut excused: Vec<String> = Vec::new();
+        for (e, verdict) in floor_exception_verdicts(results) {
+            if verdict != FloorExceptionVerdict::Excused {
+                continue;
+            }
+            let radar_test = e.test_type == crate::schema::test_types::ORBIT_DETERMINATION_RADAR;
+            let arcs = if radar_test { &mut radar } else { &mut optical };
+            if let Some(c) = arcs.get_mut(e.object) {
+                c.reason = Some(format!("excused on {EMPYREAN_VERSION}: {}", e.reason));
+                excused.push(if radar_test {
+                    format!("{} + radar", e.object)
+                } else {
+                    e.object.to_string()
+                });
+            }
+        }
+        let excused_note = (!excused.is_empty())
+            .then(|| format!("{}, excused on {EMPYREAN_VERSION}", excused.join(", ")));
         // Summary: the arc counts are the same for every panel (every arc row the
         // panel lists), then empyrean's own closeness statistics.
         let counts = od_panel_counts(&optical, &radar, &block_order, &radar_objs);
@@ -3959,11 +4252,6 @@ fn od_panel_set<'a>(
         // (an optical-only fit is not like for like); the excluded count is stated.
         let is_radar =
             |c: &&crate::schema::OrbitComparison| radar_counts.contains_key(c.object.as_str());
-        // The exclusion is stated in OBJECTS, drawn from the one exclusion set
-        // (`radar_counts`, the JPL-radar objects) so §1.3A and §4.1 report the
-        // same count. (The per-record tally rode the summary hover until S4
-        // removed it; §4.1's covtab still reports the record count.)
-        let n_radar_excl_objs = radar_counts.len();
         let n_compared = orbit_comparisons.iter().filter(|c| !is_radar(c)).count();
         let finite: Vec<f64> = orbit_comparisons
             .iter()
@@ -3977,22 +4265,33 @@ fn od_panel_set<'a>(
         } else {
             percentile(&mut finite_sorted, 0.5)
         };
-        let within3 = finite.iter().filter(|&&v| v <= 3.0).count();
+        let within3 = finite
+            .iter()
+            .filter(|&&v| v <= cov_bound_sigma_eq())
+            .count();
         // Numbers-only idiom in view (the agreement grids' form); the words that
         // name each number, and the radar-exclusion facts, ride the hover.
-        let summary = format!(
-            "{} · σ_eq {:.2} · n {}/{} · ≤3σ {} · {n_radar_excl_objs} radar excluded",
-            od_counts_text(counts),
-            med_sig,
+        let summary = if med_sig.is_finite() {
+            format!("{} · σ_eq {med_sig:.2}", od_counts_short(counts))
+        } else {
+            od_counts_short(counts)
+        };
+        let withheld: Vec<String> = radar_counts
+            .iter()
+            .map(|(o, (del, dop))| format!("{o} ({del} delay, {dop} Doppler)"))
+            .collect();
+        let mut summary_title = format!(
+            "{} · n {}/{} · 99.73% bound {within3}",
+            od_counts_text_noted(counts, excused_note.as_deref()),
             finite.len(),
             n_compared,
-            within3,
         );
-        // S4 text-to-marks: the summary line keeps numbers only; the words that
-        // name each number and the radar-exclusion rationale ride §1.3A's Method
-        // fold (σ_eq definition + "objects whose JPL solution used radar are not
-        // like-for-like, hatched, counted, out of statistics"), not this hover.
-        let summary_title = String::new();
+        if !withheld.is_empty() {
+            summary_title.push_str(&format!(
+                "\nσ_eq withheld, JPL used radar: {}",
+                withheld.join(", ")
+            ));
+        }
 
         // Failures list (empyrean arcs that did not converge), one per arc.
         let mut fails: Vec<String> = Vec::new();
@@ -4004,17 +4303,20 @@ fn od_panel_set<'a>(
             .collect();
         failed_arcs.sort_by(|a, b| (&a.object, &a.test_type).cmp(&(&b.object, &b.test_type)));
         for r in failed_arcs {
-            // Shortened before it is cut to 60 characters, so a runner path the cut
-            // would split is still recognised.
-            let short: String = shorten_runner_path(r.notes.trim())
-                .chars()
-                .take(60)
-                .collect();
+            // The runner's own outcome text; the catalog's description of the
+            // object is never a reason.
+            let why = runner_appended_text(r)
+                .unwrap_or_else(|| "no reason recorded on the row".to_string());
+            let why = shorten_runner_path(&why);
             fails.push(format!(
-                "<tr><td class=\"od-fail-name\">{}</td><td>empyrean</td><td title=\"{}\">{}</td></tr>",
+                "<tr><td class=\"od-fail-name\"><span title=\"{}\">{}{}</span></td></tr>",
+                attr_escape(&why),
                 attr_escape(&r.object),
-                attr_escape(&r.notes),
-                attr_escape(&short)
+                if r.test_type == "orbit_determination_radar" {
+                    " + radar"
+                } else {
+                    ""
+                }
             ));
         }
         panels.push(OdPanel {
@@ -4041,8 +4343,8 @@ fn od_panel_set<'a>(
     // that tool's own convergence rule (`fitter_convergence_cell`, the rule the
     // Part 2 matrix uses), for the optical arc and the radar arc alike, so a tool
     // is neither charged for an arc it was never handed nor credited with a fit
-    // it did not make. find_orb publishes no covariance and carries no closeness
-    // fill; the other tools' closeness note is the same, per tool.
+    // it did not make. No external tool carries a closeness fill; the closeness note
+    // is the same, per tool.
     for spec in od_fit_tools(results) {
         let ExternalArcs {
             arcs: optical,
@@ -4060,23 +4362,28 @@ fn od_panel_set<'a>(
                 .map(|o| format!("{o} (+ radar)")),
         );
         let counts = od_panel_counts(&optical, &radar, &block_order, &radar_objs);
-        let no_cov = if spec.slug == "findorb" {
-            "find_orb publishes no covariance, so no closeness metric in this run".to_string()
+        let no_cov = format!(
+            "{} publishes no closeness metric against JPL in this run",
+            spec.label
+        );
+        // A tool whose no-fit arcs carry its own flags (layup's) names the tally beside the count.
+        let tally = if spec.slug == "layup" {
+            no_fit_tally(optical.values().chain(radar.values()))
         } else {
-            format!(
-                "{} publishes no closeness metric against JPL in this run",
-                spec.label
-            )
+            None
         };
-        let summary = format!("{} · {no_cov}", od_counts_text(counts));
-        let nocov_title = if spec.slug == "findorb" {
-            "find_orb converged · publishes no covariance in this run".to_string()
-        } else {
-            format!(
-                "{} converged · no closeness metric against JPL in this run",
-                spec.label
-            )
+        // The counts are the line; their words, the tally and what the tool does not publish are
+        // on its hover.
+        let summary = od_counts_short(counts);
+        let words = od_counts_text(counts);
+        let summary_title = match tally {
+            Some(t) => format!("{words}; no fit: {t}; {no_cov}"),
+            None => format!("{words}; {no_cov}"),
         };
+        let nocov_title = format!(
+            "{} converged · no closeness metric against JPL in this run",
+            spec.label
+        );
         panels.push(OdPanel {
             tool_slug: spec.slug,
             tool_label: spec.label,
@@ -4090,7 +4397,7 @@ fn od_panel_set<'a>(
             radar_absent,
             counts,
             summary,
-            summary_title: String::new(),
+            summary_title,
             fails: Vec::new(),
             conflicts,
         });
@@ -4136,7 +4443,9 @@ fn build_od_closeness_grid(
     // definite and "converged, no comparison record" both read as —, with the
     // specific reason on each cell's hover.
     h.push_str("<span class=\"gk\" title=\"no closeness number, the cell hover gives the reason (reference covariance not positive-definite, or no comparison record)\">—</span>");
-    h.push_str("<span class=\"gk\" title=\"ran, did not converge\">✕</span>");
+    h.push_str(
+        "<span class=\"gk\" title=\"ran, no fit (the cell hover gives the reason)\">✕</span>",
+    );
     h.push_str(&format!("<span class=\"gk\"><span class=\"gk-sw hatch\" title=\"{HATCH_NOT_ATTEMPTED}\"></span>{HATCH_NOT_ATTEMPTED}</span>"));
     h.push_str("</div>");
 
@@ -4184,7 +4493,7 @@ fn build_od_closeness_grid(
     }
     // A legal pair with no OD comparison record (a non-JPL reference, or a tool
     // that runs no fit) collapses to one hatched line, never an empty panel.
-    h.push_str("<div class=\"pair-notcompared generic\" hidden>Not compared: this tool and reference share no orbit-determination comparison in this run. Choose a fitted tool paired with the reference.</div>");
+    h.push_str("<div class=\"pair-notcompared generic\" hidden>not compared</div>");
     h.push_str("</div>");
     h
 }
@@ -4260,7 +4569,7 @@ fn build_od_fit_quality_panel(
     h.push_str("<div class=\"grid-scroll\"><table class=\"agrid odgrid\"><thead><tr>");
     h.push_str("<th class=\"gobj\">population</th>");
     h.push_str(&format!(
-        "<th class=\"od-d\">{}</th><th class=\"od-d\">{}</th><th class=\"od-d\">{}</th><th class=\"od-d\">{}</th><th class=\"od-d\">rejected %</th><th class=\"od-d\">JPL date</th>",
+        "<th class=\"od-d\">{}</th><th class=\"od-d\">{}</th><th class=\"od-d\">{}</th><th class=\"od-d\">{}</th>",
         uhdr("n_obs"),
         uhdr("χ²ᵣ"),
         uhdr("RMS″"),
@@ -4268,7 +4577,7 @@ fn build_od_fit_quality_panel(
     ));
     h.push_str("</tr></thead><tbody>");
     if pops.is_empty() {
-        h.push_str("<tr class=\"gobjrow\"><td class=\"gobjname\" colspan=\"7\">no orbit-determination rows in this run</td></tr>");
+        h.push_str("<tr class=\"gobjrow\"><td class=\"gobjname\" colspan=\"5\">no rows</td></tr>");
     }
     for pop in &pops {
         let n = nobs.get(pop).map(|v| v.len()).unwrap_or(0);
@@ -4287,8 +4596,6 @@ fn build_od_fit_quality_panel(
             f2(med(&rms, pop)),
             f2(med(&sig, pop)),
         ));
-        h.push_str("<td class=\"od-d hatch\" title=\"empyrean records no rejected-observation count in this run, not measured\">not measured</td>");
-        h.push_str("<td class=\"od-d hatch\" title=\"JPL's published solution date is not in the comparison record, not measured\">not measured</td>");
         h.push_str("</tr>");
     }
     h.push_str("</tbody></table></div>");
@@ -4554,21 +4861,7 @@ fn build_channel_fidelity_grid(results: &[ValidationResult]) -> String {
 
     let fmt_amt = fid_amount_text;
 
-    // ── Summary: channels bit-identical on at least one axis ──────────
-    let n_present = channels.iter().filter(|c| present.contains(*c)).count();
-    let n_clean = channels
-        .iter()
-        .filter(|&&c| {
-            present.contains(c)
-                && test_types
-                    .iter()
-                    .any(|(k, _, _, _, _)| matches!(cell.get(&(c, *k)).map(|e| e.0), Some(s) if s <= FidState::Ulp))
-        })
-        .count();
     let mut h = String::new();
-    h.push_str(&format!(
-        "<div class=\"grid-summary\">{n_clean} of {n_present} channels ≤ ULP on ≥1 axis</div>"
-    ));
     // State key: glyph + word for the four states (the mark the per-object cells
     // print), meaning on the swatch hover; the hatched "not run" stays. Built from
     // the one FID_MARKS table so a cell glyph and this key cannot drift.
@@ -4648,9 +4941,7 @@ fn build_channel_fidelity_grid(results: &[ValidationResult]) -> String {
         .filter(|c| present.contains(c))
         .collect();
 
-    h.push_str(
-        "<div class=\"panel-title\" title=\"Complete per-object grid, every channel × test type\">Complete per-object grid</div>",
-    );
+    h.push_str("<div class=\"panel-title\">Per object</div>");
     // Two-level grouped header: the channel spans its test-type columns once
     // (no repeated channel word), the test type sits under it. In-table, so no
     // visible-word budget cost.
@@ -4758,6 +5049,9 @@ const METHOD_LABELS = {
     auto: 'auto cascade', sigma_point: 'sigma-point', monte_carlo: 'Monte Carlo',
     gaussian_mixture: 'Gaussian mixture',
 };
+// Whether the core runner this report is built from records the acceptance verdict in
+// `od_converged` (the server's `core_gate`); injected, never listed here.
+const CORE_RECORDS_VERDICT = CORE_RECORDS_VERDICT_JSON;
 function mEsc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 function mMethodOf(tag) {
     if (!tag || !tag.endsWith('_detection_on')) return null;
@@ -4899,10 +5193,11 @@ function renderMethodOutcome() {
     const CHANS = ['rust', 'core', 'c', 'python', 'cli'];
     const OD = ['orbit_determination', 'orbit_determination_radar', 'orbit_determination_transport'];
     const isOutcome = (r) => OD.includes(r.test_type) || (r.mix_n_components_total != null) || (r.orbit_delivered === false) || (r.orbit_status != null && r.orbit_status !== 'delivered');
+    // A product the row does not hold is a dash, the runner's own note on its hover.
     const NP = 'not produced at this pin';
-    const notProduced = (r) => (r.notes && r.notes.trim()) ? mEsc(r.notes.trim()) : NP;
-    const optNum = (v) => (v == null) ? NP : v.toFixed(3);
-    const optU = (v) => (v == null) ? NP : String(v);
+    const notProduced = (r) => `<span title="${mEsc((r.notes && r.notes.trim()) || NP)}">—</span>`;
+    const optNum = (v) => (v == null) ? '—' : v.toFixed(3);
+    const optU = (v) => (v == null) ? '—' : String(v);
     const lbl = (x) => METHOD_LABELS[x] || x;
     const methodLabel = (r) => {
         const tag = r.propagation_uncertainty;
@@ -4911,14 +5206,32 @@ function renderMethodOutcome() {
     };
     const outcomeCell = (r) => {
         const d = r.orbit_delivered, s = r.orbit_status;
-        if (d === true && s != null) return `<span title="orbit delivered">delivered</span><br/><span class="fc-sub">${mEsc(s)}</span>`;
+        if (d === true && s != null) return `<span title="${mEsc(s)}">delivered</span>`;
         if (d === true) return 'delivered';
-        if (d === false && s != null) return `<span style="color:#e8a040" title="${mEsc(s)}">not delivered</span><br/><span class="fc-sub">${mEsc(s)}</span>`;
+        if (d === false && s != null) return `<span style="color:#e8a040" title="${mEsc(s)}">not delivered</span>`;
         if (d === false) return '<span style="color:#e8a040">not delivered</span>';
-        if (s != null) return mEsc(s);
+        if (s != null) return `<span title="${mEsc(s)}">${mEsc(s.split(':')[0])}</span>`;
         if (OD.includes(r.test_type)) {
             if (r.od_converged === true) return 'fit converged';
-            if (r.od_converged === false) return '<span style="color:#e8a040">did not converge</span>';
+            if (r.od_converged === false) {
+                // A core row the engine refused: the reason is computed on the server
+                // (`core_not_delivered_reason`) and rides in the sidecar.
+                if (r.core_not_delivered_reason != null) {
+                    return '<span style="color:#e8a040" title="' + mEsc(r.core_not_delivered_reason) + '">not delivered</span>';
+                }
+                // The core runner of a listed ref records the engine's acceptance verdict here in
+                // place of convergence: a row that delivers its position is a fit the check
+                // flagged (the one rule `core_flagged_fit` states on the server).
+                if (r.channel === 'core' && CORE_RECORDS_VERDICT && r.emp_pos_au != null) {
+                    const held = [];
+                    if (r.od_iterations != null) held.push(r.od_iterations + ' iterations');
+                    if (r.od_rms_combined_arcsec != null) held.push('RMS ' + r.od_rms_combined_arcsec.toFixed(3) + '\u2033');
+                    if (r.od_reduced_chi2 != null) held.push('reduced \u03c7\u00b2 ' + r.od_reduced_chi2.toFixed(2));
+                    const tip = 'fit, flagged' + (held.length ? ': ' + held.join(', ') : '') + ". The engine's acceptance check did not pass this fit; the core runner records that verdict in place of convergence and gives no reason.";
+                    return '<span title="' + mEsc(tip) + '">&#9873; fit, flagged</span>';
+                }
+                return '<span style="color:#e8a040">did not converge</span>';
+            }
             return (r.emp_pos_au != null) ? 'fit delivered' : notProduced(r);
         }
         return notProduced(r);
@@ -4934,8 +5247,7 @@ function renderMethodOutcome() {
         const jointW = (r.cov_joint_width != null) ? String(r.cov_joint_width) : '—';
         let mixture = '—';
         if (r.mix_n_components_total != null || mMethodOf(r.propagation_uncertainty) === 'gaussian_mixture') {
-            const n = (r.mix_n_components_total != null) ? String(r.mix_n_components_total) : notProduced(r);
-            mixture = `comp ${n} &middot; weight ${optNum(r.mix_weight_delivered)} &middot; fail ${optU(r.mix_n_failed)} &middot; unres ${optU(r.mix_n_unresolved)} &middot; curv ${optU(r.mix_n_curvature_refused)} &middot; sky ${optU(r.mix_n_sky_linearization_refused)}`;
+            mixture = (r.mix_n_components_total == null) ? notProduced(r) : `comp ${r.mix_n_components_total} &middot; weight ${optNum(r.mix_weight_delivered)} &middot; fail ${optU(r.mix_n_failed)} &middot; unres ${optU(r.mix_n_unresolved)} &middot; curv ${optU(r.mix_n_curvature_refused)} &middot; sky ${optU(r.mix_n_sky_linearization_refused)}`;
         }
         html += `<tr class="gsub"><td class="gtool" title="${mEsc(r.population)}">${mEsc(r.object)}</td><td>${mEsc(r.channel)}</td><td>${mEsc(methodLabel(r))}</td><td>${mEsc(kind)}</td><td>${outcomeCell(r)}</td><td>${resolved}</td><td>${mEsc(covKind)}</td><td>${mEsc(jointW)}</td><td class="fc-sub">${mixture}</td></tr>`;
     }
@@ -4947,6 +5259,22 @@ function renderMethodOutcome() {
 renderMethodMatrix();
 renderMethodOutcome();
 "##;
+
+/// The client-side method renderers with the core runner's gate injected: whether its
+/// `od_converged` is the engine's acceptance verdict ([`core_gate`]).
+fn method_render_js(core_records_verdict: bool) -> String {
+    METHOD_RENDER_JS.replace(
+        "CORE_RECORDS_VERDICT_JSON",
+        &core_records_verdict.to_string(),
+    )
+}
+
+/// A per-object table behind the page's one closed "per object" fold.
+fn fold_per_object(table: String) -> String {
+    format!(
+        "<details class=\"more-tables\"><summary class=\"more-sum\">per object</summary>{table}</details>"
+    )
+}
 
 fn build_method_matrix_html(_results: &[ValidationResult]) -> String {
     // Client-rendered from the fetched sidecar rows (`renderMethodMatrix` in the
@@ -4964,11 +5292,14 @@ fn build_method_matrix_html(_results: &[ValidationResult]) -> String {
     h.push_str(
         "<div class=\"panel-title\" title=\"Per-method cross-channel parity against the rust reference: worst relative position difference (band 1e-10), 0 (bit-id) when bit-identical, the auto method keyed on its resolved rung, a refusal by name, and not produced where a channel produced no row\">Per-method matrix</div>",
     );
-    h.push_str("<div class=\"grid-scroll\"><table class=\"agrid fidgrid\" id=\"method-matrix\"><thead><tr><th class=\"gobj\">method</th>");
+    let mut table = String::from(
+        "<div class=\"grid-scroll\"><table class=\"agrid fidgrid\" id=\"method-matrix\"><thead><tr><th class=\"gobj\">method</th>",
+    );
     for ch in channels {
-        h.push_str(&format!("<th class=\"fid-h\">{ch}</th>"));
+        table.push_str(&format!("<th class=\"fid-h\">{ch}</th>"));
     }
-    h.push_str("</tr></thead><tbody id=\"method-matrix-body\"></tbody></table></div>");
+    table.push_str("</tr></thead><tbody id=\"method-matrix-body\"></tbody></table></div>");
+    h.push_str(&fold_per_object(table));
     h
 }
 
@@ -5036,13 +5367,16 @@ fn build_method_outcome_html(results: &[ValidationResult]) -> String {
     h.push_str(
         "<div class=\"panel-title\" title=\"Per-method delivery, covariance descriptors and mixture tallies: statuses verbatim, a refusal shown by name, absent products read the runner's not-produced note\">Outcome &amp; tallies</div>",
     );
-    h.push_str("<div class=\"grid-scroll\"><table class=\"agrid fidgrid\" id=\"method-outcome\"><thead><tr>");
+    let mut table = String::from(
+        "<div class=\"grid-scroll\"><table class=\"agrid fidgrid\" id=\"method-outcome\"><thead><tr>",
+    );
     for hcol in [
         "object", "chan", "method", "kind", "orbit", "resolved", "cov kind", "joint W", "mixture",
     ] {
-        h.push_str(&format!("<th class=\"fid-h\">{hcol}</th>"));
+        table.push_str(&format!("<th class=\"fid-h\">{hcol}</th>"));
     }
-    h.push_str("</tr></thead><tbody id=\"method-outcome-body\"></tbody></table></div>");
+    table.push_str("</tr></thead><tbody id=\"method-outcome-body\"></tbody></table></div>");
+    h.push_str(&fold_per_object(table));
     h
 }
 
@@ -5067,6 +5401,17 @@ enum ConvergenceCell {
     NotConverged {
         reason: Option<String>,
     },
+    /// A fit the core runner flagged: a complete fit whose `od_converged` is
+    /// the engine's acceptance verdict (false), on a core version that records
+    /// the verdict there ([`CORE_ACCEPTANCE_VERDICT_REFS`]). It counts as a
+    /// fit. `same_fit_in` names the engine bindings whose cell is converged and
+    /// carries the same fit, bit for bit.
+    Flagged {
+        iterations: Option<u32>,
+        rms_arcsec: Option<f64>,
+        reduced_chi2: Option<f64>,
+        same_fit_in: Vec<String>,
+    },
     NotAttempted {
         reason: String,
     },
@@ -5076,6 +5421,15 @@ enum ConvergenceCell {
     Unsupported {
         reason: String,
     },
+}
+
+impl ConvergenceCell {
+    /// Whether the cell is a fit: a converged one, or one the core runner
+    /// flagged (a flagged fit is a complete fit). Every tally of cells reads
+    /// this.
+    fn is_fit(&self) -> bool {
+        matches!(self, Self::Converged { .. } | Self::Flagged { .. })
+    }
 }
 
 /// A column of the convergence matrix: an engine channel reading its own
@@ -5095,16 +5449,17 @@ enum OdColumn<'a> {
 const OD_FITTERS: [(&str, &str, &str); 6] = [
     ("findorb", "find_orb", "#b5651d"),
     ("layup", "layup", "#6a8caf"),
-    ("adam-core", "adam-core", "#3f8f9b"),
-    ("adam-core-rust", "adam-core (Rust)", "#2b6a74"),
+    ("adam-core-rust", "adam-core", "#2b6a74"),
     ("orbfit", "OrbFit", "#5a9e6f"),
     ("grss", "GRSS", "#9b6fb0"),
+    ("kete", "kete", "#e6c84a"),
 ];
 
 fn empyrean_convergence_cell(
     channel: &str,
     row: Option<&ValidationResult>,
     radar: bool,
+    core_records_verdict: bool,
 ) -> ConvergenceCell {
     let Some(r) = row else {
         if radar && channel != "rust" {
@@ -5120,9 +5475,19 @@ fn empyrean_convergence_cell(
         Some(true) => ConvergenceCell::Converged {
             iterations: r.od_iterations,
         },
-        Some(false) => ConvergenceCell::NotConverged {
-            reason: (!r.notes.trim().is_empty()).then(|| r.notes.trim().to_string()),
-        },
+        Some(false) => {
+            if channel == "core" && core_flagged_fit(r, core_records_verdict) {
+                return ConvergenceCell::Flagged {
+                    iterations: r.od_iterations,
+                    rms_arcsec: r.od_rms_combined_arcsec,
+                    reduced_chi2: r.od_reduced_chi2,
+                    same_fit_in: Vec::new(),
+                };
+            }
+            ConvergenceCell::NotConverged {
+                reason: runner_appended_text(r),
+            }
+        }
         // A binding that does not marshal `od_converged` still returns a
         // fitted orbit when the fit landed, read the outcome from the
         // output rather than blanking a cell that has one.
@@ -5131,50 +5496,107 @@ fn empyrean_convergence_cell(
                 iterations: r.od_iterations,
             }
         }
-        None => ConvergenceCell::NotConverged {
-            reason: Some(
-                "the row carries neither a convergence flag nor a fitted orbit".to_string(),
-            ),
-        },
+        None => {
+            let appended = runner_appended_text(r);
+            // The core runner of these versions has no radar arm: it wrote the
+            // plan's row back empty with its own say so. Not attempted.
+            if channel == "core"
+                && core_records_verdict
+                && radar
+                && let Some(why) = appended.clone()
+            {
+                return ConvergenceCell::NotAttempted { reason: why };
+            }
+            let neither = "the row carries neither a convergence flag nor a fitted orbit";
+            ConvergenceCell::NotConverged {
+                reason: Some(match appended {
+                    Some(why) => format!("{neither}; {why}"),
+                    None => neither.to_string(),
+                }),
+            }
+        }
+    }
+}
+
+/// Whether an engine binding's row carries the same fit as the core row: the
+/// fitted position equal bit for bit, and the iteration count equal when the
+/// binding carries one.
+fn same_fit_as(core: &ValidationResult, binding: &ValidationResult) -> bool {
+    let bits = |p: [f64; 3]| p.map(f64::to_bits);
+    match (core.emp_pos_au, binding.emp_pos_au) {
+        (Some(a), Some(b)) if bits(a) == bits(b) => {}
+        _ => return false,
+    }
+    binding
+        .od_iterations
+        .is_none_or(|n| core.od_iterations == Some(n))
+}
+
+/// "c", "c and cli", "c, cli and python".
+fn join_names(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
     }
 }
 
 // Each external fitter reads its own folded fields off the reference-channel
 // row, the same fields the Part 2 panels read. None fold an iteration count.
 
-/// find_orb used under half of the observations it was given (the 50% coverage
-/// floor): its placeholder-orbit fallback, not a fit. The one rule the
-/// convergence cell and the known-exceptions strip both read.
-fn findorb_under_coverage_floor(r: &ValidationResult) -> bool {
-    match (r.findorb_n_obs_used, r.findorb_n_obs_rejected) {
-        (Some(used), Some(rejected)) => {
-            let total = used + rejected;
-            total > 0 && f64::from(used) / f64::from(total) < 0.5
-        }
-        _ => false,
+/// Whether `r` is the optical+radar arc of an object (the plan's radar OD row).
+fn is_radar_arc(r: &ValidationResult) -> bool {
+    r.test_type == test_types::ORBIT_DETERMINATION_RADAR
+}
+
+/// Why a tool has no fit on an optical+radar arc, when its runner is never handed one: read
+/// off the runners (find_orb and GRSS each run a second, radar pass over `fixtures/psv-radar/`;
+/// every other tool's runner replays the plan's optical orbit-determination rows only). `None`
+/// for a tool that is handed the arc, or for an optical arc. The one place the fact lives.
+fn radar_arc_not_handed(key: &str, r: &ValidationResult) -> Option<&'static str> {
+    if !is_radar_arc(r) {
+        return None;
+    }
+    match key {
+        "layup" => Some(
+            "layup's runner fits optical arcs only (radar-augmented arcs are out of its scope), \
+             so it was never handed the optical+radar arc",
+        ),
+        "adam-core-rust" => Some(
+            "adam-core's runner fits the plan's optical orbit-determination rows only, \
+             so it was never handed the optical+radar arc",
+        ),
+        "orbfit" => Some(
+            "OrbFit's runner fits the plan's optical orbit-determination rows only, so it was \
+             never handed the optical+radar arc",
+        ),
+        "kete" => Some(
+            "kete's runner does not replay the optical+radar arc: it writes the row back with no \
+             fit",
+        ),
+        _ => None,
     }
 }
 
 fn findorb_convergence_cell(r: &ValidationResult) -> ConvergenceCell {
-    if r.findorb_rms_residual.is_none() && r.findorb_n_obs_used.is_none() {
-        return ConvergenceCell::NotAttempted {
-            reason: "no find_orb fit folded onto this arc; the merge carries find_orb's fit \
-                     fields but not a failure marker, so a fit that produced no solution is \
-                     indistinguishable here from an object find_orb was never given, reported \
-                     as not attempted rather than charged as a failure"
-                .to_string(),
+    // find_orb's own error, or its placeholder orbit under the coverage floor: it ran on
+    // the arc and has no fit, for the reason it gave (the one rule, on `ValidationResult`).
+    if let Some(reason) = r.findorb_no_fit_reason() {
+        return ConvergenceCell::NotConverged {
+            reason: Some(reason),
         };
     }
-    if let (Some(used), Some(rejected)) = (r.findorb_n_obs_used, r.findorb_n_obs_rejected)
-        && findorb_under_coverage_floor(r)
-    {
-        let total = used + rejected;
-        return ConvergenceCell::NotConverged {
-            reason: Some(format!(
-                "find_orb used {used}/{total} observations ({:.1}%), below the 50% coverage \
-                 floor, its placeholder-orbit fallback rather than a fit",
-                100.0 * f64::from(used) / f64::from(total)
-            )),
+    if !r.findorb_attempted() {
+        return ConvergenceCell::NotAttempted {
+            reason: if is_radar_arc(r) {
+                "find_orb is handed optical+radar arcs (its radar pass), but the merged input \
+                 carries no find_orb fit and no find_orb error for this one"
+                    .to_string()
+            } else {
+                "no find_orb fit folded onto this arc and no find_orb error either, the \
+                 object was not in the set find_orb was run over"
+                    .to_string()
+            },
         };
     }
     ConvergenceCell::Converged { iterations: None }
@@ -5185,16 +5607,27 @@ fn findorb_convergence_cell(r: &ValidationResult) -> ConvergenceCell {
 fn layup_flag_text(r: &ValidationResult) -> String {
     match (r.layup_flag, &r.layup_flag_name, &r.layup_flag_meaning) {
         (Some(f), Some(name), Some(meaning)) => format!("layup flag {f}, {name}: {meaning}"),
-        (Some(f), _, _) => format!(
-            "layup flag {f} (the row carries no name or meaning for it; re-run the layup runner)"
-        ),
+        (Some(f), _, _) => format!("layup flag {f} (the row carries no name or meaning for it)"),
         (None, _, _) => "layup's orbitfit returned flag \u{2260} 0 (the row carries no flag \
-                         value; re-run the layup runner)"
+                         value)"
             .to_string(),
     }
 }
 
+/// layup's own reason for an arc with no fit: the error it wrote when it wrote one (its
+/// exception, as [`ValidationResult::layup_error_shown`] gives it), else its flag. Never cut
+/// by the report.
+fn layup_no_fit_reason(r: &ValidationResult) -> String {
+    r.layup_error_shown().unwrap_or_else(|| layup_flag_text(r))
+}
+
 fn layup_convergence_cell(r: &ValidationResult) -> ConvergenceCell {
+    // An error layup wrote is the reason: the row holds no flag and no χ² of a fit.
+    if r.layup_error.is_some() {
+        return ConvergenceCell::NotConverged {
+            reason: Some(layup_no_fit_reason(r)),
+        };
+    }
     match r.layup_converged {
         Some(true) => ConvergenceCell::Converged { iterations: None },
         Some(false) => {
@@ -5203,10 +5636,12 @@ fn layup_convergence_cell(r: &ValidationResult) -> ConvergenceCell {
                     Some(c) => format!("; a fit of the whole arc, reduced \u{3c7}\u{b2} {c:.4}"),
                     None => "; a fit of the whole arc".to_string(),
                 }
-            } else {
+            } else if r.layup_chi2.is_some() || r.layup_reduced_chi2.is_some() {
                 "; no fit of the arc, so no \u{3c7}\u{b2} is shown (the one the row holds is a failed \
                  candidate's)"
                     .to_string()
+            } else {
+                "; no fit of the arc".to_string()
             };
             ConvergenceCell::NotConverged {
                 reason: Some(format!("{}{tail}", layup_flag_text(r))),
@@ -5227,22 +5662,26 @@ fn layup_convergence_cell(r: &ValidationResult) -> ConvergenceCell {
                 }
             } else {
                 ConvergenceCell::NotAttempted {
-                    reason: "no layup record for this object in the merged input, outside the \
+                    reason: radar_arc_not_handed("layup", r).map_or_else(
+                        || {
+                            "no layup record for this object in the merged input, outside the \
                              fixture set layup was run over"
-                        .to_string(),
+                                .to_string()
+                        },
+                        str::to_string,
+                    ),
                 }
             }
         }
     }
 }
 
-/// One adam-core channel's cell for one arc (`key` is `adam-core`, the Python
-/// package, or `adam-core-rust`, the Rust API). A row the runner named
+/// adam-core's cell for one arc (its tool id is `adam-core-rust`). A row the runner named
 /// unsupported (a self-perturber, a refused or failed fit) never reaches here:
 /// every fitter's unsupported reason becomes its own cell in
 /// [`fitter_convergence_cell`].
-fn adam_core_convergence_cell(key: &str, label: &str, r: &ValidationResult) -> ConvergenceCell {
-    let f = r.adam_core_fields(key).unwrap_or_default();
+fn adam_core_convergence_cell(label: &str, r: &ValidationResult) -> ConvergenceCell {
+    let f = r.adam_core_fields();
     match f.converged {
         Some(true) => ConvergenceCell::Converged { iterations: None },
         Some(false) => ConvergenceCell::NotConverged {
@@ -5261,9 +5700,14 @@ fn adam_core_convergence_cell(key: &str, label: &str, r: &ValidationResult) -> C
                 }
             } else {
                 ConvergenceCell::NotAttempted {
-                    reason: format!(
-                        "no {label} record for this object in the merged input, outside \
-                         the fixture set {label} was run over"
+                    reason: radar_arc_not_handed("adam-core-rust", r).map_or_else(
+                        || {
+                            format!(
+                                "no {label} record for this object in the merged input, \
+                                 outside the fixture set {label} was run over"
+                            )
+                        },
+                        str::to_string,
                     ),
                 }
             }
@@ -5273,6 +5717,11 @@ fn adam_core_convergence_cell(key: &str, label: &str, r: &ValidationResult) -> C
 
 fn orbfit_convergence_cell(r: &ValidationResult) -> ConvergenceCell {
     if let Some(e) = &r.orbfit_error {
+        // OrbFit is never run without a start (the runner names it `no_start`): that arc is not
+        // attempted. Every other error is a fit that ran and ended without a result.
+        if r.orbfit_error_kind.as_deref() == Some("no_start") {
+            return ConvergenceCell::NotAttempted { reason: e.clone() };
+        }
         return ConvergenceCell::NotConverged {
             reason: Some(e.clone()),
         };
@@ -5281,32 +5730,99 @@ fn orbfit_convergence_cell(r: &ValidationResult) -> ConvergenceCell {
         return ConvergenceCell::Converged { iterations: None };
     }
     ConvergenceCell::NotAttempted {
-        reason: "no OrbFit fit folded onto this arc and no OrbFit error either, the object was \
-                 not in the set OrbFit was run over"
-            .to_string(),
+        reason: radar_arc_not_handed("orbfit", r).map_or_else(
+            || {
+                "no OrbFit fit folded onto this arc and no OrbFit error either, the object \
+                 was not in the set OrbFit was run over"
+                    .to_string()
+            },
+            str::to_string,
+        ),
+    }
+}
+
+/// kete's cell for one arc: its fit's own convergence flag, or the error that
+/// stopped it (kete refuses a fit whose observations do not constrain the
+/// parameters, and names why).
+fn kete_convergence_cell(r: &ValidationResult) -> ConvergenceCell {
+    // The one rule, `kete_is_a_fit` (converged, no error), the one `jpl_fit::tool_fit` reads: an
+    // error beside a converged flag is not a fit and the error is the reason.
+    if let Some(e) = &r.kete_od_error {
+        return ConvergenceCell::NotConverged {
+            reason: Some(e.clone()),
+        };
+    }
+    match r.kete_od_converged {
+        // (no error here: `kete_is_a_fit` is converged and no error)
+        Some(true) => ConvergenceCell::Converged { iterations: None },
+        Some(false) => ConvergenceCell::NotConverged {
+            reason: Some("kete's orbit fit did not converge".to_string()),
+        },
+        None => ConvergenceCell::NotAttempted {
+            reason: radar_arc_not_handed("kete", r).map_or_else(
+                || {
+                    "no kete fit folded onto this arc and no kete error either, the object \
+                     was not in the set kete was run over"
+                        .to_string()
+                },
+                str::to_string,
+            ),
+        },
     }
 }
 
 fn grss_convergence_cell(r: &ValidationResult) -> ConvergenceCell {
     if let Some(e) = &r.grss_error {
-        return ConvergenceCell::NotConverged {
-            reason: Some(e.clone()),
+        // Named by the kind the runner wrote. A fit that was never started (no start, no
+        // input) is not attempted; every other failure is a fit that ran and ended without a
+        // result, and says how.
+        let f = crate::jpl_fit::grss_failure(r.grss_error_kind.as_deref(), e);
+        return if f.attempted {
+            ConvergenceCell::NotConverged {
+                reason: Some(f.reason),
+            }
+        } else {
+            ConvergenceCell::NotAttempted { reason: f.reason }
         };
     }
+    // The one rule, `grss_is_a_fit` (converged, no error), the one `jpl_fit::tool_fit` reads: a
+    // row with an RMS and no convergence flag is a record, not a fit.
     match r.grss_converged {
         Some(false) => ConvergenceCell::NotConverged {
             reason: Some("GRSS's least-squares fit did not converge".to_string()),
         },
+        // (no error here: `grss_is_a_fit` is converged and no error)
         Some(true) => ConvergenceCell::Converged { iterations: None },
         None if r.grss_rms_arcsec.is_some() || r.grss_n_obs_used.is_some() => {
-            ConvergenceCell::Converged { iterations: None }
+            ConvergenceCell::NotConverged {
+                reason: Some(
+                    "GRSS wrote a record for this arc but no convergence flag, so it is not \
+                     read as a fit"
+                        .to_string(),
+                ),
+            }
         }
         None => ConvergenceCell::NotAttempted {
-            reason: "no GRSS fit folded onto this arc and no GRSS error either, the object was \
-                     not in the set GRSS was run over"
-                .to_string(),
+            reason: if is_radar_arc(r) {
+                "GRSS is handed optical+radar arcs (its radar pass), but the merged input \
+                 carries no GRSS fit and no GRSS error for this one"
+                    .to_string()
+            } else {
+                "no GRSS fit folded onto this arc and no GRSS error either, the object was \
+                 not in the set GRSS was run over"
+                    .to_string()
+            },
         },
     }
+}
+
+/// adam-core was handed the arc, ran, and ended without an orbit. Its runner writes that under the
+/// key it also uses for an object the tool cannot model (a self-perturber), so the reason's own
+/// opening tells the two apart: a failed fit is not an arc the tool never tried.
+fn adam_core_ran_without_an_orbit(why: &str) -> bool {
+    ["no orbit", "run_od refused", "timed out", "od subprocess"]
+        .iter()
+        .any(|p| why.starts_with(p))
 }
 
 /// An external fitter's cell for one arc: the reference-channel row carries
@@ -5325,6 +5841,11 @@ fn fitter_convergence_cell(
         };
     };
     if let Some(why) = r.unsupported_by(key) {
+        if key == "adam-core-rust" && adam_core_ran_without_an_orbit(why) {
+            return ConvergenceCell::NotConverged {
+                reason: Some(why.to_string()),
+            };
+        }
         return ConvergenceCell::Unsupported {
             reason: why.to_string(),
         };
@@ -5332,9 +5853,10 @@ fn fitter_convergence_cell(
     match key {
         "findorb" => findorb_convergence_cell(r),
         "layup" => layup_convergence_cell(r),
-        "adam-core" | "adam-core-rust" => adam_core_convergence_cell(key, label, r),
+        "adam-core-rust" => adam_core_convergence_cell(label, r),
         "orbfit" => orbfit_convergence_cell(r),
         "grss" => grss_convergence_cell(r),
+        "kete" => kete_convergence_cell(r),
         _ => ConvergenceCell::NotAttempted {
             reason: format!("{label} folds no convergence field onto OD rows"),
         },
@@ -5342,6 +5864,11 @@ fn fitter_convergence_cell(
 }
 
 fn build_convergence_matrix_html(results: &[ValidationResult]) -> String {
+    build_convergence_matrix_html_for(results, REFERENCE_CORE_REF)
+}
+
+/// The matrix for a core runner built from `reference_ref`.
+fn build_convergence_matrix_html_for(results: &[ValidationResult], reference_ref: &str) -> String {
     const OPTICAL: &str = test_types::ORBIT_DETERMINATION;
     const RADAR: &str = test_types::ORBIT_DETERMINATION_RADAR;
     let channels = ["rust", "core", "c", "python", "cli"];
@@ -5420,7 +5947,52 @@ fn build_convergence_matrix_html(results: &[ValidationResult]) -> String {
         );
     }
 
+    let core_records_verdict = core_runner_records_acceptance_verdict(reference_ref);
+
     let render_cell = |h: &mut String, cell: ConvergenceCell| match cell {
+        ConvergenceCell::Flagged {
+            iterations,
+            rms_arcsec,
+            reduced_chi2,
+            same_fit_in,
+        } => {
+            // What the row holds, in the one form: iterations, RMS, reduced chi-square.
+            let mut held: Vec<String> = Vec::new();
+            if let Some(n) = iterations {
+                held.push(format!("{n} iterations"));
+            }
+            if let Some(rms) = rms_arcsec {
+                held.push(format!("RMS {rms:.3}\u{2033}"));
+            }
+            if let Some(c) = reduced_chi2 {
+                held.push(format!("reduced \u{3c7}\u{b2} {c:.2}"));
+            }
+            let mut title = if held.is_empty() {
+                "fit, flagged".to_string()
+            } else {
+                format!("fit, flagged: {}", held.join(", "))
+            };
+            title.push_str(
+                ". The engine's acceptance check did not pass this fit; the core runner records \
+                 that verdict in place of convergence and gives no reason.",
+            );
+            match same_fit_in.len() {
+                0 => {}
+                1 => title.push_str(&format!(
+                    " {} carries the same fit, shown as converged.",
+                    same_fit_in[0]
+                )),
+                _ => title.push_str(&format!(
+                    " {} carry the same fit, shown as converged.",
+                    join_names(&same_fit_in)
+                )),
+            }
+            h.push_str(&format!(
+                "<td class=\"fc\" title=\"{}\"><span class=\"ff\">&#9873;</span>{}</td>",
+                attr_escape(&title),
+                iterations.map(|n| format!(" {n}")).unwrap_or_default()
+            ));
+        }
         ConvergenceCell::Converged { iterations } => match iterations {
             Some(n) => h.push_str(&format!(
                 "<td class=\"fc\" title=\"converged in {n} iterations\">&#10003; {n}</td>"
@@ -5429,8 +6001,8 @@ fn build_convergence_matrix_html(results: &[ValidationResult]) -> String {
         },
         ConvergenceCell::NotConverged { reason } => {
             let title = match reason {
-                Some(r) => format!("did not converge: {}", attr_escape(&r)),
-                None => "did not converge (no reason recorded on the row)".to_string(),
+                Some(r) => format!("no fit: {}", attr_escape(&r)),
+                None => "ran, no fit (no reason recorded on the row)".to_string(),
             };
             h.push_str(&format!(
                 "<td class=\"fc\" style=\"color:#d05080\" title=\"{title}\">&#10007;</td>"
@@ -5454,7 +6026,23 @@ fn build_convergence_matrix_html(results: &[ValidationResult]) -> String {
     h.push_str(
         "<div class=\"panel-title\" title=\"Per object (and arc) × tool: converged, iterations (engine channels), status\">OD convergence matrix</div>",
     );
-    h.push_str("<div class=\"grid-scroll\"><table class=\"agrid fidgrid\"><thead><tr title=\"Every tool the plan fits with: a converged fit shows its iteration count where the tool folds one (engine channels); one that did not shows its status on hover; a tool never handed the arc reads not attempted.\"><th class=\"gobj\">object</th>");
+    let any_flagged = keys.iter().any(|(object, _, test_type, _)| {
+        core_records_verdict
+            && by_key
+                .get(&("core", object.as_str(), test_type.as_str()))
+                .is_some_and(|r| {
+                    matches!(
+                        empyrean_convergence_cell("core", Some(r), test_type == RADAR, true),
+                        ConvergenceCell::Flagged { .. }
+                    )
+                })
+    });
+    let head_title = if any_flagged {
+        "Every tool the plan fits with: a converged fit shows its iteration count where the tool folds one (engine channels); a fit the core runner flags shows a flag and its iteration count; one that did not fit shows its status on hover; a tool never handed the arc reads not attempted."
+    } else {
+        "Every tool the plan fits with: a converged fit shows its iteration count where the tool folds one (engine channels); one that did not shows its status on hover; a tool never handed the arc reads not attempted."
+    };
+    h.push_str(&format!("<div class=\"grid-scroll\"><table class=\"agrid fidgrid\"><thead><tr title=\"{head_title}\"><th class=\"gobj\">object</th>"));
     for col in &columns {
         let (color, label) = match col {
             OdColumn::Engine(c) => (channel_color(c), *c),
@@ -5471,13 +6059,14 @@ fn build_convergence_matrix_html(results: &[ValidationResult]) -> String {
             attr_escape(population),
             attr_escape(label)
         ));
-        for col in &columns {
-            let cell = match col {
+        let mut cells: Vec<ConvergenceCell> = columns
+            .iter()
+            .map(|col| match col {
                 OdColumn::Engine(c) => {
                     let row = by_key
                         .get(&(*c, object.as_str(), test_type.as_str()))
                         .copied();
-                    empyrean_convergence_cell(c, row, test_type == RADAR)
+                    empyrean_convergence_cell(c, row, test_type == RADAR, core_records_verdict)
                 }
                 OdColumn::Fitter { key, label, .. } => {
                     let row = by_key
@@ -5485,7 +6074,36 @@ fn build_convergence_matrix_html(results: &[ValidationResult]) -> String {
                         .copied();
                     fitter_convergence_cell(key, label, row)
                 }
-            };
+            })
+            .collect();
+        // A flagged core fit names the bindings that carry the same fit and
+        // render it converged: read off the bindings' own rows and cells.
+        if let Some(core_idx) = columns
+            .iter()
+            .position(|c| matches!(c, OdColumn::Engine("core")))
+            && matches!(cells[core_idx], ConvergenceCell::Flagged { .. })
+            && let Some(core_row) = by_key
+                .get(&("core", object.as_str(), test_type.as_str()))
+                .copied()
+        {
+            let names: Vec<String> = columns
+                .iter()
+                .zip(&cells)
+                .filter_map(|(col, cell)| match (col, cell) {
+                    (OdColumn::Engine(c), ConvergenceCell::Converged { .. }) if *c != "core" => {
+                        by_key
+                            .get(&(*c, object.as_str(), test_type.as_str()))
+                            .filter(|b| same_fit_as(core_row, b))
+                            .map(|_| (*c).to_string())
+                    }
+                    _ => None,
+                })
+                .collect();
+            if let ConvergenceCell::Flagged { same_fit_in, .. } = &mut cells[core_idx] {
+                *same_fit_in = names;
+            }
+        }
+        for cell in cells {
             render_cell(&mut h, cell);
         }
         h.push_str("</tr>");
@@ -5498,11 +6116,18 @@ fn build_convergence_matrix_html(results: &[ValidationResult]) -> String {
     // produced no OD rows has no column, and a radar-fixture object with no
     // radar arc has no (+ radar) row.
     let ncols = columns.len() + 1;
+    let flagged_key = if any_flagged {
+        "<span class=\"gk\"><span class=\"ff\">&#9873;</span> fit, flagged</span>"
+    } else {
+        ""
+    };
     h.push_str(&format!(
         "<tr class=\"gsub\"><td colspan=\"{ncols}\"><div class=\"grid-key\">\
          <span class=\"gk\"><span style=\"color:#3d9a6d\">&#10003;</span> converged</span>\
-         <span class=\"gk\"><span style=\"color:#d05080\">&#10007;</span> ran, did not converge (hover for the reason)</span>\
-         <span class=\"gk\"><span style=\"color:#8b9198\">&mdash;</span> not attempted (hover for who excluded it)</span>\
+         {flagged_key}\
+         <span class=\"gk\"><span style=\"color:#d05080\">&#10007;</span> no fit</span>\
+         <span class=\"gk\"><span style=\"color:#8b9198\">&mdash;</span> not attempted</span>\
+         <span class=\"gk\"><span style=\"color:#8b9198\">&#8856;</span> unsupported</span>\
          </div></td></tr>"
     ));
     let mut present_channels: Vec<&str> = results
@@ -5515,7 +6140,7 @@ fn build_convergence_matrix_html(results: &[ValidationResult]) -> String {
     present_channels.retain(|c| !engine_cols.contains(c));
     if !present_channels.is_empty() {
         h.push_str(&format!(
-            "<tr class=\"gsub\"><td colspan=\"{ncols}\"><div class=\"section-desc\" style=\"color:#e8a040\">Present in this run with no orbit-determination rows at all, so absent from the matrix: <b>{}</b>.</div></td></tr>",
+            "<tr class=\"gsub\"><td colspan=\"{ncols}\"><div class=\"section-desc\" style=\"color:#e8a040\">no orbit determination: {}</div></td></tr>",
             attr_escape(&present_channels.join(", "))
         ));
     }
@@ -5531,7 +6156,7 @@ fn build_convergence_matrix_html(results: &[ValidationResult]) -> String {
         .collect();
     if !missing_radar.is_empty() {
         h.push_str(&format!(
-            "<tr class=\"gsub\"><td colspan=\"{ncols}\"><div class=\"section-desc\" style=\"color:#e8a040\">Objects with a manifest-pinned radar fixture but no <code>{RADAR}</code> row in this run, so no <code>(+ radar)</code> arc: <b>{}</b>.</div></td></tr>",
+            "<tr class=\"gsub\"><td colspan=\"{ncols}\"><div class=\"section-desc\" style=\"color:#e8a040\" title=\"a pinned radar file, and no {RADAR} row in this run\">no radar arc: {}</div></td></tr>",
             attr_escape(&missing_radar.join(", "))
         ));
     }
@@ -5630,53 +6255,6 @@ fn disagreement_series_json(points: &[DisagreementPoint]) -> String {
     serde_json::to_string(&arr).unwrap_or_else(|_| "[]".to_string())
 }
 
-// ── Part 2: all tools, side by side ─────────────────────────────────
-//
-// Every matrix in this part states each tool's OWN measured numbers, coloured
-// on the report's one decade ladder (design §3.1). Nothing is combined into a
-// ranking and no cell compares two tools: the reader reads each tool's numbers
-// within a row. R1 is tool × axis, R2 is tool × population, R3 is tool × object.
-
-/// A per-(object, dt) scalar map, one tool's values on one axis.
-type ByObjDt = HashMap<(String, i64), f64>;
-
-/// Per-(object, dt) ephemeris sky separation vs JPL Horizons, in mas, averaged
-/// over the observing sites, for empyrean (rust, first-order arm) and find_orb.
-/// The H2 grid builder averages the same site separations; this returns just
-/// the slice the tool-by-axis matrix needs.
-fn eph_vs_jpl_mas(results: &[ValidationResult]) -> (ByObjDt, ByObjDt) {
-    let mut emp: HashMap<(String, i64), (f64, u32)> = HashMap::new();
-    let mut fo: HashMap<(String, i64), (f64, u32)> = HashMap::new();
-    for r in results {
-        if r.test_type != "ephemeris" {
-            continue;
-        }
-        let key = (r.object.clone(), r.dt_days as i64);
-        if r.channel == "rust"
-            && r.propagation_uncertainty.as_deref() == Some("first_order_detection_on")
-            && let Some(v) = r.separation_arcsec
-        {
-            let e = emp.entry(key.clone()).or_insert((0.0, 0));
-            e.0 += v;
-            e.1 += 1;
-        }
-        if r.channel == "core"
-            && let Some(v) = r.findorb_separation_arcsec
-        {
-            let e = fo.entry(key).or_insert((0.0, 0));
-            e.0 += v;
-            e.1 += 1;
-        }
-    }
-    let fin = |m: HashMap<(String, i64), (f64, u32)>| -> ByObjDt {
-        m.into_iter()
-            .filter(|(_, (_, n))| *n > 0)
-            .map(|(k, (s, n))| (k, (s / n as f64) * 1e3))
-            .collect()
-    };
-    (fin(emp), fin(fo))
-}
-
 /// A small ladder chip carrying one number on its decade colour (Part 2). Same
 /// bin edges and formatters as the grid cells; used where a cell must show two
 /// numbers (p50 and p90) side by side.
@@ -5718,867 +6296,6 @@ fn part2_cell(axis: GridAxis, v: Option<f64>, is_gap: bool, n: Option<usize>) ->
     }
 }
 
-/// Build Part 2 (S7): three fixed-slot sections, 2.1 Propagation · 2.2
-/// Ephemeris · 2.3 Orbit determination, each via the one `part1_section`
-/// renderer. Per section: head → readout (every tool's own number for that
-/// axis, the former "By tool and axis" row) → A · by object → B · by population
-/// → C · cost → one Method fold. Every matrix states a tool's OWN numbers on the
-/// report's one decade ladder; no cell ranks the tools or names a winner.
-fn build_part2_sections(
-    results: &[ValidationResult],
-    orbit_comparisons: &[crate::schema::OrbitComparison],
-    emp_eph_ch: (&'static str, bool),
-    emp_od_ch: (&'static str, bool),
-) -> String {
-    // Objects whose JPL solution used radar: their optical fit is not compared
-    // with JPL, so they are hatched in the by-object view and left out of the
-    // orbit-determination statistic. One set, shared with §1.3A and Part 4.
-    let radar_counts = jpl_radar_obs_counts(results);
-
-    // Propagation offset vs JPL Horizons per tool, keyed by (object, dt).
-    let mut emp: ByObjDt = HashMap::new();
-    let mut assist: ByObjDt = HashMap::new();
-    let mut findorb: ByObjDt = HashMap::new();
-    for r in results {
-        let key = (r.object.clone(), r.dt_days as i64);
-        if r.channel == "rust"
-            && r.test_type == "propagation"
-            && r.propagation_uncertainty.as_deref() == Some("first_order_detection_on")
-            && let Some(v) = r.emp_vs_horizons_km
-        {
-            emp.insert(key.clone(), v);
-        }
-        if r.channel == "core" && r.test_type == "propagation" {
-            if let Some(v) = r.assist_vs_horizons_km {
-                assist.entry(key.clone()).or_insert(v);
-            }
-            if let Some(v) = r.findorb_vs_horizons_km {
-                findorb.entry(key).or_insert(v);
-            }
-        }
-    }
-    // Ephemeris sky separation vs JPL Horizons per tool (mas).
-    let (emp_eph, fo_eph) = eph_vs_jpl_mas(results);
-
-    // Model-gap objects (the Marsden ΔT comets): ASSIST lacks a force term they
-    // need, so the dagger marks the ASSIST cell for these.
-    let model_gap = assist_model_gap(results);
-
-    // Object → population.
-    let mut obj2pop: HashMap<&str, &str> = HashMap::new();
-    for r in results {
-        if r.channel == "rust" && r.test_type == "propagation" {
-            obj2pop.insert(r.object.as_str(), r.population.as_str());
-        }
-    }
-
-    // Per-map percentile / count helpers (each tool over its own rows).
-    let pct = |m: &ByObjDt, p: f64| -> Option<f64> {
-        let mut v: Vec<f64> = m.values().copied().filter(|x| x.is_finite()).collect();
-        if v.is_empty() {
-            None
-        } else {
-            Some(percentile(&mut v, p))
-        }
-    };
-    let pct_excl = |m: &ByObjDt, p: f64| -> Option<f64> {
-        let mut v: Vec<f64> = m
-            .iter()
-            .filter(|((o, _), _)| !model_gap.contains(o.as_str()))
-            .map(|(_, &x)| x)
-            .filter(|x| x.is_finite())
-            .collect();
-        if v.is_empty() {
-            None
-        } else {
-            Some(percentile(&mut v, p))
-        }
-    };
-    let n_rows = |m: &ByObjDt| -> usize { m.values().filter(|x| x.is_finite()).count() };
-    let obj_worst = |obj: &str| -> f64 {
-        emp.iter()
-            .filter(|((o, _), _)| o.as_str() == obj)
-            .map(|(_, &v)| v)
-            .filter(|v| v.is_finite())
-            .fold(f64::NEG_INFINITY, f64::max)
-    };
-    let obj_median = |m: &ByObjDt, obj: &str| -> Option<f64> {
-        let mut v: Vec<f64> = m
-            .iter()
-            .filter(|((o, _), _)| o.as_str() == obj)
-            .map(|(_, &x)| x)
-            .filter(|x| x.is_finite())
-            .collect();
-        if v.is_empty() {
-            None
-        } else {
-            Some(percentile(&mut v, 0.5))
-        }
-    };
-    let scoped = |m: &ByObjDt, pop: &str| -> Vec<f64> {
-        m.iter()
-            .filter(|((o, _), _)| obj2pop.get(o.as_str()).copied() == Some(pop))
-            .map(|(_, &v)| v)
-            .filter(|v| v.is_finite())
-            .collect()
-    };
-    let scoped_nobj = |m: &ByObjDt, pop: &str| -> usize {
-        m.iter()
-            .filter(|((o, _), v)| obj2pop.get(o.as_str()).copied() == Some(pop) && v.is_finite())
-            .map(|((o, _), _)| o.clone())
-            .collect::<BTreeSet<String>>()
-            .len()
-    };
-    let median_of = |xs: Vec<f64>| -> Option<f64> {
-        let mut v = xs;
-        if v.is_empty() {
-            None
-        } else {
-            Some(percentile(&mut v, 0.5))
-        }
-    };
-
-    // OD convergence + closeness (empyrean) and find_orb convergence.
-    let od_conv = results
-        .iter()
-        .filter(|r| {
-            r.channel == "rust"
-                && (r.test_type == "orbit_determination"
-                    || r.test_type == "orbit_determination_radar")
-                && r.od_converged == Some(true)
-        })
-        .count();
-    let od_att = results
-        .iter()
-        .filter(|r| {
-            r.channel == "rust"
-                && (r.test_type == "orbit_determination"
-                    || r.test_type == "orbit_determination_radar")
-        })
-        .count();
-    let mut sig: Vec<f64> = orbit_comparisons
-        .iter()
-        .filter(|c| c.common_epoch_source == "sbdb" && c.sigma_equiv_combined.is_finite())
-        .filter(|c| !radar_counts.contains_key(c.object.as_str()))
-        .map(|c| c.sigma_equiv_combined)
-        .collect();
-    let med_sig = if sig.is_empty() {
-        f64::NAN
-    } else {
-        percentile(&mut sig, 0.5)
-    };
-    let med_sig_s = if med_sig.is_finite() {
-        format!("{med_sig:.2}")
-    } else {
-        "n/a".to_string()
-    };
-    let fo_conv = results
-        .iter()
-        .filter(|r| {
-            r.channel == "core"
-                && r.test_type == "orbit_determination"
-                && r.findorb_rms_residual.is_some()
-        })
-        .count();
-
-    let km = GridAxis::PropKm;
-    let mas = GridAxis::EphMas;
-    let chip_pair = |axis: GridAxis, p50: Option<f64>, p90: Option<f64>, n: usize| -> String {
-        match (p50, p90) {
-            (Some(a), Some(b)) => format!(
-                "<td class=\"r1c\"><div class=\"r1line\">{}{}</div><span class=\"cn-n\">n {n}</span></td>",
-                ladder_chip(axis, a),
-                ladder_chip(axis, b)
-            ),
-            _ => format!("<td class=\"r1c hatch\" title=\"{HATCH_NOT_COMPARED}\">—</td>"),
-        }
-    };
-    // ASSIST propagation states its all-rows and excl-gap medians (numbers only).
-    let assist_prop_cell = {
-        let line = |label: &str, p50: Option<f64>, p90: Option<f64>, n: usize| -> String {
-            match (p50, p90) {
-                (Some(a), Some(b)) => format!(
-                    "<div class=\"r1line\"><span class=\"cn-n r1tag\">{label}</span>{}{}<span class=\"cn-n\">n {n}</span></div>",
-                    ladder_chip(km, a),
-                    ladder_chip(km, b)
-                ),
-                _ => format!(
-                    "<div class=\"r1line\"><span class=\"cn-n r1tag\">{label}</span><span class=\"cn-n\">—</span></div>"
-                ),
-            }
-        };
-        let n_excl = assist
-            .iter()
-            .filter(|((o, _), v)| !model_gap.contains(o.as_str()) && v.is_finite())
-            .count();
-        format!(
-            "<td class=\"r1c\">{}{}</td>",
-            line("all", pct(&assist, 0.5), pct(&assist, 0.9), n_rows(&assist)),
-            line(
-                "excl. gap",
-                pct_excl(&assist, 0.5),
-                pct_excl(&assist, 0.9),
-                n_excl
-            )
-        )
-    };
-
-    // Per-population object blocks in the one canonical order, worst-first inside
-    // a block. Shared by every A · by object grid in Part 2.
-    let objects: Vec<(&str, &str)> = obj2pop.iter().map(|(&o, &p)| (o, p)).collect();
-    let mut by_pop: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for &(o, p) in &objects {
-        by_pop.entry(p).or_default().push(o);
-    }
-    let mut blocks: Vec<(&str, Vec<&str>)> = by_pop.into_iter().collect();
-    for (_, objs) in blocks.iter_mut() {
-        objs.sort_by(|a, b| {
-            obj_worst(b)
-                .partial_cmp(&obj_worst(a))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-    }
-    let block_worst = |objs: &[&str]| -> f64 {
-        objs.iter()
-            .map(|o| obj_worst(o))
-            .fold(f64::NEG_INFINITY, f64::max)
-    };
-    blocks.sort_by(|a, b| {
-        population_rank(a.0)
-            .cmp(&population_rank(b.0))
-            .then_with(|| {
-                block_worst(&b.1)
-                    .partial_cmp(&block_worst(&a.1))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-    });
-
-    // Populations in the one canonical order, worst-first within a rank.
-    let mut pops: Vec<&str> = obj2pop
-        .values()
-        .copied()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let pop_worst = |pop: &str| -> f64 {
-        scoped(&emp, pop)
-            .into_iter()
-            .fold(f64::NEG_INFINITY, f64::max)
-    };
-    pops.sort_by(|a, b| {
-        population_rank(a).cmp(&population_rank(b)).then_with(|| {
-            pop_worst(b)
-                .partial_cmp(&pop_worst(a))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-    });
-
-    // ── readouts (the former "By tool and axis" row, split per axis) ──
-    let readout_prop = format!(
-        "<div class=\"grid-summary\">km</div><div class=\"grid-scroll\"><table class=\"agrid r1grid\"><thead><tr><th class=\"gobj\">tool</th><th>propagation vs JPL</th></tr></thead><tbody>\
-         <tr class=\"gsub\"><td class=\"gtool\">empyrean <span class=\"r1ref\">(under test)</span></td>{}</tr>\
-         <tr class=\"gsub\"><td class=\"gtool\">ASSIST</td>{}</tr>\
-         <tr class=\"gsub\"><td class=\"gtool\">find_orb</td>{}</tr>\
-         </tbody></table></div>",
-        chip_pair(km, pct(&emp, 0.5), pct(&emp, 0.9), n_rows(&emp)),
-        assist_prop_cell,
-        chip_pair(km, pct(&findorb, 0.5), pct(&findorb, 0.9), n_rows(&findorb)),
-    );
-    let readout_eph = format!(
-        "<div class=\"grid-summary\">mas</div><div class=\"grid-scroll\"><table class=\"agrid r1grid\"><thead><tr><th class=\"gobj\">tool</th><th>ephemeris vs JPL</th></tr></thead><tbody>\
-         <tr class=\"gsub\"><td class=\"gtool\">empyrean <span class=\"r1ref\">(under test)</span></td>{}</tr>\
-         <tr class=\"gsub\"><td class=\"gtool\">find_orb</td>{}</tr>\
-         </tbody></table></div>",
-        chip_pair(
-            mas,
-            pct(&emp_eph, 0.5),
-            pct(&emp_eph, 0.9),
-            n_rows(&emp_eph)
-        ),
-        chip_pair(mas, pct(&fo_eph, 0.5), pct(&fo_eph, 0.9), n_rows(&fo_eph)),
-    );
-    let readout_od = format!(
-        "<div class=\"grid-summary\">{}</div><div class=\"grid-scroll\"><table class=\"agrid r1grid\"><thead><tr><th class=\"gobj\">tool</th><th>orbit determination vs JPL</th></tr></thead><tbody>\
-         <tr class=\"gsub\"><td class=\"gtool\">empyrean <span class=\"r1ref\">(under test)</span></td><td class=\"r1c\">{od_conv}/{od_att}<br/><span class=\"cn-n\">{} {med_sig_s}</span></td></tr>\
-         <tr class=\"gsub\"><td class=\"gtool\">find_orb</td><td class=\"r1c\">{fo_conv}<br/><span class=\"cn-n\">{}: {HATCH_NO_RECORD}</span></td></tr>\
-         </tbody></table></div>",
-        uhdr("σ_eq"),
-        uhdr("σ_eq"),
-        uhdr("σ_eq"),
-    );
-
-    // ── A · by object (folded behind one `per object` disclosure per section) ──
-    let a_prop = {
-        let mut h = String::new();
-        h.push_str(
-            "<details class=\"more-tables\"><summary class=\"more-sum\">per object</summary>",
-        );
-        h.push_str("<div class=\"panel-title\">By tool and object</div>");
-        h.push_str("<div class=\"grid-scroll\"><table class=\"agrid r3grid\"><thead><tr title=\"Each cell: that tool's median km difference from JPL Horizons across the seventeen horizons; smaller closer; one decade ladder; hatched where the tool has no rows; dagger = an object ASSIST cannot model.\"><th class=\"gobj\">object</th><th>empyrean</th><th>ASSIST</th><th>find_orb</th></tr></thead><tbody>");
-        for (pop, objs) in &blocks {
-            h.push_str(&format!(
-                "<tr class=\"gpophdr\"><td class=\"gpopname\" colspan=\"4\">{} ({})</td></tr>",
-                attr_escape(pop),
-                objs.len()
-            ));
-            for &obj in objs {
-                let is_gap = model_gap.contains(obj);
-                h.push_str(&format!(
-                    "<tr class=\"gobjr\"><td class=\"gobjname2\">{}</td>{}{}{}</tr>",
-                    attr_escape(obj),
-                    part2_cell(km, obj_median(&emp, obj), false, None),
-                    part2_cell(km, obj_median(&assist, obj), is_gap, None),
-                    part2_cell(km, obj_median(&findorb, obj), false, None),
-                ));
-            }
-        }
-        h.push_str("</tbody></table></div></details>");
-        h
-    };
-    let a_eph = {
-        let mut h = String::new();
-        h.push_str(
-            "<details class=\"more-tables\"><summary class=\"more-sum\">per object</summary>",
-        );
-        h.push_str("<div class=\"panel-title\">By tool and object</div>");
-        if emp_eph.is_empty() && fo_eph.is_empty() {
-            h.push_str("<div class=\"grid-scroll\"><table class=\"agrid r3grid\"><tbody><tr class=\"gobjr\"><td class=\"gobjname2 hatch\" title=\"no ephemeris comparison rows in this run, not measured\">not measured</td></tr></tbody></table></div>");
-        } else {
-            h.push_str("<div class=\"grid-scroll\"><table class=\"agrid r3grid\"><thead><tr title=\"Each cell: that tool's median sky separation from JPL Horizons across the horizons (mas); smaller closer; one decade ladder; hatched where the tool has no rows.\"><th class=\"gobj\">object</th><th>empyrean</th><th>find_orb</th></tr></thead><tbody>");
-            for (pop, objs) in &blocks {
-                h.push_str(&format!(
-                    "<tr class=\"gpophdr\"><td class=\"gpopname\" colspan=\"3\">{} ({})</td></tr>",
-                    attr_escape(pop),
-                    objs.len()
-                ));
-                for &obj in objs {
-                    h.push_str(&format!(
-                        "<tr class=\"gobjr\"><td class=\"gobjname2\">{}</td>{}{}</tr>",
-                        attr_escape(obj),
-                        part2_cell(mas, obj_median(&emp_eph, obj), false, None),
-                        part2_cell(mas, obj_median(&fo_eph, obj), false, None),
-                    ));
-                }
-            }
-            h.push_str("</tbody></table></div>");
-        }
-        h.push_str("</details>");
-        h
-    };
-    let a_od = {
-        // De-duplication (S3 item 6): §1.3A owns the per-object empyrean σ_eq vs
-        // JPL, so this cross-fitter view keeps only what §1.3A lacks, the
-        // external fitters' own convergence, and links to §1.3A. find_orb
-        // publishes no covariance, so it carries only its convergence.
-        let mut fo_od: HashMap<&str, &ValidationResult> = HashMap::new();
-        for r in results {
-            if r.test_type == "orbit_determination"
-                && r.channel == "core"
-                && (r.findorb_rms_residual.is_some() || r.findorb_n_obs_used.is_some())
-            {
-                fo_od.insert(r.object.as_str(), r);
-            }
-        }
-        let fo_cell = |obj: &str| -> String {
-            match fo_od.get(obj).map(|r| r.findorb_rms_residual.is_some()) {
-                Some(true) => "<td class=\"r1c\" title=\"converged · find_orb publishes no covariance, so no σ_eq\">—</td>".to_string(),
-                _ => format!("<td class=\"r1c hatch\" title=\"{HATCH_NOT_ATTEMPTED}\"></td>"),
-            }
-        };
-        let mut h = String::new();
-        h.push_str(
-            "<details class=\"more-tables\"><summary class=\"more-sum\">per object</summary>",
-        );
-        h.push_str("<div class=\"panel-title\" title=\"By object and fitter, the external fitters' own convergence; empyrean's per-object σ_eq to JPL lives in §1.3A\">By object and fitter <a class=\"xref\" href=\"#s08b\" title=\"empyrean's per-object σ_eq to JPL\">§1.3A</a></div>");
-        h.push_str("<div class=\"grid-scroll\"><table class=\"agrid r3grid\"><thead><tr title=\"Each external fitter's own convergence on the SBDB arc; empyrean's per-object σ_eq to JPL lives in §1.3A. find_orb publishes no covariance, so its cell shows only whether it fit the arc.\"><th class=\"gobj\">object</th><th>find_orb</th></tr></thead><tbody>");
-        for (pop, objs) in &blocks {
-            h.push_str(&format!(
-                "<tr class=\"gpophdr\"><td class=\"gpopname\" colspan=\"2\">{} ({})</td></tr>",
-                attr_escape(pop),
-                objs.len()
-            ));
-            for &obj in objs {
-                h.push_str(&format!(
-                    "<tr class=\"gobjr\"><td class=\"gobjname2\">{}</td>{}</tr>",
-                    attr_escape(obj),
-                    fo_cell(obj),
-                ));
-            }
-        }
-        h.push_str("</tbody></table></div></details>");
-        h
-    };
-
-    // ── B · by population (visible; the slot eyebrow and section name it) ──
-    let b_prop = {
-        let mut h = String::new();
-        h.push_str("<div class=\"grid-scroll\"><table class=\"agrid r2grid\"><thead><tr title=\"Each cell: that tool's median km offset from JPL Horizons over a population's objects (n stated); one decade ladder, smaller closer; dagger = a population with an object ASSIST cannot model.\"><th class=\"gobj\">population</th><th>empyrean</th><th>ASSIST</th><th>find_orb</th></tr></thead><tbody>");
-        for &pop in &pops {
-            let pop_gap = obj2pop
-                .iter()
-                .any(|(o, p)| *p == pop && model_gap.contains(*o));
-            h.push_str(&format!(
-                "<tr class=\"gsub\"><td class=\"gtool\">{}</td>{}{}{}</tr>",
-                attr_escape(pop),
-                part2_cell(
-                    km,
-                    median_of(scoped(&emp, pop)),
-                    false,
-                    Some(scoped_nobj(&emp, pop))
-                ),
-                part2_cell(
-                    km,
-                    median_of(scoped(&assist, pop)),
-                    pop_gap,
-                    Some(scoped_nobj(&assist, pop))
-                ),
-                part2_cell(
-                    km,
-                    median_of(scoped(&findorb, pop)),
-                    false,
-                    Some(scoped_nobj(&findorb, pop))
-                ),
-            ));
-        }
-        h.push_str("</tbody></table></div>");
-        h
-    };
-    let b_eph = {
-        let mut h = String::new();
-        h.push_str("<div class=\"grid-scroll\"><table class=\"agrid r2grid\"><thead><tr title=\"Each cell: that tool's median sky separation from JPL Horizons over a population's objects (mas, n stated); one decade ladder, smaller closer.\"><th class=\"gobj\">population</th><th>empyrean</th><th>find_orb</th></tr></thead><tbody>");
-        for &pop in &pops {
-            h.push_str(&format!(
-                "<tr class=\"gsub\"><td class=\"gtool\">{}</td>{}{}</tr>",
-                attr_escape(pop),
-                part2_cell(
-                    mas,
-                    median_of(scoped(&emp_eph, pop)),
-                    false,
-                    Some(scoped_nobj(&emp_eph, pop))
-                ),
-                part2_cell(
-                    mas,
-                    median_of(scoped(&fo_eph, pop)),
-                    false,
-                    Some(scoped_nobj(&fo_eph, pop))
-                ),
-            ));
-        }
-        h.push_str("</tbody></table></div>");
-        h
-    };
-    let b_od = {
-        // empyrean median σ_eq per population (same rows §1.3A's marginal uses);
-        // find_orb's convergence count per population. Numbers only, never a rank.
-        let mut sig_pop: HashMap<&str, Vec<f64>> = HashMap::new();
-        for c in orbit_comparisons {
-            if c.common_epoch_source != "sbdb"
-                || !c.sigma_equiv_combined.is_finite()
-                || radar_counts.contains_key(c.object.as_str())
-            {
-                continue;
-            }
-            if let Some(pop) = obj2pop.get(c.object.as_str()) {
-                sig_pop
-                    .entry(*pop)
-                    .or_default()
-                    .push(c.sigma_equiv_combined);
-            }
-        }
-        let mut fo_pop: HashMap<&str, (usize, usize)> = HashMap::new();
-        for r in results {
-            if r.test_type == "orbit_determination"
-                && r.channel == "core"
-                && (r.findorb_rms_residual.is_some() || r.findorb_n_obs_used.is_some())
-                && let Some(pop) = obj2pop.get(r.object.as_str())
-            {
-                let e = fo_pop.entry(*pop).or_insert((0, 0));
-                e.1 += 1;
-                if r.findorb_rms_residual.is_some() {
-                    e.0 += 1;
-                }
-            }
-        }
-        let mut h = String::new();
-        h.push_str(&format!(
-            "<div class=\"grid-scroll\"><table class=\"agrid odgrid\"><thead><tr title=\"empyrean: median σ-equivalent distance to JPL over a population's objects (radar-solution objects excluded); find_orb: fits converged of attempted. Numbers, never a rank.\"><th class=\"gobj\">population</th><th class=\"od-d\">empyrean {}</th><th class=\"od-d\">find_orb conv.</th></tr></thead><tbody>",
-            uhdr("σ_eq")
-        ));
-        for &pop in &pops {
-            let es = sig_pop.get(pop).filter(|v| !v.is_empty()).map(|v| {
-                let mut s = v.clone();
-                format!("{:.2}", percentile(&mut s, 0.5))
-            });
-            let emp_c = match es {
-                Some(s) => format!("<td class=\"od-d\">{s}</td>"),
-                None => "<td class=\"od-d hatch\" title=\"no finite σ_eq for this population in this run, not measured\">not measured</td>".to_string(),
-            };
-            let fo_c = match fo_pop.get(pop) {
-                Some((c, a)) => format!("<td class=\"od-d\">{c}/{a}</td>"),
-                None => format!("<td class=\"od-d hatch\" title=\"{HATCH_NOT_ATTEMPTED}\"></td>"),
-            };
-            h.push_str(&format!(
-                "<tr class=\"gobjrow\"><td class=\"gobjname\">{}</td>{emp_c}{fo_c}</tr>",
-                attr_escape(pop)
-            ));
-        }
-        h.push_str("</tbody></table></div>");
-        // The OD convergence matrix (object · arc × every OD tool the plan fits
-        // with) rides in 2.3's B slot beside the per-population closeness
-        // marginal: one column per engine channel and external fitter, converged
-        // with its iteration count or the status by name.
-        h.push_str(&build_convergence_matrix_html(results));
-        h
-    };
-
-    // ── C · cost (the per-axis timing tables; the per-object G grid folded) ──
-    let fold_grid = |g: String| -> String {
-        format!(
-            "<details class=\"more-tables\"><summary class=\"more-sum\">per object</summary>{g}</details>"
-        )
-    };
-    let c_prop = format!(
-        "{}{}{}",
-        build_part2_timing_t1(results),
-        build_part2_timing_t2_axis(results, "propagation", emp_eph_ch, emp_od_ch),
-        fold_grid(build_timing_grid_axis(
-            results,
-            "propagation",
-            emp_eph_ch,
-            emp_od_ch
-        )),
-    );
-    let c_eph = format!(
-        "{}{}",
-        build_part2_timing_t2_axis(results, "ephemeris", emp_eph_ch, emp_od_ch),
-        fold_grid(build_timing_grid_axis(
-            results,
-            "ephemeris",
-            emp_eph_ch,
-            emp_od_ch
-        )),
-    );
-    let c_od = format!(
-        "{}{}",
-        build_part2_timing_t2_axis(results, "orbit_determination", emp_eph_ch, emp_od_ch),
-        fold_grid(build_timing_grid_axis(
-            results,
-            "orbit_determination",
-            emp_eph_ch,
-            emp_od_ch
-        )),
-    );
-
-    // ── Method folds (one per section; the former §2.1 disclosure, by axis) ──
-    let method_prop = "<div class=\"disclosures\"><details><summary>Method</summary><div class=\"disc-body\">Each tool states its own numbers against JPL on the one decade ladder. Propagation cells: median and p90 offset from Horizons (km). A tool omitting the Marsden &Delta;T term the daggered objects need shows a force-model gap there (with-gap and excl-gap medians both). Timing: p50 wall clock at its own boundary, integrate-only (ASSIST), whole-call (tool under test), per-fit (find_orb), read down a row; the capped (loud-FAIL) rows count in the n column, never substituted. kete and jorbit emit timing only; find_orb is fit-then-propagate; OpenOrb, GRSS, OrbFit, layup have no rows and stay hatched. In the cost tables, compare arms only within a boundary and read each population column down.</div></details></div>";
-    let method_eph = "<div class=\"disclosures\"><details><summary>Method</summary><div class=\"disc-body\">Ephemeris cells: median and p90 sky separation from JPL Horizons (mas), averaged over the observing sites. Timing: p50 wall clock at the whole-call boundary; the empyrean column names its channel when the rust channel carries no wall clock for an arm in this run. In the cost table, read each population column down.</div></details></div>";
-    let method_od = "<div class=\"disclosures\"><details><summary>Method</summary><div class=\"disc-body\">OD cell: fits converged of attempted and median &sigma;-equivalent distance to JPL; empyrean's per-object &sigma;_eq lives in &sect;1.3A. find_orb publishes no covariance, so it shows only whether it fit the arc. Objects whose JPL solution used radar are out of the &sigma;_eq statistic, counted, never dropped. The cost table is per-fit wall clock; read each population column down.</div></details></div>";
-
-    format!(
-        "{}{}{}",
-        part1_section(
-            "s-prop",
-            "2.1",
-            "Propagation",
-            "Propagation, every tool's own offset from JPL",
-            &readout_prop,
-            &a_prop,
-            &b_prop,
-            &c_prop,
-            method_prop,
-        ),
-        part1_section(
-            "s-eph",
-            "2.2",
-            "Ephemeris",
-            "Ephemeris, every tool's own sky separation from JPL",
-            &readout_eph,
-            &a_eph,
-            &b_eph,
-            &c_eph,
-            method_eph,
-        ),
-        part1_section(
-            "s-od",
-            "2.3",
-            "Orbit determination",
-            "Orbit determination, every fitter's own convergence &amp; closeness",
-            &readout_od,
-            &a_od,
-            &b_od,
-            &c_od,
-            method_od,
-        ),
-    )
-}
-
-/// Part-2 cost: the population × tool median wall-clock table for ONE axis, on
-/// the TimingMs ladder via `part2_cell`, hatched where untimed. S7 splits the
-/// former three-axis `build_part2_timing_t2` so each Part-2 section owns its C.
-fn build_part2_timing_t2_axis(
-    results: &[ValidationResult],
-    axis: &str,
-    emp_eph: (&'static str, bool),
-    emp_od: (&'static str, bool),
-) -> String {
-    let (eph_ch, eph_fallback) = emp_eph;
-    let (od_ch, od_fallback) = emp_od;
-    let mut pops: Vec<&str> = results
-        .iter()
-        .filter(|r| r.channel == "rust" && r.test_type == "propagation")
-        .map(|r| r.population.as_str())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    pops.sort_by_key(|p| population_rank(p));
-    let mut pop_objs: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for r in results {
-        if r.channel == "rust" && r.test_type == "propagation" {
-            pop_objs
-                .entry(r.population.as_str())
-                .or_default()
-                .insert(r.object.as_str());
-        }
-    }
-    let tms = GridAxis::TimingMs;
-    let pop_cell =
-        |test_type: &str, pop: &str, getter: &dyn Fn(&ValidationResult) -> Option<f64>| -> String {
-            let objs = pop_objs.get(pop);
-            let mut vals: Vec<f64> = results
-                .iter()
-                .filter(|r| r.test_type == test_type)
-                .filter(|r| objs.map(|s| s.contains(r.object.as_str())).unwrap_or(false))
-                .filter_map(getter)
-                .filter(|v| v.is_finite())
-                .collect();
-            if vals.is_empty() {
-                part2_cell(tms, None, false, None)
-            } else {
-                let n = vals.len();
-                let m = percentile(&mut vals, 0.5);
-                part2_cell(tms, Some(m), false, Some(n))
-            }
-        };
-    let (columns, id, reading): (Vec<Part2TimingColumn<'_>>, &str, &str) = match axis {
-        "ephemeris" => (
-            vec![
-                (
-                    "empyrean",
-                    Some(BOUND_B),
-                    if eph_fallback { Some(CORE_NOTE) } else { None },
-                    emp_eph_getter(eph_ch),
-                ),
-                (
-                    "kete",
-                    Some(BOUND_B),
-                    None,
-                    Box::new(|r: &ValidationResult| r.kete_time_ms),
-                ),
-                (
-                    "jorbit",
-                    Some(BOUND_B),
-                    None,
-                    Box::new(|r: &ValidationResult| r.jorbit_time_ms),
-                ),
-            ],
-            "t2-eph-time",
-            "median ms · by population",
-        ),
-        "orbit_determination" => (
-            vec![
-                (
-                    "empyrean",
-                    Some(BOUND_C),
-                    if od_fallback { Some(CORE_NOTE) } else { None },
-                    emp_od_getter(od_ch),
-                ),
-                (
-                    "find_orb",
-                    Some(BOUND_C),
-                    None,
-                    Box::new(|r: &ValidationResult| r.findorb_time_ms),
-                ),
-            ],
-            "t2-od-time",
-            "median ms · by population",
-        ),
-        _ => (
-            vec![
-                (
-                    "empyrean",
-                    Some(BOUND_B),
-                    None,
-                    rust_arm("first_order_detection_on"),
-                ),
-                ("ASSIST", Some(BOUND_A), None, assist_prop_getter()),
-                (
-                    "kete",
-                    Some(BOUND_B),
-                    None,
-                    Box::new(|r: &ValidationResult| r.kete_time_ms),
-                ),
-                (
-                    "jorbit",
-                    Some(BOUND_B),
-                    None,
-                    Box::new(|r: &ValidationResult| r.jorbit_time_ms),
-                ),
-            ],
-            "t2-prop-time",
-            "median ms · by population",
-        ),
-    };
-    let tt = match axis {
-        "ephemeris" => "ephemeris",
-        "orbit_determination" => "orbit_determination",
-        _ => "propagation",
-    };
-    let mut h = String::new();
-    // S7: no panel-title, the "C · cost" slot eyebrow and the section axis name
-    // this table; the one visible key line (the reading guidance) stays.
-    h.push_str(&format!(
-        "<div class=\"grid-summary\">{}</div>",
-        attr_escape(reading)
-    ));
-    h.push_str(&format!(
-        "<div class=\"{GRID_SCROLL_STICKY}\"><table class=\"agrid r2grid\" id=\"{id}\"><thead><tr><th class=\"gobj\">population</th>"
-    ));
-    for (label, _boundary, note, _) in &columns {
-        let mut chips = String::new();
-        if let Some((txt, hover)) = note {
-            chips.push_str(&format!(
-                "<span class=\"tbnote\" title=\"{}\">{}</span>",
-                attr_escape(hover),
-                txt
-            ));
-        }
-        h.push_str(&format!("<th>{}{chips}</th>", attr_escape(label)));
-    }
-    h.push_str("</tr></thead><tbody>");
-    for &pop in &pops {
-        h.push_str(&format!(
-            "<tr class=\"gsub\"><td class=\"gtool\">{}</td>",
-            attr_escape(pop)
-        ));
-        for (_, _, _, getter) in &columns {
-            h.push_str(&pop_cell(tt, pop, getter.as_ref()));
-        }
-        h.push_str("</tr>");
-    }
-    h.push_str("</tbody></table></div>");
-    h
-}
-
-/// Part-2 cost: the per-object timing grid for ONE axis (G1 propagation, G2
-/// ephemeris, G3 orbit-determination), on the TimingMs ladder with its boundary
-/// chips and one reading line. Every tool keeps its place; a tool untimed on an
-/// axis is hatched, never dropped. S7 splits the former `build_timing_grids`.
-fn build_timing_grid_axis(
-    results: &[ValidationResult],
-    axis: &str,
-    emp_eph: (&'static str, bool),
-    emp_od: (&'static str, bool),
-) -> String {
-    let (eph_ch, eph_fallback) = emp_eph;
-    let (od_ch, od_fallback) = emp_od;
-    match axis {
-        "ephemeris" => {
-            let emp_g2 = {
-                let col = TimingCol::timed("empyrean", emp_eph_getter(eph_ch), BOUND_B);
-                if eph_fallback {
-                    col.with_note(CORE_NOTE)
-                } else {
-                    col
-                }
-            };
-            let g2: Vec<TimingCol> = vec![
-                emp_g2,
-                TimingCol::timed(
-                    "kete",
-                    Box::new(|r: &ValidationResult| r.kete_time_ms),
-                    BOUND_B,
-                ),
-                TimingCol::timed(
-                    "jorbit",
-                    Box::new(|r: &ValidationResult| r.jorbit_time_ms),
-                    BOUND_B,
-                ),
-                TimingCol::untimed("OpenOrb", format!("OpenOrb: {HATCH_NOT_IN_RUN}")),
-                TimingCol::untimed("GRSS", format!("GRSS: {HATCH_NOT_IN_RUN}")),
-            ];
-            build_timing_grid(
-                results,
-                "g2-eph-time",
-                "G2 · per-object ephemeris",
-                "ephemeris",
-                &g2,
-                false,
-                "Each cell is that tool's median ephemeris wall clock for an object; the empyrean column names its channel. Read down a column.",
-            )
-        }
-        "orbit_determination" => {
-            let emp_g3 = {
-                let col = TimingCol::timed("empyrean", emp_od_getter(od_ch), BOUND_C);
-                if od_fallback {
-                    col.with_note(CORE_NOTE)
-                } else {
-                    col
-                }
-            };
-            let g3: Vec<TimingCol> = vec![
-                emp_g3,
-                TimingCol::timed(
-                    "find_orb",
-                    Box::new(|r: &ValidationResult| r.findorb_time_ms),
-                    BOUND_C,
-                ),
-                TimingCol::untimed("layup", format!("layup: {HATCH_NOT_IN_RUN}")),
-                TimingCol::untimed("GRSS", format!("GRSS: {HATCH_NOT_IN_RUN}")),
-            ];
-            build_timing_grid(
-                results,
-                "g3-od-time",
-                "G3 · per-object orbit-determination",
-                "orbit_determination",
-                &g3,
-                false,
-                "Each cell is that tool's median per-fit wall clock for an object on the ms ladder. Read down a column.",
-            )
-        }
-        _ => {
-            let g1: Vec<TimingCol> = vec![
-                TimingCol::timed("emp state only", rust_arm("f64_detection_on"), BOUND_B),
-                TimingCol::timed(
-                    "emp first order",
-                    rust_arm("first_order_detection_on"),
-                    BOUND_B,
-                ),
-                TimingCol::timed("ASSIST", assist_prop_getter(), BOUND_A),
-                TimingCol::timed(
-                    "kete",
-                    Box::new(|r: &ValidationResult| r.kete_time_ms),
-                    BOUND_B,
-                ),
-                TimingCol::timed(
-                    "jorbit",
-                    Box::new(|r: &ValidationResult| r.jorbit_time_ms),
-                    BOUND_B,
-                ),
-                TimingCol::untimed("find_orb", "find_orb: wall clock measured per OD fit only"),
-            ];
-            build_timing_grid(
-                results,
-                "g1-prop-time",
-                "G1 · per-object propagation",
-                "propagation",
-                &g1,
-                false,
-                "Each cell is that arm's median wall clock over an object's rows; the chip marks its boundary. Read down a column, not across.",
-            )
-        }
-    }
-}
-
 // ── Part 4: covariance realism ──────────────────────────────────────
 //
 // Is a stated one sigma really one sigma? The coverage statement is
@@ -6587,17 +6304,24 @@ fn build_timing_grid_axis(
 // complete per-object table carries the pathology fingerprint, the reduced-χ²
 // pair against JPL, and the sigma ratio.
 
+/// The root-sum-square of the three position sigmas of a Cartesian record.
+fn pos_sigma(s: &[f64; 6]) -> f64 {
+    (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt()
+}
+
 /// Pathology fingerprint from an OrbitComparison (design §4/§8): CONSISTENT,
 /// CORRELATION (joint d² ≫ marginal), ROTATION (principal-axis rotation >30°),
-/// or a scale-only disagreement.
+/// or a scale-only disagreement. One statistic throughout: the record's own d² (the sidecar's
+/// frame, Keplerian elements), gated by \\(\\sqrt{d^2_\\text{joint}/6} < 1\\) and fingerprinted
+/// by the same joint and marginal d²; the Cartesian σ_eq the cards print is a different score.
 fn cov_pathology(c: &crate::schema::OrbitComparison) -> &'static str {
-    if !c.sigma_equiv_combined.is_finite() {
-        return "no metric (Σ_ref not SPD)";
+    let joint = c.mahalanobis_d2_combined_metric;
+    if !joint.is_finite() {
+        return "no metric (Σ_fit+Σ_ref not SPD)";
     }
-    if c.sigma_equiv_combined < 1.0 {
+    if (joint / 6.0).sqrt() < 1.0 {
         return "CONSISTENT";
     }
-    let joint = c.mahalanobis_d2_combined_metric;
     let marg = c.mahalanobis_d2_marginal;
     if joint.is_finite() && marg.is_finite() && marg > 0.0 && joint > 4.0 * marg {
         return "CORRELATION";
@@ -6626,17 +6350,31 @@ struct CovStats {
     med: f64,
     /// Finite records with σ_eq ≤ 1, ≤ 3 and > 10.
     le1: usize,
-    le3: usize,
+    within_bound: usize,
     gt10: usize,
 }
 
-/// Expected median σ_eq of a 6-DOF chi distribution, χ(6)/√6.
-const COV_EXPECTED_MEDIAN: &str = "0.944";
-/// Expected fraction of a 6-DOF chi distribution within 1σ_eq, as the table prints it.
-const COV_EXPECTED_LE1: &str = "57.7%";
-/// Expected fraction within 3σ_eq, as the table prints it.
-const COV_EXPECTED_LE3: &str = "~100%";
-
+/// Expected median σ_eq of a 6-DOF chi distribution, χ(6)/√6: the median of √(χ²₆/6), 0.944.
+fn cov_expected_median() -> String {
+    format!("{:.3}", crate::chi2::median_sigma_eq(6))
+}
+/// Expected fraction of a 6-DOF chi distribution within 1σ_eq, as the table prints it (57.7%).
+fn cov_expected_le1() -> String {
+    format!(
+        "{:.1}%",
+        100.0 * crate::chi2::expected_fraction_within(1.0, 6)
+    )
+}
+/// The σ_eq a 6-DOF distance within 3σ is at most: √(χ²₆ at 99.73% / 6), 1.83. A distance of
+/// \(k\) dimensions is within 3σ when \(d^2\) is at most the chi-square quantile at 99.73%,
+/// never when \(\sqrt{d^2/k} \le 3\) (which admits \(d^2 \le 54\), 6.2σ, for \(k = 6\)).
+fn cov_bound_sigma_eq() -> f64 {
+    crate::chi2::bound_sigma_eq(6)
+}
+/// What the model expects inside that bound, by definition of it: 99.73%.
+fn cov_expected_within_bound() -> String {
+    format!("{:.2}%", 100.0 * crate::chi2::THREE_SIGMA_PROBABILITY)
+}
 /// The [`CovStats`] of the canonical sbdb-direction records.
 fn cov_stats(
     recs: &[&crate::schema::OrbitComparison],
@@ -6665,7 +6403,8 @@ fn cov_stats(
         percentile(&mut fs, 0.5)
     };
     let le1 = finite.iter().filter(|&&v| v <= 1.0).count();
-    let le3 = finite.iter().filter(|&&v| v <= 3.0).count();
+    let bound = cov_bound_sigma_eq();
+    let within_bound = finite.iter().filter(|&&v| v <= bound).count();
     let gt10 = finite.iter().filter(|&&v| v > 10.0).count();
     CovStats {
         n_radar_excl_recs,
@@ -6674,7 +6413,7 @@ fn cov_stats(
         n_total,
         med,
         le1,
-        le3,
+        within_bound,
         gt10,
     }
 }
@@ -6729,7 +6468,7 @@ fn build_covariance_realism_html(
         n_total,
         med,
         le1,
-        le3,
+        within_bound,
         gt10,
     } = cov_stats(&recs, &radar_counts);
     let pct = |n: usize, d: usize| {
@@ -6741,32 +6480,36 @@ fn build_covariance_realism_html(
     };
 
     let mut h = String::new();
-    h.push_str(&format!(
-        "<div class=\"grid-summary\">Median σ_eq {med:.2} vs 0.94 expected (6-DOF); ~{0:.0}% too tight.</div>",
-        (med / 0.944 - 1.0) * 100.0
-    ));
+    if !has_cartesian_sigma_eq(results) {
+        h.push_str("<div class=\"grid-summary\" title=\"this run carries no Cartesian fit_vs_jpl score for empyrean, and the Keplerian score is not printed under the same name\">σ_eq withheld</div>");
+    }
 
     // Coverage table.
     h.push_str(&format!(
-        "<div class=\"grid-scroll\"><table class=\"agrid covtab\"><thead><tr><th class=\"gobj\">statistic</th><th>{}</th><th title=\"{n_radar_excl_recs} SBDB records excluded across the radar objects\">observed · {n_finite} finite of {n_total} · {n_radar_excl_objs} radar objects excluded</th></tr></thead><tbody>",
-        uhdr("expected · χ(6)/√6"),
+        "<div class=\"grid-scroll\"><table class=\"agrid covtab\"><thead><tr><th class=\"gobj\">statistic</th><th title=\"the χ(6)/√6 model\">{}</th><th title=\"{n_finite} finite of {n_total}; {n_radar_excl_objs} radar objects excluded ({n_radar_excl_recs} SBDB records)\">observed, n = {n_finite}</th></tr></thead><tbody>",
+        uhdr("expected"),
     ));
-    h.push_str(&format!("<tr class=\"gsub\"><td class=\"gtool\">median σ_eq</td><td class=\"r1c\">{COV_EXPECTED_MEDIAN}</td><td class=\"r1c\">{med:.2}</td></tr>"));
-    h.push_str(&format!("<tr class=\"gsub\"><td class=\"gtool\">fraction ≤ 1σ</td><td class=\"r1c\">{COV_EXPECTED_LE1}</td><td class=\"r1c\">{:.0}% ({}/{})</td></tr>", pct(le1, n_finite), le1, n_finite));
-    h.push_str(&format!("<tr class=\"gsub\"><td class=\"gtool\">fraction ≤ 3σ</td><td class=\"r1c\">{COV_EXPECTED_LE3}</td><td class=\"r1c\">{:.0}% ({}/{})</td></tr>", pct(le3, n_finite), le3, n_finite));
-    h.push_str(&format!("<tr class=\"gsub\"><td class=\"gtool\">entries beyond 10σ</td><td class=\"r1c\">~0</td><td class=\"r1c\">{gt10}</td></tr>"));
+    let (exp_med, exp_le1, exp_bound) = (
+        cov_expected_median(),
+        cov_expected_le1(),
+        cov_expected_within_bound(),
+    );
+    h.push_str(&format!("<tr class=\"gsub\"><td class=\"gtool\">median σ_eq</td><td class=\"r1c\">{exp_med}</td><td class=\"r1c\">{med:.2}</td></tr>"));
+    h.push_str(&format!("<tr class=\"gsub\"><td class=\"gtool\">within 1σ</td><td class=\"r1c\">{exp_le1}</td><td class=\"r1c\">{:.0}% ({}/{})</td></tr>", pct(le1, n_finite), le1, n_finite));
+    h.push_str(&format!("<tr class=\"gsub\"><td class=\"gtool\" title=\"within 3σ of a 6-dimensional solution means d² at or below the chi-square 99.73% quantile ({:.2}), that is σ_eq at or below {:.2}; σ_eq ≤ 3 would admit d² up to 54, about 6.2σ\">within 99.73%</td><td class=\"r1c\">{exp_bound}</td><td class=\"r1c\">{:.0}% ({}/{})</td></tr>", crate::chi2::bound_d2(6), cov_bound_sigma_eq(), pct(within_bound, n_finite), within_bound, n_finite));
+    h.push_str(&format!("<tr class=\"gsub\"><td class=\"gtool\">beyond 10σ</td><td class=\"r1c\">~0</td><td class=\"r1c\">{gt10}</td></tr>"));
     h.push_str("</tbody></table></div>");
 
     // Complete per-object table.
-    h.push_str("<div class=\"panel-title\" title=\"Complete per-object table, every object with a comparison record\">Complete per-object table</div>");
+    h.push_str("<div class=\"panel-title\">Per object</div>");
     // De-duplication (S3 item 6): the duplicate per-object σ_eq column is dropped
     // here, §1.3A owns the per-object σ_eq vs JPL and the CDF panel above already
     // shows its distribution. This table keeps the pathology fingerprint, the
     // paired reduced-χ², the σ ratio and the JPL data arc, which live nowhere else.
     h.push_str(&format!(
-        "<div class=\"grid-scroll\"><table class=\"agrid covtab\"><thead><tr><th class=\"gobj\">object<br/><span class=\"cn-n\">empyrean vs JPL</span></th><th>pathology</th><th>{}</th><th>{}</th><th>arc (days)</th></tr></thead><tbody>",
+        "<div class=\"grid-scroll\"><table class=\"agrid covtab\"><thead><tr><th class=\"gobj\">object</th><th title=\"the fingerprint reads the sidecar's d² in Keplerian elements (joint against marginal, and the principal-axis rotation), not the Cartesian σ_eq printed on the cards\">pathology</th><th>{}</th><th>{}</th><th>arc (days)</th></tr></thead><tbody>",
         uhdr("χ²ᵣ emp / JPL"),
-        uhdr("σ ratio (a)"),
+        uhdr("σ ratio (position)"),
     ));
     let mut rows: Vec<&&crate::schema::OrbitComparison> = recs.iter().collect();
     rows.sort_by(|a, b| {
@@ -6789,10 +6532,11 @@ fn build_covariance_realism_html(
             (Some(e), None) => format!("{e:.2} / n/a"),
             _ => "—".to_string(),
         };
-        // sigma ratio in the a element (sigma_fit[0]/sigma_ref[0]).
+        // The ratio of the position sigmas, root-sum-square of the x, y, z sigmas of
+        // the record's one Cartesian basis (frame-invariant).
         let sr = {
-            let f = c.sigma_fit[0];
-            let r = c.sigma_ref[0];
+            let f = pos_sigma(&c.sigma_fit);
+            let r = pos_sigma(&c.sigma_ref);
             if f.is_finite() && r.is_finite() && r != 0.0 {
                 format!("{:.2}", f / r)
             } else {
@@ -6810,10 +6554,6 @@ fn build_covariance_realism_html(
         ));
     }
     h.push_str("</tbody></table></div>");
-    // Named not-yet-measured list.
-    h.push_str("<div class=\"disclosures\" style=\"margin-top:14px\"><details><summary>");
-    h.push_str(DISCLOSURE_SUMMARY);
-    h.push_str("</summary><div class=\"disc-body\">Not yet measured: propagated-covariance coverage (are k-sigma ellipsoids at +N years k-sigma in truth); multi-epoch / time-resolved realism; debiased residual statistics per weighting scheme; realism per observation noise model (the per-station Gaussian / Student-t / night-scale mixture of the observation-noise design, not yet in scott); sigma-point and Monte-Carlo cross-check against the first-order covariance; non-linearity diagnostics; the post-selection correction propagated through the metric.</div></details></div>");
     h
 }
 
@@ -6830,16 +6570,6 @@ fn build_covariance_realism_html(
 /// or `None` when the row does not belong to that column.
 type TimingGetter = Box<dyn Fn(&ValidationResult) -> Option<f64>>;
 
-/// One column spec for a Part 2 timing grid: the header label, an optional
-/// boundary chip (letter plus its hover text), an optional note chip (short text
-/// plus its hover text), and the value getter for that column's cells.
-type Part2TimingColumn<'a> = (
-    &'a str,
-    Option<(char, &'static str)>,
-    Option<(&'static str, &'static str)>,
-    TimingGetter,
-);
-
 /// The measured boundary of a timing column: a one-letter header chip with the
 /// plain-words explanation on its hover.
 const BOUND_A: (char, &str) = (
@@ -6850,7 +6580,14 @@ const BOUND_B: (char, &str) = (
     'B',
     "whole call: construction, integration, event detection and dense output",
 );
-const BOUND_C: (char, &str) = ('C', "per fit: one full orbit-determination fit");
+const BOUND_C: (char, &str) = (
+    'C',
+    "per attempt: one full orbit-determination fit attempt, converged or not",
+);
+const BOUND_D: (char, &str) = (
+    'D',
+    "whole program: process start-up, reading its data files, and integration",
+);
 
 /// The visible label a substituted empyrean ephemeris column carries, so the
 /// core-for-rust fall-back is never silent.
@@ -7004,7 +6741,7 @@ fn tool_timing_cols(
         // heatmap above keys on; the f64 arm lives in Part 2's wall-clock matrix.
         ("empyrean", "propagation") => vec![TimingCol::timed(
             "empyrean",
-            rust_arm(EMP_SECTION1_ARM),
+            rust_arm(EMP_ACCURACY_ARM),
             BOUND_B,
         )],
         ("empyrean", "ephemeris") => {
@@ -7037,9 +6774,10 @@ fn tool_timing_cols(
             Box::new(|r: &ValidationResult| r.findorb_time_ms),
             BOUND_C,
         )],
-        ("findorb", _) => vec![TimingCol::untimed(
+        ("findorb", _) => vec![TimingCol::timed(
             "find_orb",
-            "find_orb: wall clock measured per OD fit only",
+            Box::new(|r: &ValidationResult| r.findorb_time_ms),
+            BOUND_D,
         )],
         ("jpl", _) => vec![TimingCol::untimed(
             "JPL",
@@ -7153,7 +6891,7 @@ fn build_timing_grid(
     for col in columns {
         let mut chips = String::new();
         // The A/B/C boundary chip is removed (S4 text-to-marks): the boundary
-        // names ride the group labels and the §2.1 method fold; col.boundary is
+        // names ride the group labels; col.boundary is
         // still read by cost_member to drive the per-pair cost heatmaps.
         if let Some((txt, hover)) = col.note {
             chips.push_str(&format!(
@@ -7249,9 +6987,9 @@ fn od_fit_tools(results: &[ValidationResult]) -> Vec<&'static crate::tool_regist
 
 /// The (tool, ref) pairs a timing axis renders, mirroring exactly the pairs its
 /// heatmap / OD panels carry so the selects never reach a missing timing panel.
-/// Propagation and ephemeris add the timing-only tools (kete, jorbit: no stored
-/// position difference, so no accuracy pair) as tool-vs-JPL and empyrean-vs-tool
-/// pairs where the run timed them on the axis. No external-vs-external pair.
+/// Propagation and ephemeris add the timing-only tools (a tool the run timed on
+/// the axis but that stored no accuracy comparison there, so no accuracy pair)
+/// as tool-vs-JPL and empyrean-vs-tool pairs. No external-vs-external pair.
 fn timing_pairs(
     results: &[ValidationResult],
     test_type: &str,
@@ -7273,7 +7011,6 @@ fn timing_pairs(
                 })
             })
         })
-        .filter(|t| t.prop_vs_jpl.is_none() && t.eph_d_ra.is_none())
         .map(|t| (t.slug, t.label))
         .collect();
     let mut v: Vec<(&'static str, &'static str, &'static str, &'static str)> =
@@ -7327,7 +7064,7 @@ fn build_pair_timing_panels(
         ));
         h.push_str("</div>");
     }
-    h.push_str("<div class=\"pair-notcompared generic\" hidden>Not compared: no timing for this pair on this axis in this run.</div>");
+    h.push_str("<div class=\"pair-notcompared generic\" hidden>not timed</div>");
     h.push_str("</div>");
     h
 }
@@ -7450,83 +7187,6 @@ fn cost_untimed_line(label: &str, reason: &str) -> String {
     )
 }
 
-/// The numeric reading line above one cost heatmap, in the agreement grids'
-/// idiom (numbers and separators, no sentence): median at epoch, median at the
-/// farthest horizon and cell count, with the slowest cell (object and horizon)
-/// on the line's hover so the visible line stays inside the word diet.
-fn cost_summary_line(
-    axis: GridAxis,
-    block_order: &[(&str, Vec<&str>)],
-    dts: &[i64],
-    vals: &HashMap<(String, i64), f64>,
-) -> String {
-    let objs: Vec<&str> = block_order
-        .iter()
-        .flat_map(|(_, m)| m.iter().copied())
-        .collect();
-    let col_median = |dt: i64| -> Option<f64> {
-        grid_median(
-            objs.iter()
-                .filter_map(|o| vals.get(&(o.to_string(), dt)).copied())
-                .collect(),
-        )
-    };
-    let col_count = |dt: i64| -> usize {
-        objs.iter()
-            .filter(|o| {
-                vals.get(&(o.to_string(), dt))
-                    .map(|v| v.is_finite())
-                    .unwrap_or(false)
-            })
-            .count()
-    };
-    let epoch = col_median(0);
-    // Farthest horizon: the largest |dt|, breaking a tie toward the column with
-    // more timed cells (the backward arm survives the impactor truncation).
-    let far = dts
-        .iter()
-        .copied()
-        .max_by_key(|&dt| (dt.unsigned_abs(), col_count(dt)));
-    // Slowest cell, tie-broken on (object, dt) so the pick never depends on map
-    // iteration order.
-    let (slow_v, slow_obj, slow_dt) = vals.iter().filter(|(_, v)| v.is_finite()).fold(
-        (f64::NEG_INFINITY, "", 0i64),
-        |acc, ((o, d), &v)| {
-            if v > acc.0 || (v == acc.0 && (o.as_str(), *d) < (acc.1, acc.2)) {
-                (v, o.as_str(), *d)
-            } else {
-                acc
-            }
-        },
-    );
-    let n = vals.values().filter(|v| v.is_finite()).count();
-    let fmt_opt = |m: Option<f64>| m.map(|v| grid_fmt(axis, v)).unwrap_or_else(|| "·".into());
-    let far_str = match far {
-        Some(dt) => format!("{} {}", dt_col_label(dt), fmt_opt(col_median(dt))),
-        None => "·".to_string(),
-    };
-    let slow_str = if slow_v.is_finite() {
-        format!(
-            "slowest {} {} at {}",
-            grid_fmt(axis, slow_v),
-            attr_escape(slow_obj),
-            dt_col_label(slow_dt)
-        )
-    } else {
-        "slowest ·".to_string()
-    };
-    // The slowest cell is already the darkest cell in the grid below; its value
-    // rides the reading line's hover so the visible line stays inside the word
-    // diet (marks carry the message, the number is on hover).
-    format!(
-        "<div class=\"grid-summary\" title=\"{}\">t0 {} · {} · {} cells</div>",
-        attr_escape(&slow_str),
-        fmt_opt(epoch),
-        far_str,
-        n
-    )
-}
-
 /// Section-1 cost heatmaps for propagation / ephemeris: one hidden pair-panel per
 /// legal pair (default empyrean/jpl visible), each drawing one timing heatmap per
 /// TIMED member (tool then reference) on the same grid as the agreement heatmaps
@@ -7544,9 +7204,11 @@ fn build_cost_heatmap_panels(
     let pairs = timing_pairs(results, test_type);
     let unsupported = unsupported_cells(results, test_type);
     let (objects, dts, model_gap, impactors) = prop_like_axes(results);
+    let no_reference = HashMap::new();
     let marks = GridMarks {
         model_gap: &model_gap,
         impactors: &impactors,
+        no_reference: &no_reference,
     };
     let order_vals = if test_type == "ephemeris" {
         emp_eph_agreement_vals(results)
@@ -7590,7 +7252,6 @@ fn build_cost_heatmap_panels(
                         counts,
                     } => {
                         h.push_str(&cost_heatmap_heading(label, *boundary, *note));
-                        h.push_str(&cost_summary_line(axis, &block_order, &dts, vals));
                         let table_id = format!("{id}-{ts}-{rs}-{}", members[mi]);
                         h.push_str(&render_grid_table(
                             &GridTable {
@@ -7609,6 +7270,8 @@ fn build_cost_heatmap_panels(
                             &block_order,
                         ));
                     }
+                    // The reference is never timed: nothing to say where the tool beside it is.
+                    CostMember::Untimed { label, .. } if label.as_str() == "JPL" => {}
                     CostMember::Untimed { label, reason } => {
                         h.push_str(&cost_untimed_line(label, reason));
                     }
@@ -7617,17 +7280,17 @@ fn build_cost_heatmap_panels(
         }
         h.push_str("</div>");
     }
-    h.push_str("<div class=\"pair-notcompared generic\" hidden>Not compared: no timing for this pair on this axis in this run.</div>");
+    h.push_str("<div class=\"pair-notcompared generic\" hidden>not timed</div>");
     h.push_str("</div>");
     h
 }
 
-/// p5 / p50 / p95 and sample count of a set of values, on the report's
+/// p5 / p50 / p90 and sample count of a set of values, on the report's
 /// percentile convention.
 struct TStat {
     p5: f64,
     p50: f64,
-    p95: f64,
+    p90: f64,
     n: usize,
 }
 fn tstat(mut v: Vec<f64>) -> Option<TStat> {
@@ -7639,7 +7302,7 @@ fn tstat(mut v: Vec<f64>) -> Option<TStat> {
     Some(TStat {
         p5: percentile(&mut v, 0.05),
         p50: percentile(&mut v, 0.5),
-        p95: percentile(&mut v, 0.95),
+        p90: percentile(&mut v, 0.9),
         n,
     })
 }
@@ -7667,21 +7330,6 @@ fn emp_timing(results: &[ValidationResult], tt: &str, arm: Option<&str>) -> (Opt
     (None, false)
 }
 
-/// An external tool's wall clock on `tt`, by its own timing field.
-fn ext_timing(
-    results: &[ValidationResult],
-    tt: &str,
-    f: &dyn Fn(&ValidationResult) -> Option<f64>,
-) -> Option<TStat> {
-    tstat(
-        results
-            .iter()
-            .filter(|r| r.test_type == tt)
-            .filter_map(f)
-            .collect(),
-    )
-}
-
 /// ASSIST's wall clock on one of its arms (rows on the `assist` channel).
 fn assist_timing(results: &[ValidationResult], arm: &str) -> Option<TStat> {
     tstat(
@@ -7693,12 +7341,11 @@ fn assist_timing(results: &[ValidationResult], arm: &str) -> Option<TStat> {
     )
 }
 
-/// Part-2 T1: every timing arm as a numbers-only matrix (p5 / p50 / p95 / n),
-/// grouped by boundary, the dot strip's rows, ported. No ratio column; the
-/// reader deduces. JPL is a hatched "not timed" row, an absent tool is hatched.
+/// Part-2 T1: the timing of each propagation ARM (empyrean's uncertainty methods, ASSIST's
+/// integrator settings), p5 / p50 / p90 / n, grouped by boundary. Every tool's own time is in the
+/// tables beside it, from the timing cards ([`part2`]).
 fn build_part2_timing_t1(results: &[ValidationResult]) -> String {
     let emp = |tt: &str, arm: Option<&'static str>| emp_timing(results, tt, arm);
-    let ext = |tt: &str, f: &dyn Fn(&ValidationResult) -> Option<f64>| ext_timing(results, tt, f);
     let assist = |arm: &'static str| assist_timing(results, arm);
     // S3 item 5: the capped (loud-FAIL) count per ASSIST arm, a row whose
     // adaptive step collapsed before the target epoch carries a null
@@ -7732,7 +7379,7 @@ fn build_part2_timing_t1(results: &[ValidationResult]) -> String {
                 "<tr class=\"gsub\"><td class=\"gtool\">{lbl}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"cn-n\">{}</td></tr>",
                 ladder_chip(tms, s.p5),
                 ladder_chip(tms, s.p50),
-                ladder_chip(tms, s.p95),
+                ladder_chip(tms, s.p90),
                 s.n
             ),
             None => format!(
@@ -7758,7 +7405,7 @@ fn build_part2_timing_t1(results: &[ValidationResult]) -> String {
                     attr_escape(label),
                     ladder_chip(tms, s.p5),
                     ladder_chip(tms, s.p50),
-                    ladder_chip(tms, s.p95),
+                    ladder_chip(tms, s.p90),
                 )
             }
             None if k > 0 => format!(
@@ -7781,11 +7428,8 @@ fn build_part2_timing_t1(results: &[ValidationResult]) -> String {
     };
 
     let mut h = String::new();
-    h.push_str("<div class=\"panel-title\" title=\"Wall clock per row, every arm\">Per row</div>");
-    // S5 item 6 / delta 9: ONE terse unit key (no sentence); the reading
-    // guidance ("compare arms within a boundary") rides §2.1's Method fold.
-    h.push_str("<div class=\"grid-summary\">ms · p5 p50 p95 · n · by boundary</div>");
-    h.push_str(&format!("<div class=\"{GRID_SCROLL_STICKY}\"><table class=\"agrid r1grid\" id=\"t1-speed-matrix\"><thead><tr><th class=\"gobj\">arm</th><th>p5</th><th>p50</th><th>p95</th><th>n</th></tr></thead><tbody>"));
+    h.push_str("<div class=\"panel-title\" title=\"Wall clock per row, every propagation arm\">Per arm</div>");
+    h.push_str(&format!("<div class=\"{GRID_SCROLL_STICKY}\"><table class=\"agrid r1grid\" id=\"t1-speed-matrix\"><thead><tr><th class=\"gobj\">arm</th><th>p5</th><th>p50</th><th>p90</th><th>n</th></tr></thead><tbody>"));
     h.push_str(&group("propagation · integrate only", BOUND_A));
     h.push_str(&assist_row(
         "ASSIST default (state only)",
@@ -7803,96 +7447,25 @@ fn build_part2_timing_t1(results: &[ValidationResult]) -> String {
         "ASSIST asteroid-institute (state only)",
         "assist_asteroid_institute_variational_off",
     ));
-    for (cfg, arm) in [
-        (
-            "ASSIST-default-like",
-            "none_detection_off_assist_default_like",
-        ),
-        (
-            "asteroid-institute-like",
-            "none_detection_off_assist_asteroid_institute_like",
-        ),
-        (
-            "ASSIST-default-like",
-            "first_order_detection_off_assist_default_like",
-        ),
-    ] {
-        let lbl = format!("empyrean · {} · {cfg}", method_label(arm));
-        let (s, core) = emp("propagation", Some(arm));
-        h.push_str(&row(&lbl, if core { Some(CORE_NOTE) } else { None }, s));
-    }
     h.push_str(&group("propagation · whole call", BOUND_B));
     for arm in [
         "none_detection_on",
+        cards::EMP_TIMING_ARM,
         "first_order_detection_on",
         "auto_detection_on",
         "second_order_detection_on",
         "sigma_point_detection_on",
         "monte_carlo_detection_on",
     ] {
-        let lbl = format!("empyrean · {}", method_label(arm));
+        // The detection-off arm is the row the propagation timing card reads for empyrean.
+        let lbl = if arm == cards::EMP_TIMING_ARM {
+            format!("empyrean · {} · {}", method_label(arm), TIMING_ARM_LABEL)
+        } else {
+            format!("empyrean · {}", method_label(arm))
+        };
         let (s, core) = emp("propagation", Some(arm));
         h.push_str(&row(&lbl, if core { Some(CORE_NOTE) } else { None }, s));
     }
-    h.push_str(&row("kete", None, ext("propagation", &|r| r.kete_time_ms)));
-    h.push_str(&row(
-        "jorbit",
-        None,
-        ext("propagation", &|r| r.jorbit_time_ms),
-    ));
-    h.push_str(&row(
-        "OpenOrb",
-        None,
-        ext("propagation", &|r| r.oorb_time_ms),
-    ));
-    h.push_str(&row("GRSS", None, ext("propagation", &|r| r.grss_time_ms)));
-    h.push_str(&group("ephemeris · whole call", BOUND_B));
-    {
-        let (s, core) = emp("ephemeris", None);
-        h.push_str(&row(
-            "empyrean",
-            if core { Some(CORE_NOTE) } else { None },
-            s,
-        ));
-    }
-    h.push_str(&row("kete", None, ext("ephemeris", &|r| r.kete_time_ms)));
-    h.push_str(&row("OpenOrb", None, ext("ephemeris", &|r| r.oorb_time_ms)));
-    h.push_str(&row("GRSS", None, ext("ephemeris", &|r| r.grss_time_ms)));
-    h.push_str(&row(
-        "jorbit",
-        None,
-        ext("ephemeris", &|r| r.jorbit_time_ms),
-    ));
-    h.push_str(&group("orbit determination · per fit", BOUND_C));
-    {
-        let (s, core) = emp("orbit_determination", None);
-        h.push_str(&row(
-            "empyrean",
-            if core { Some(CORE_NOTE) } else { None },
-            s,
-        ));
-    }
-    h.push_str(&row(
-        "find_orb",
-        None,
-        ext("orbit_determination", &|r| r.findorb_time_ms),
-    ));
-    h.push_str(&row(
-        "layup",
-        None,
-        ext("orbit_determination", &|r| r.layup_time_ms),
-    ));
-    h.push_str(&row(
-        "OrbFit",
-        None,
-        ext("orbit_determination", &|r| r.orbfit_time_ms),
-    ));
-    h.push_str(&row(
-        "GRSS",
-        None,
-        ext("orbit_determination", &|r| r.grss_time_ms),
-    ));
-    h.push_str(&format!("<tr class=\"gsub\"><td class=\"gtool\">JPL Horizons/SBDB</td><td class=\"gc hatch\" colspan=\"4\" title=\"{HATCH_NOT_TIMED}, network reference service\">{HATCH_NOT_TIMED}</td></tr>"));
     h.push_str("</tbody></table></div>");
     h
 }
@@ -8985,7 +8558,7 @@ fn pw_coverage_html(agg: &PredictAggregates) -> String {
     // S4: the matrix scope (what each cell is, and the row/column layout) moved off
     // the per-matrix corner header into one always-visible units key under the
     // summary, units and symbols, not a sentence.
-    h.push_str("<div class=\"grid-summary\">trust-off · σ_pred-only 2σ% · tool ╲ dt · days</div>");
+    h.push_str("<div class=\"grid-summary\" title=\"the share of held-out nights inside the predicted 2σ ellipse, where the prediction term dominates; not conditioned on the engine's trust flag\">2σ % · days</div>");
     // The diverging key and the expected anchors lead, directly under the title and
     // above the first matrix, so a reader meets the red/blue scale and the expected
     // percentages before the grids they colour, never after.
@@ -9007,9 +8580,6 @@ fn pw_coverage_html(agg: &PredictAggregates) -> String {
         h.push_str(&pw_coverage_matrix(agg, dir, &dt_bins));
         h.push_str("</div>");
     }
-    h.push_str("<div class=\"disclosures\"><details><summary>");
-    h.push_str(DISCLOSURE_SUMMARY);
-    h.push_str("</summary><div class=\"disc-body\">Coverage is how often the next night's observation lands inside the predicted ellipse. Only Σ_pred-dominated nights count, where the prediction term exceeds the measurement term, so the rate tests the tool's covariance rather than the pinned σ table; a night counts once, its orbit error being common-mode. The cell is unconditioned on the engine's trust flag, so no tool flatters its rate by dropping the covariances it least trusts; the trust-gated and per-row rates ride the hover. Rows split at a 30 d fit arc. The joint matrix uses the 2×2 d²; along and cross use the 1-dof z.</div></details></div>");
     h
 }
 
@@ -9078,7 +8648,13 @@ fn pw_surfaces_html(agg: &PredictAggregates, profile: &str) -> String {
         .unwrap_or("");
 
     let mut h = String::new();
-    h.push_str("<div class=\"panel-title\">Surfaces</div>");
+    h.push_str(&format!(
+        "<div class=\"panel-title\" title=\"{} arms, {} classes, {}, snapshot {}\">Surfaces</div>",
+        arms.len(),
+        classes.len(),
+        attr_escape(profile),
+        attr_escape(&agg.snapshot_id)
+    ));
     // Selector bar (a sibling of the Part-1 pair-panel selector).
     h.push_str("<div class=\"pw-select\">");
     for (id, label, opts, def) in [
@@ -9107,10 +8683,6 @@ fn pw_surfaces_html(agg: &PredictAggregates, profile: &str) -> String {
     h.push_str(&grid_key_html(GridAxis::SepArcsec));
     h.push_str(&realism_key_html());
 
-    // The surfaces provenance (arms, classes, profile, snapshot) rides the
-    // Method fold below (S4: the panel-title caption moved there), so no separate
-    // reading line is spent here.
-
     // The panels, one per present (class, tool, arm) group; all hidden but the
     // default selection, toggled by the selector.
     h.push_str("<div class=\"pw-pairs\">");
@@ -9136,16 +8708,6 @@ fn pw_surfaces_html(agg: &PredictAggregates, profile: &str) -> String {
     ));
     h.push_str("</div>");
 
-    // Method.
-    h.push_str("<div class=\"disclosures\"><details><summary>");
-    h.push_str(DISCLOSURE_SUMMARY);
-    h.push_str(&format!(
-        "</summary><div class=\"disc-body\">Walk-forward accuracy (separation, decade ladder) and realism (normalized d², diverging log₂ scale), per (class, tool, arm) over the arc × dt plane; {na} arms, {nc} classes, {profile}, snapshot {snap}. Walk-forward: fit a growing per-night window, predict each held-out sky position with its 2×2, score d². Accuracy is the equal-weight-per-object median separation on the one decade ladder; realism is the equal-weight-per-object median(d²)/(2 ln 2) on the one diverging log₂ scale, 1 is calibrated, &lt;1 over-conservative (blue), &gt;1 over-confident (red). Support is triangular: a long horizon exists only from early arc cuts. The scoring σ is pinned and identical across arms, so a difference between arms is the fitted covariance, not the scoring table. A cell with fewer than three objects is hatched, never pooled.</div></details></div>",
-        na = arms.len(),
-        nc = classes.len(),
-        profile = attr_escape(profile),
-        snap = attr_escape(&agg.snapshot_id),
-    ));
     h
 }
 
@@ -9259,9 +8821,6 @@ fn pw_marginals_html(agg: &PredictAggregates) -> String {
         h.push_str("</tr>");
     }
     h.push_str("</tbody></table></div>");
-    h.push_str("<div class=\"disclosures\"><details><summary>");
-    h.push_str(DISCLOSURE_SUMMARY);
-    h.push_str("</summary><div class=\"disc-body\">Each cell is an equal-weight-per-object marginal of the surfaces over the arc axis within one horizon bin, never a pooled one-dimensional statistic. The metric selector above chooses what each cell shows: accuracy (median separation, decade ladder) or realism, joint, along-track or cross-track, on the diverging scale (median z² over the χ²₁ median, 1 calibrated); the other three ride the cell hover. Thin bins (fewer than three objects) are hatched with n.</div></details></div>");
     h
 }
 
@@ -9269,8 +8828,8 @@ fn pw_marginals_html(agg: &PredictAggregates) -> String {
 /// An additional walk run rendered as its own 4.2 block, after the production
 /// 4.2D content: a head line (run · snapshot · profile · engine · arms · scored
 /// rows), the factor × level table over the factors that VARY in the run, the
-/// full arm list fold, the populated D-003 law-aware log-score ranking, and one
-/// ▸Method fold. It reuses [`pw_main_effects_html`] (factor sweep) and
+/// full arm list fold, and the populated D-003 law-aware log-score
+/// ranking. It reuses [`pw_main_effects_html`] (factor sweep) and
 /// [`pw_log_score_table`]; it is never merged into the `--predict-agg` shards,
 /// and every absent provenance value is a named state, never blank.
 fn pw_run_block_html(agg: &PredictAggregates, label: &str) -> String {
@@ -9329,7 +8888,7 @@ fn pw_run_block_html(agg: &PredictAggregates, label: &str) -> String {
     // Plain grid-summary (not a `reading` line): the head states every field on
     // the face. Table bodies below carry the numbers (table-exempt).
     h.push_str(&format!(
-        "<div class=\"grid-summary\" title=\"snapshot · profile · engine as the walk's window rows recorded it · arms · held-out rows scored per arm under its own law · populations pooled\">snapshot {} · {} · {} · {} arms · {} rows · all populations</div>",
+        "<div class=\"grid-summary\" title=\"snapshot · profile · engine as the walk's window rows recorded it · arms · held-out rows scored per arm under its own law · populations pooled\">{} · {} · {} · {} arms · {} rows</div>",
         attr_escape(&agg.snapshot_id),
         profile,
         engine,
@@ -9408,10 +8967,6 @@ fn pw_run_block_html(agg: &PredictAggregates, label: &str) -> String {
     // The D-003 law-aware log-score ranking from this run's calibration cells.
     h.push_str(&pw_log_score_table(agg));
 
-    // One ▸Method fold, the method only, no narrative about what ships where.
-    h.push_str("<div class=\"disclosures\"><details><summary>");
-    h.push_str(DISCLOSURE_SUMMARY);
-    h.push_str("</summary><div class=\"disc-body\">An additional walk run, scored by this report's own scorer and rendered on its own, never pooled with the production walk. Each arm is scored under its own recorded error law: normal, or Student-t with ν degrees of freedom as both the per-observation error law in the fit and the predictive density in scoring. The log score is the mean log predictive density under that arm's own law; a higher (less negative) value is the better predictive density. It is shown over two regimes: all held-out rows, and the observation-dominated rows (prediction-to-observation trace ratio &lt; 0.1), where the propagated covariance is small against the observation σ, so the predictive covariance is essentially the σ table and the score tests the error law and the σ table; the remaining rows (trace ratio ≥ 0.1) are where the propagated covariance carries the prediction and the score tests it, the two differ by a factor of two to three, so each is named. The standard error is night-clustered. Δ vs the baseline arm is the difference of the two arms' observation-dominated means with the standard error in quadrature, a difference of means, not a paired statistic. The factor × level table sweeps one factor over the arms that vary and marginalizes the rest; the full arm list is every arm, its varying-factor levels and observed 1σ/2σ coverage. Every absent value is a named state, never blank.</div></details></div>");
     h
 }
 
@@ -9419,12 +8974,11 @@ fn pw_run_block_html(agg: &PredictAggregates, label: &str) -> String {
 enum ArmsView<'a> {
     /// The production 4.2D: token-sweep main effects, the full factor grid, the
     /// full arm list, the `log-score absent` mark, and the ranking gated on a
-    /// Student-t arm. One ▸Method fold.
+    /// Student-t arm.
     Production,
     /// An additional walk run as its own block after the production 4.2D
     /// content: a head line, the factor × level table over the factors that
     /// vary, the full arm list fold, and the populated D-003 log-score ranking.
-    /// One ▸Method fold describing the method only.
     Run { label: &'a str },
 }
 
@@ -9686,11 +9240,6 @@ fn pw_arms_calibration_html(agg: &PredictAggregates, view: ArmsView) -> String {
         ));
     }
 
-    // One Method (S3 item 2): the merged bodies of Configuration arms and
-    // Calibration, so the section carries a single ▸Method fold.
-    h.push_str("<div class=\"disclosures\"><details><summary>");
-    h.push_str(DISCLOSURE_SUMMARY);
-    h.push_str("</summary><div class=\"disc-body\">The full factorial over debias, outlier rejection, nightly bundling and covariance transport. Median realism is the surfaces realism statistic over the arm's objects; the χ²₂ 99% tail is the fraction of held-out d² beyond 9.21; the reduced-χ² is the in-sample fit statistic (expected central interval depends on ν). Observed 1σ/2σ coverage is the equal-weight-per-object median over the surface cells of the fraction of held-out d² within 1σ and 2σ, against the normal-law χ²₂ expectation (0.3935, 0.8647). Main effects sweep one factor and marginalize the rest; the factor-level rows take that same median over all the level's cells (rust, n ≥ 3), so they reconcile with the full-arm-list rows. The proper scoring rule, mean log predictive density, and the law-aware coverage, PIT and Cramér–von Mises statistics are empty until a Student-t arm runs; their row is hatched \"awaiting Student-t chain\", never fabricated. An arm no rust walk produced is hatched. No arm is ranked, the reader compares the numbers.</div></details></div>");
     h
 }
 
@@ -9899,9 +9448,6 @@ fn pw_objects_html(agg: &PredictAggregates) -> String {
         ));
     }
     h.push_str("</tbody></table></div>");
-    h.push_str("<div class=\"disclosures\"><details><summary>");
-    h.push_str(DISCLOSURE_SUMMARY);
-    h.push_str("</summary><div class=\"disc-body\">Converged of expected windows per object for the primary (tool, arm). A partially-failed walk shows its fraction; an object no window converged on is the hatched state, counted, never dropped. Realism, joint, then along-track and cross-track, rides the diverging scale; separation the decade ladder. The engine's covariance-trust verdicts ride in each row's hover.</div></details></div>");
     h
 }
 
@@ -10050,9 +9596,6 @@ fn pw_timeline_shell(agg: &PredictAggregates) -> String {
     }
     h.push_str("</select></label></div>");
     h.push_str("<div id=\"pw-timeline-chart\" style=\"height:360px;\"></div>");
-    h.push_str("<div class=\"disclosures\"><details><summary>");
-    h.push_str(DISCLOSURE_SUMMARY);
-    h.push_str("</summary><div class=\"disc-body\">One point per fit window as the arc grows: normalized d² against the χ²₂ 50% / 95% bands, and median separation. Breaks are failed or empty windows; the curve is cut across apparition gaps. This chart reads the verified per-object sidecar fetched beside the dataset; it shows nothing until that file's byte length and hash match. The arc &times; dt surfaces marginalise exactly this per-window view.</div></details></div>");
     h
 }
 
@@ -10064,7 +9607,7 @@ fn build_predictive_power_html(
 ) -> String {
     let Some(agg) = agg else {
         let mut h = String::from(
-            "<div class=\"grid-summary\" title=\"No walk-forward aggregate was supplied (report --predict-agg). Run score-predictions and pass its aggregate to populate this section.\">No walk-forward data in this report.</div>",
+            "<div class=\"grid-summary\" title=\"No walk-forward aggregate was supplied (report --predict-agg). Run score-predictions and pass its aggregate to populate this section.\">not run</div>",
         );
         // An additional run still renders its own block, the production
         // aggregate is independent of it.
@@ -10129,27 +9672,6 @@ fn pw_run_label(total: usize, idx: usize) -> String {
 /// small static families render server-side into the page; only the large
 /// per-object timeline family travels to the client, as a second verified
 /// sidecar beside the dataset.
-// ── S5a: the "Configurations" appendix (A.3, `s05c`) ───────────────────────
-// One subsection per EXTERNAL tool that has rows in this run, in the Part 2
-// tool order. A tool with no rows emits nothing. empyrean is not an
-// external tool and has no subsection, its configuration stays in A.4
-// Provenance and in the §2.2 arms. Values come only from the rows (ASSIST's six
-// arms from each arm row's `config=` note; every other tool's version/settings
-// from its recorded fields). A setting the run did not record renders as the one
-// null token below, "not recorded" on hover; nothing is hand-typed.
-const CONFIG_TOOL_ORDER: [(&str, &str); 10] = [
-    ("assist", "ASSIST"),
-    ("findorb", "find_orb"),
-    ("layup", "layup"),
-    ("orbfit", "OrbFit"),
-    ("grss", "GRSS"),
-    ("kete", "kete"),
-    ("jorbit", "jorbit"),
-    ("oorb", "OpenOrb"),
-    ("adam-core", "adam-core"),
-    ("adam-core-rust", "adam-core (Rust API)"),
-];
-
 /// The one null token a configuration table shows for a setting the run did not
 /// record; the reason reads on hover.
 fn cfg_not_recorded() -> String {
@@ -10186,12 +9708,9 @@ fn config_tool_present(results: &[ValidationResult], key: &str) -> bool {
         "oorb" => results
             .iter()
             .any(|r| r.oorb_vs_horizons_km.is_some() || r.oorb_separation_arcsec.is_some()),
-        "adam-core" | "adam-core-rust" => results.iter().any(|r| {
-            r.adam_core_fields(key).is_some_and(|f| {
-                f.reduced_chi2.is_some()
-                    || f.vs_horizons_km.is_some()
-                    || f.separation_arcsec.is_some()
-            })
+        "adam-core-rust" => results.iter().any(|r| {
+            let f = r.adam_core_fields();
+            f.reduced_chi2.is_some() || f.vs_horizons_km.is_some() || f.separation_arcsec.is_some()
         }),
         _ => false,
     }
@@ -10215,56 +9734,34 @@ fn parse_assist_note(note: &str) -> (std::collections::HashMap<String, String>, 
     (kv, version)
 }
 
-/// The subsection head line: `tool · version` (version in mono, or the null
-/// token when the run recorded none). The anchor id (`s05c-<key>`) is for deep
-/// links; it need not appear in the rail.
-fn config_subsection_head(anchor: &str, display: &str, version: Option<&str>) -> String {
-    let ver = match version {
-        Some(v) => format!("<code>{v}</code>"),
-        None => cfg_not_recorded(),
-    };
-    format!(
-        "  <div class=\"cfg-head\" style=\"font-family:var(--ed-font-display);font-weight:700;font-size:15px;color:var(--ed-text-primary);margin:18px 0 6px;\" id=\"s05c-{anchor}\">{display} &middot; {ver}</div>\n"
-    )
-}
-
-/// ASSIST subsection: the six arms (three configurations × variational off/on)
-/// as rows of one configuration table, read from each arm row's `config=` note.
-fn config_assist_subsection(results: &[ValidationResult]) -> String {
+/// ASSIST's six arms (three configurations × variational off/on) as rows of one configuration
+/// table, read from each arm row's `config=` note.
+fn assist_arms_table(results: &[ValidationResult]) -> String {
     const ARMS: [(&str, &str, &str); 6] = [
         (
             "assist_default_variational_off",
             "ASSIST default",
-            "off &middot; state only",
+            "state only",
         ),
         (
             "assist_default_variational_on",
             "ASSIST default",
-            "on &middot; first order (N=6)",
+            "first order",
         ),
-        (
-            "assist_layup_variational_off",
-            "ASSIST layup",
-            "off &middot; state only",
-        ),
-        (
-            "assist_layup_variational_on",
-            "ASSIST layup",
-            "on &middot; first order (N=6)",
-        ),
+        ("assist_layup_variational_off", "ASSIST layup", "state only"),
+        ("assist_layup_variational_on", "ASSIST layup", "first order"),
         (
             "assist_asteroid_institute_variational_off",
             "ASSIST asteroid-institute",
-            "off &middot; state only",
+            "state only",
         ),
         (
             "assist_asteroid_institute_variational_on",
             "ASSIST asteroid-institute",
-            "on &middot; first order (N=6)",
+            "first order",
         ),
     ];
     let mut rows_html = String::new();
-    let version = assist_version(results);
     for (arm, cfg_label, variational) in ARMS {
         let Some(rep) = results
             .iter()
@@ -10289,42 +9786,13 @@ fn config_assist_subsection(results: &[ValidationResult]) -> String {
     if rows_html.is_empty() {
         return String::new();
     }
-    let sum = DISCLOSURE_SUMMARY;
-    let head = config_subsection_head("assist", "ASSIST", version.as_deref());
     format!(
-        "<div class=\"cfg-sub\">\n{head}  <div class=\"heatmap-container\">\n  <table class=\"agrid list\" data-grid=\"list\" style=\"font-size:11px;\">\n    <thead><tr><th style=\"text-align:left\">arm</th><th>adaptive mode</th><th>epsilon</th><th>min_dt <span class=\"u\">(d)</span></th><th>initial dt <span class=\"u\">(d)</span></th><th style=\"text-align:left\">variational</th></tr></thead>\n    <tbody>{rows_html}</tbody>\n  </table>\n  </div>\n  <div class=\"disclosures\"><details><summary>{sum}</summary><div class=\"disc-body\">N-body reference propagation and first-order partials from six variational particles. ASSIST models no Marsden &Delta;T term, so the five &Delta;T-bearing objects diverge under every configuration and are excluded from the Part 2 position medians, marked, never dropped.</div></details></div>\n</div>\n"
-    )
-}
-
-/// A generic external-tool subsection: head → two-column setting·value table →
-/// one Method fold. `settings` are the tool's configuration dimensions in order;
-/// a `None` value renders the one null token with "not recorded" on hover.
-fn config_generic_subsection(
-    anchor: &str,
-    display: &str,
-    version: Option<&str>,
-    settings: &[(&str, Option<&str>)],
-    method: &str,
-) -> String {
-    let sum = DISCLOSURE_SUMMARY;
-    let head = config_subsection_head(anchor, display, version);
-    let mut body = String::new();
-    for (name, val) in settings {
-        let v = match val {
-            Some(t) => format!("<code>{t}</code>"),
-            None => cfg_not_recorded(),
-        };
-        body.push_str(&format!(
-            "<tr><td style=\"text-align:left\">{name}</td><td style=\"text-align:left\">{v}</td></tr>"
-        ));
-    }
-    format!(
-        "<div class=\"cfg-sub\">\n{head}  <div class=\"heatmap-container\">\n  <table class=\"agrid list\" data-grid=\"list\" style=\"font-size:11px;\">\n    <thead><tr><th style=\"text-align:left\">setting</th><th style=\"text-align:left\">value</th></tr></thead>\n    <tbody>{body}</tbody>\n  </table>\n  </div>\n  <div class=\"disclosures\"><details><summary>{sum}</summary><div class=\"disc-body\">{method}</div></details></div>\n</div>\n"
+        "  <div class=\"heatmap-container\"><table class=\"agrid list\" data-grid=\"list\" style=\"font-size:11px;\"><thead><tr><th style=\"text-align:left\">arm</th><th>adaptive mode</th><th>epsilon</th><th>min_dt <span class=\"u\">(d)</span></th><th>initial dt <span class=\"u\">(d)</span></th><th style=\"text-align:left\">variational</th></tr></thead><tbody>{rows_html}</tbody></table></div>\n"
     )
 }
 
 /// The version a run recorded for tool `key` (`merge-external` folds it onto the
-/// rows as `tool_versions`). The one reading the Configurations appendix and the
+/// rows as `tool_versions`). The one reading the runner sections and the
 /// cite block share.
 fn recorded_tool_version(results: &[ValidationResult], key: &str) -> Option<String> {
     results
@@ -10341,158 +9809,6 @@ fn assist_version(results: &[ValidationResult]) -> Option<String> {
         .find_map(|r| parse_assist_note(&r.notes).1)
 }
 
-/// A Configurations subsection built from the version and settings that
-/// `merge-external` folded onto the rows (`tool_versions` / `tool_settings`). The
-/// table lists exactly the recorded settings (alphabetical); nothing is typed here,
-/// and a tool whose rows carry no record shows an empty table and no version.
-fn config_recorded_subsection(
-    results: &[ValidationResult],
-    key: &str,
-    display: &str,
-    method: &str,
-) -> String {
-    let version = recorded_tool_version(results, key);
-    let settings = results
-        .iter()
-        .filter_map(|r| r.tool_settings.as_ref().and_then(|m| m.get(key)))
-        .max_by_key(|m| m.len());
-    let escaped: Vec<(String, String)> = settings
-        .map(|m| {
-            m.iter()
-                .map(|(k, v)| (attr_escape(k), attr_escape(v)))
-                .collect()
-        })
-        .unwrap_or_default();
-    let pairs: Vec<(&str, Option<&str>)> = escaped
-        .iter()
-        .map(|(k, v)| (k.as_str(), Some(v.as_str())))
-        .collect();
-    let version = version.map(|v| attr_escape(&v));
-    config_generic_subsection(key, display, version.as_deref(), &pairs, method)
-}
-
-/// The subsection for one external tool. Only recorded values appear; the setting
-/// names are the tool's known configuration dimensions (owner-specified in the
-/// S5a brief), their values the run's record or the null token.
-fn config_tool_subsection(results: &[ValidationResult], key: &str) -> String {
-    match key {
-        "assist" => config_assist_subsection(results),
-        "findorb" => config_recorded_subsection(
-            results,
-            "findorb",
-            "find_orb",
-            "Orbit determination from ADES astrometry (post-fit RMS reference); its fitted orbit is then propagated by find_orb itself to the plan's epochs for a fit-then-propagate comparison, so these diffs include the fit-vs-JPL-orbit difference. Every value below is what the runner recorded on the rows.",
-        ),
-        "layup" => config_recorded_subsection(
-            results,
-            "layup",
-            "layup",
-            "Orbit determination from ADES through layup's Python API at its documented settings: reported sigma kept, a missing one filled from the public Ver&eacute;s 2017 model, EFCC18 debiasing, adaptive non-grav. Every value below is what the runner recorded on the rows.",
-        ),
-        "orbfit" => config_recorded_subsection(
-            results,
-            "orbfit",
-            "OrbFit",
-            "Orbit determination with the OrbFit Consortium / IAU MPC CMC2003 outlier rejection. Every value below is what the runner recorded on the rows.",
-        ),
-        "grss" => config_recorded_subsection(
-            results,
-            "grss",
-            "GRSS",
-            "Propagation, ephemeris and radar-capable orbit determination (Gauss-Radau Small-body Simulator); replays the plan's initial conditions and reports the suite's only post-fit radar residuals. Every value below is what the runner recorded on the rows.",
-        ),
-        "kete" => config_recorded_subsection(
-            results,
-            "kete",
-            "kete",
-            "Dar Dahlen's independent Rust/Python NEO toolkit (originally Caltech IPAC / NEO Surveyor). This run folds propagation wall-clock only; every value below is what the runner recorded on the rows.",
-        ),
-        "jorbit" => config_recorded_subsection(
-            results,
-            "jorbit",
-            "jorbit",
-            "JAX propagator, one worker process per object. This run folds propagation wall-clock only; every value below is what the runner recorded on the rows.",
-        ),
-        "oorb" => config_recorded_subsection(
-            results,
-            "oorb",
-            "OpenOrb",
-            "N-body propagation and ephemeris. Plan SSB states are converted to OpenOrb's heliocentric convention and back. Every value below is what the runner recorded on the rows.",
-        ),
-        "adam-core" => config_recorded_subsection(
-            results,
-            "adam-core",
-            "adam-core",
-            "Propagation, ephemeris and orbit determination with the released adam-core and adam-assist (ASSIST). OD runs the public CORE_OD_V1 profile; it has no sigma-fill stage, so the suite fills missing per-observation sigma from the public Ver&eacute;s 2017 model before the fit. Every value below is what the runner recorded on the rows; the kernels are the registered set, passed to adam-assist explicitly.",
-        ),
-        "adam-core-rust" => config_recorded_subsection(
-            results,
-            "adam-core-rust",
-            "adam-core (Rust API)",
-            "The same adam-core release run through its public Rust crates instead of its PyPI wheels: adam_core for orbit determination, observers, SPICE and time, adam_assist for ASSIST propagation. OD runs the public CORE_OD_V1 profile with ASSIST as its provider; missing per-observation sigma is filled from the public Ver&eacute;s 2017 model before the fit, as for the Python package. Every file, Earth orientation and observatory codes included, comes from the registered set by explicit path, so its versions differ from the ones pip resolves for the Python package; both are recorded below. Every value below is what the runner recorded on the rows.",
-        ),
-        _ => String::new(),
-    }
-}
-
-/// The rows one external tool named unsupported, grouped by the tool's own reason:
-/// each reason once, with the objects and the number of rows it covers. Empty when
-/// the tool ran every row it was handed. One function for every tool: it reads the
-/// folded `tool_unsupported` map by the tool id.
-fn config_unsupported_rows(results: &[ValidationResult], key: &str) -> String {
-    let mut by_reason: BTreeMap<&str, (BTreeSet<&str>, usize)> = BTreeMap::new();
-    for r in results {
-        if let Some(why) = r.unsupported_by(key) {
-            let e = by_reason.entry(why).or_default();
-            e.0.insert(r.object.as_str());
-            e.1 += 1;
-        }
-    }
-    if by_reason.is_empty() {
-        return String::new();
-    }
-    let mut body = String::new();
-    for (why, (objs, n)) in &by_reason {
-        let objs: Vec<&str> = objs.iter().copied().collect();
-        body.push_str(&format!(
-            "<tr><td style=\"text-align:left\">{}</td><td style=\"text-align:left\">{}</td><td>{n}</td></tr>",
-            attr_escape(why),
-            attr_escape(&objs.join(", "))
-        ));
-    }
-    format!(
-        "<div class=\"cfg-unsupported\" data-tool=\"{key}\">\n  <div class=\"heatmap-container\">\n  <table class=\"agrid list\" data-grid=\"list\" style=\"font-size:11px;\">\n    <thead><tr><th style=\"text-align:left\">rows not run: the tool's reason</th><th style=\"text-align:left\">objects</th><th>rows</th></tr></thead>\n    <tbody>{body}</tbody>\n  </table>\n  </div>\n</div>\n"
-    )
-}
-
-/// The whole "Configurations" appendix (A.3, `s05c`): one subsection per present
-/// external tool, in the Part 2 tool order, each followed by the rows that tool
-/// named unsupported.
-fn render_configurations_section(
-    results: &[ValidationResult],
-    comparators: &[crate::comparators::ComparatorOutcome],
-) -> String {
-    let mut subs = String::new();
-    for (key, _display) in CONFIG_TOOL_ORDER {
-        if config_tool_present(results, key) {
-            subs.push_str(&config_tool_subsection(results, key));
-            subs.push_str(&config_unsupported_rows(results, key));
-        }
-    }
-    let failed = render_failed_comparators(comparators);
-    let body = if subs.is_empty() && failed.is_empty() {
-        "  <div class=\"cfg-empty\" style=\"color:var(--ed-text-muted);font-size:12px;margin-top:8px;\">No external tool ran in this run.</div>\n".to_string()
-    } else {
-        format!("{subs}{failed}")
-    };
-    format!(
-        "<div class=\"section\" id=\"s05c\" data-page=\"empyrean\">\n  <div class=\"section-num\">A.3</div>\n  <div class=\"section-title\" title=\"Configuration of each external reference tool in this run\">Configurations</div>\n{body}</div>"
-    )
-}
-
-/// The comparators `merge-external` skipped, one line each as `<tool>: failed:
-/// <reason>`. Empty when every comparator merged. A failed comparator is a
-/// finding of the run, so it is on the page, not only in the job log.
 fn render_failed_comparators(comparators: &[crate::comparators::ComparatorOutcome]) -> String {
     let mut lines = String::new();
     for c in comparators.iter().filter(|c| c.is_failed()) {
@@ -10502,12 +9818,109 @@ fn render_failed_comparators(comparators: &[crate::comparators::ComparatorOutcom
             attr_escape(&c.failure_line().unwrap_or_else(|| "failed".to_string()))
         ));
     }
-    if lines.is_empty() {
-        return String::new();
+    let mut out = if lines.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "  <div class=\"cfg-failed-comparators\" style=\"margin-top:8px;font-size:12px;\">\n    <div class=\"cfg-failed-head\">Did not merge</div>\n    <ul>\n{lines}    </ul>\n  </div>\n"
+        )
+    };
+    out.push_str(&render_named_records(comparators));
+    out
+}
+
+/// The records and rows the merge named, per tool: runner records that carried values and that no
+/// row took (`unmatched`, which `ci-check` fails the run on), and rows the harness refused
+/// (`refused`, the tool's other rows still merged). Each is a finding of the run, so the page lists
+/// them in full behind one disclosure per kind, never only in the job log. Empty when there are none.
+fn render_named_records(comparators: &[crate::comparators::ComparatorOutcome]) -> String {
+    let mut out = String::new();
+    for (title, note, pick) in [
+        (
+            "Runner records no row took",
+            "Each carried values the merge could not place on a plan row, so it was measured and left out of the comparison.",
+            (|c: &crate::comparators::ComparatorOutcome| c.unmatched.clone())
+                as fn(&crate::comparators::ComparatorOutcome) -> Vec<String>,
+        ),
+        (
+            "Rows the harness refused",
+            "Each was left out of its tool's merge; the tool's other rows merged.",
+            |c: &crate::comparators::ComparatorOutcome| c.refused.clone(),
+        ),
+    ] {
+        let mut items = String::new();
+        let mut n = 0usize;
+        for c in comparators {
+            for line in pick(c) {
+                n += 1;
+                items.push_str(&format!(
+                    "    <li><code>{}</code>: {}</li>\n",
+                    attr_escape(&c.tool),
+                    attr_escape(&line)
+                ));
+            }
+        }
+        if n == 0 {
+            continue;
+        }
+        out.push_str(&format!(
+            "  <details class=\"cfg-named-records\" style=\"margin-top:8px;font-size:12px;\">\n    <summary title=\"{note}\">{title} ({n})</summary>\n    <ul>\n{items}    </ul>\n  </details>\n"
+        ));
     }
-    format!(
-        "  <div class=\"cfg-failed-comparators\" style=\"margin-top:8px;font-size:12px;\">\n    <div class=\"cfg-failed-head\">Comparators that did not merge into this report</div>\n    <ul>\n{lines}    </ul>\n  </div>\n"
-    )
+    out
+}
+
+/// The orbit-comparison records with one σ_eq on them: for each canonical (sbdb-direction) record,
+/// the Cartesian combined score at JPL's epoch that the run's `fit_vs_jpl` carries for empyrean
+/// (\\(\\sqrt{d^2_\\text{combined}/6}\\), the score the orbit-determination card reads), in place of
+/// the sidecar's Keplerian one. The Keplerian score is ill-conditioned for near-parabolic and
+/// hyperbolic orbits (C/2023 A3: 2386 against 53), and two scorers printed two σ_eq for one fit.
+///
+/// The score is the same statistic, a 6-degree-of-freedom \\(\\sqrt{d^2/6}\\) of the fit against
+/// JPL under \\(\\Sigma_\\text{fit}+\\Sigma_\\text{JPL}\\), so the χ(6)/√6 expectations and the 99.73%
+/// bound apply to it unchanged. An object with no Cartesian score has no σ_eq (NaN, drawn as an
+/// absent value), never the Keplerian one. A run that carries no Cartesian score for empyrean at
+/// all (a run before `fit_vs_jpl`) therefore has no σ_eq anywhere; s12 says why
+/// ([`has_cartesian_sigma_eq`]).
+pub(crate) fn unify_sigma_eq(
+    results: &[ValidationResult],
+    orbit_comparisons: &[crate::schema::OrbitComparison],
+) -> Vec<crate::schema::OrbitComparison> {
+    let mut score: HashMap<&str, Option<f64>> = HashMap::new();
+    for r in results {
+        if r.channel == "core"
+            && r.test_type == "orbit_determination"
+            && r.propagation_uncertainty.is_none()
+            && let Some(f) = r.fit_vs_jpl.as_ref().and_then(|m| m.get("empyrean"))
+        {
+            score.insert(
+                r.object.as_str(),
+                f.sigma_combined.filter(|v| v.is_finite() && f.k == 6),
+            );
+        }
+    }
+    let mut out = orbit_comparisons.to_vec();
+    for c in out.iter_mut().filter(|c| c.common_epoch_source == "sbdb") {
+        c.sigma_equiv_combined = score
+            .get(c.object.as_str())
+            .copied()
+            .flatten()
+            .unwrap_or(f64::NAN);
+    }
+    out
+}
+
+/// Whether the run carries a Cartesian `fit_vs_jpl` score for empyrean on any plain orbit-determination
+/// core row: the one source of σ_eq ([`unify_sigma_eq`]).
+fn has_cartesian_sigma_eq(results: &[ValidationResult]) -> bool {
+    results.iter().any(|r| {
+        r.channel == "core"
+            && r.test_type == "orbit_determination"
+            && r.propagation_uncertainty.is_none()
+            && r.fit_vs_jpl
+                .as_ref()
+                .is_some_and(|m| m.contains_key("empyrean"))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10521,17 +9934,54 @@ pub fn generate_report(
     comparators: &[crate::comparators::ComparatorOutcome],
     archive_timestamp: Option<&str>,
 ) -> Result<(), String> {
+    generate_report_corrected(
+        results,
+        orbit_comparisons,
+        output,
+        summary,
+        predict_agg,
+        predict_runs,
+        comparators,
+        archive_timestamp,
+        None,
+        None,
+        &crate::schema::DroppedRows::default(),
+        &[],
+        None,
+    )
+}
+
+/// [`generate_report`] for a report corrected after publication: the page carries
+/// the correction line dated `correction_date` and the owner's `errata`, and everything else, the
+/// run id included, is as the run published it. `dropped` is every row the reference engine's
+/// dropped-row files name, by kind: the rows with no JPL reference and the rows the engine
+/// refused are named on the cards.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_report_corrected(
+    results: &[ValidationResult],
+    orbit_comparisons: &[crate::schema::OrbitComparison],
+    output: &Path,
+    summary: Option<&Path>,
+    predict_agg: Option<&crate::predict_schema::PredictAggregates>,
+    predict_runs: &[crate::predict_schema::PredictAggregates],
+    comparators: &[crate::comparators::ComparatorOutcome],
+    archive_timestamp: Option<&str>,
+    correction_date: Option<&str>,
+    errata: Option<&str>,
+    dropped: &crate::schema::DroppedRows,
+    od_arcs: &[crate::jpl_arc::ArcRow],
+    fits: Option<&fit_page::FitPageInput>,
+) -> Result<(), String> {
+    // One σ_eq everywhere: the Cartesian score at JPL's epoch the orbit-determination card reads.
+    let unified_comparisons = unify_sigma_eq(results, orbit_comparisons);
+    let orbit_comparisons: &[crate::schema::OrbitComparison] = &unified_comparisons;
+    let no_reference: &[crate::schema::NoReferenceRow] = &dropped.no_reference;
     let core_results: Vec<&ValidationResult> =
         results.iter().filter(|r| r.channel == "core").collect();
     let prop_results: Vec<&ValidationResult> = core_results
         .iter()
         .copied()
         .filter(|r| r.test_type == "propagation")
-        .collect();
-    let eph_results: Vec<&ValidationResult> = core_results
-        .iter()
-        .copied()
-        .filter(|r| r.test_type == "ephemeris")
         .collect();
     let od_results: Vec<&ValidationResult> = core_results
         .iter()
@@ -10622,7 +10072,7 @@ pub fn generate_report(
     // [`dataset_row_fields`]). It does not ride inside the page; it is written to
     // a sibling file the page fetches and verifies at boot. The full rows are the
     // run's `validation.json` and `channels/*.json`, not this file.
-    let results_json = project_dataset_json(results)?;
+    let results_json = project_dataset_json(results, core_gate())?;
     // Embed the orbit-comparison sidecar (Mahalanobis distances etc.)
     // for the "Fitted orbit + covariance vs references" panel.
     let orbit_comparisons_json = serde_json::to_string(&orbit_comparisons).unwrap_or_default();
@@ -10641,10 +10091,6 @@ pub fn generate_report(
     tools_present.insert("jpl");
     let tools_present_json = serde_json::to_string(&tools_present).unwrap_or_default();
 
-    // S5a: the "Configurations" appendix (A.3). One subsection per external
-    // tool with rows, server-rendered from the rows (empyrean is not one).
-    let configurations_section = render_configurations_section(results, comparators);
-
     // The dataset ships beside the page as "<output stem>.data.json" and the page
     // fetches it, the name derives from the output path so two reports written to
     // one directory never collide. The masthead download link points at it.
@@ -10654,13 +10100,8 @@ pub fn generate_report(
         .map(|n| n.to_string_lossy().into_owned())
         .ok_or_else(|| format!("dataset path has no file name: {}", data_path.display()))?;
 
-    let n_prop = prop_results.len();
-    let n_eph = eph_results.len();
-    let n_od = od_results.len();
     let n_objects = objects.len();
     let n_populations = populations.len();
-    let n_dt = dt_values.len();
-    let n_channels = channels.len();
 
     let report_run_iso = prop_results
         .first()
@@ -10680,21 +10121,6 @@ pub fn generate_report(
     let export_attribution = format!(
         "EMPYREAN DYNAMICS · validation report · {report_run_date} · empyrean {empyrean_version}"
     );
-    let test_epoch = prop_results.first().map(|r| r.epoch_mjd_tdb).unwrap_or(0.0);
-
-    // Test-epoch as a calendar date label (MJD → UTC date, no fractional).
-    // MJD 40587 == 1970-01-01 UTC. Converting whole-day MJD only.
-    let test_epoch_label = if test_epoch > 0.0 {
-        let unix_days = test_epoch - 40587.0;
-        let unix_seconds = (unix_days * 86_400.0) as i64;
-        // Build a YYYY-MM-DD by hand (no chrono dep here).
-        let days = unix_seconds / 86_400;
-        let (y, m, d) = ymd_from_unix_days(days);
-        format!("MJD {test_epoch:.2} TDB ≈ {y:04}-{m:02}-{d:02} UTC")
-    } else {
-        "—".to_string()
-    };
-
     let coverage_line = {
         let mut bits: Vec<String> = Vec::new();
         for &ch in &channels {
@@ -10702,46 +10128,6 @@ pub fn generate_report(
             bits.push(format!("{ch} {n}"));
         }
         bits.join(" · ")
-    };
-
-    // S5 items 3+4+5: A.1 drops its seven stat cards and the two coloured dot
-    // legends for ONE mono line of counts. The per-population and per-channel
-    // coverage the dot legends carried is kept as names-with-counts on the same
-    // line, no `.legend`, no `.pop-dot`, no categorical colour.
-    let mut pop_obj_counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for &(_, pop) in &objects {
-        *pop_obj_counts.entry(pop).or_default() += 1;
-    }
-    let pop_counts_line = populations
-        .iter()
-        .map(|&pop| format!("{pop} {}", pop_obj_counts.get(pop).copied().unwrap_or(0)))
-        .collect::<Vec<_>>()
-        .join(" · ");
-    let channel_counts_line = channels
-        .iter()
-        .map(|&ch| format!("{ch} {}", channel_coverage.get(ch).copied().unwrap_or(0)))
-        .collect::<Vec<_>>()
-        .join(" · ");
-
-    // S5 item 6: the A.2 "planned / opt-in" line names ONLY the candidate tools
-    // that truly have no rows in this run; a candidate that actually ran drops
-    // off the line, and when all three ran the line disappears entirely.
-    let a2_absent: Vec<&str> = [
-        ("OrbFit", od_tool_present("orbfit", results)),
-        ("kete", results.iter().any(|r| r.kete_time_ms.is_some())),
-        ("jorbit", results.iter().any(|r| r.jorbit_time_ms.is_some())),
-    ]
-    .into_iter()
-    .filter(|&(_, present)| !present)
-    .map(|(name, _)| name)
-    .collect();
-    let a2_absent_line = if a2_absent.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "<tr style=\"opacity:0.55\"><td colspan=\"3\" title=\"Runner scripts live under runners/; their JSON merges into the report when the tool is run.\"><small style=\"color:var(--ed-text-muted)\"><b>Planned / opt-in:</b> {} (not in this run)</small></td></tr>",
-            a2_absent.join(" · ")
-        )
     };
 
     let rollups = rollup_channels(results);
@@ -10759,38 +10145,103 @@ pub fn generate_report(
         })
         .count();
     if let Some(path) = summary {
-        write_summary(&rollups, results, comparators, path)?;
+        write_summary(&rollups, results, comparators, dropped, path)?;
     }
     // Redesign (empyrean-k2rkx): server-side Part-1 agreement grids + H3.
-    let h1_prop_grid_html = build_prop_agreement_grid(results);
-    let h2_eph_grid_html = build_eph_agreement_grid(results);
+    let h1_prop_grid_html = build_prop_agreement_grid(results, no_reference);
+    let h2_eph_grid_html = build_eph_agreement_grid(results, no_reference);
     let od_closeness_grid_html = build_od_closeness_grid(results, orbit_comparisons);
-    let mut h4_fidelity_grid_html = build_channel_fidelity_grid(results);
-    // Named figure (empyrean-57o6n): identical orbit-determination refusals,
-    // where the reference and a replay channel both decline the same fit by
-    // design, are parity, not misses, and are counted as passing. Surface the
-    // tally beside the fidelity grid, read from the same rollup the summary JSON
-    // and `ci-check` read so all three carry one spelling. Appended only when
-    // the run holds such refusals, so a report with none is unchanged.
-    {
-        let fidelity_channels = ["rust", "python", "cli", "c"];
-        let n_refused: usize = rollups
-            .iter()
-            .filter(|r| fidelity_channels.contains(&r.channel.as_str()))
-            .map(|r| r.n_refused_identically)
-            .sum();
-        if n_refused > 0 {
-            h4_fidelity_grid_html.push_str(&format!(
-                "<div class=\"grid-summary\" title=\"An orbit-determination fit the reference and the channel both refuse by design (second order / sigma point / Monte Carlo have no honest implementation on determine_object) is an identical refusal, parity, counted as passing, never a miss.\">{n_refused} identical OD refusals across replay channels counted as parity</div>"
-        ));
-        }
-    }
+    let h4_fidelity_grid_html = build_channel_fidelity_grid(results);
     let method_matrix_html = build_method_matrix_html(results);
     let method_outcome_html = build_method_outcome_html(results);
     let covariance_realism_html = build_covariance_realism_html(results, orbit_comparisons);
     // Part 4.2: the walk-forward predictive-power section. Server-rendered static
     // families; the per-object timeline travels to the client as a sidecar.
-    let predictive_power_html = build_predictive_power_html(predict_agg, predict_runs);
+    let has_predict = predict_agg.is_some() || !predict_runs.is_empty();
+    // The fit scores' pieces of the page: two summary cards, the coverage card, and section 1.3's
+    // table and plot. Absent without the scores file; the page then carries the older cards.
+    let fits_path = fits_path_for(output);
+    let fit_page = match fits {
+        Some(input) => {
+            let name = fits_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .ok_or_else(|| {
+                    format!(
+                        "fits sidecar path has no file name: {}",
+                        fits_path.display()
+                    )
+                })?;
+            Some(fit_page::build(
+                input,
+                results,
+                &od_panel_set(results, orbit_comparisons),
+                &name,
+                VERSION_EMPYREAN_CORE,
+                if has_predict { "4.3" } else { "4.2" },
+            )?)
+        }
+        None => None,
+    };
+    let predictive_section = if has_predict {
+        let predictive_power_html = build_predictive_power_html(predict_agg, predict_runs);
+        format!(
+            r##"<div class="section" id="s15">
+  <div class="section-num" title="Walk-forward predictive power: forward accuracy and covariance realism as the fit arc grows.">4.2</div>
+  <div class="section-title" title="Predictive power, forward accuracy and covariance realism as the fit arc grows">Predictive power</div>
+  {predictive_power_html}
+</div>"##
+        )
+    } else {
+        String::new()
+    };
+    // The derivatives chart needs a row with both tools' partials.
+    let has_partials = results
+        .iter()
+        .any(|r| r.emp_stm.is_some() && (r.assist_stm.is_some() || r.fd_stm.is_some()));
+    let derivatives_section = if has_partials {
+        format!(
+            r##"<div class="section" id="s05" data-page="empyrean">
+  <div class="section-num">3.2</div>
+  <div class="section-title">Derivatives</div>
+  <div class="panel-title">First-order cross-validation</div>
+  <div class="chart-container">
+    <div id="stm-agree-chart" style="height:{chart_h}px;"></div>
+  </div>
+</div>"##,
+            chart_h = FULL_CHART_HEIGHT_PX,
+        )
+    } else {
+        String::new()
+    };
+    let mut not_run_here: Vec<String> = Vec::new();
+    // Named figure (empyrean-57o6n): identical orbit-determination refusals, where the reference
+    // and a replay channel both decline the same fit by design, are parity, not misses. Read from
+    // the rollup the summary JSON and `ci-check` read, so all three carry one number.
+    let n_refused: usize = rollups
+        .iter()
+        .filter(|r| FID_CHANNELS.contains(&r.channel.as_str()))
+        .map(|r| r.n_refused_identically)
+        .sum();
+    if n_refused > 0 {
+        not_run_here.push(format!(
+            "{n_refused} fits refused alike by the core reference and a channel count as parity."
+        ));
+    }
+    // The reference's own radar rows it declined.
+    let n_declined = reference_declined_rows(results).len();
+    if n_declined > 0 {
+        not_run_here.push(format!(
+            "The core reference declined {n_declined} radar {}.",
+            if n_declined == 1 { "row" } else { "rows" }
+        ));
+    }
+    if !has_partials {
+        not_run_here.push("First-order partials are not compared: this run recorded none.".into());
+    }
+    if !has_predict {
+        not_run_here.push("How well a covariance holds after propagation is not measured.".into());
+    }
     // Timing (empyrean-52esa pass 6): the selected pair's per-object / per-population
     // wall clock in Section 1 (one per axis, 1.1C/1.2C/1.3C), all cross-tool
     // wall-clock matrices in Part 2 (§2.2). One place resolves the empyrean
@@ -10804,10 +10255,6 @@ pub fn generate_report(
         build_pair_timing_panels(results, "ephemeris", "t2-eph", emp_eph, emp_od);
     let t3_od_timing_html =
         build_pair_timing_panels(results, "orbit_determination", "t3-od", emp_eph, emp_od);
-    // S7: Part 2 is three fixed-slot sections (2.1/2.2/2.3) built by the one
-    // `part1_section` renderer; the former tool-ranking and wall-clock matrices
-    // are redistributed into their per-axis A · B · C slots.
-    let part2_sections = build_part2_sections(results, orbit_comparisons, emp_eph, emp_od);
 
     // ── S6: Part 1 as three fixed-slot sections (1.1/1.2/1.3), the head line
     // stated once, and the rail generated from the same tree ──────────────────
@@ -10824,13 +10271,13 @@ pub fn generate_report(
         "1.1",
         "Propagation",
         "Propagation, position agreement",
-        "",
+        "<!--LFL:s02-->",
         &h1_prop_grid_html,
         &format!(
             "<div class=\"chart-container\"><div id=\"growth-chart\" style=\"height:{chart_h}px;\"></div></div>"
         ),
         &t1_prop_timing_html,
-        "<div class=\"disclosures\"><details><summary>Method</summary><div class=\"disc-body\">By object: each cell is the absolute position offset in km between the selected tool and the reference at that horizon, on the decade ladder; a cell not run, or an impactor horizon past impact, is hatched with the reason, never dropped. By population: the median offset per population at each horizon, log y; a labelled dashed series traces a force-model gap.</div></details></div>",
+        "",
     );
     // 1.2 Ephemeris, the error-growth chart carries the pair/channels toggle;
     // the itemised runaway list stays under 1.2 as the folded `outliers` table.
@@ -10839,31 +10286,53 @@ pub fn generate_report(
         "1.2",
         "Ephemeris",
         "Ephemeris, sky-plane agreement",
-        "",
+        "<!--LFL:s06-->",
         &h2_eph_grid_html,
         &format!(
             "<div class=\"channel-toggle\" id=\"s06b-toggle\"><button class=\"active\" data-mode=\"rust\">Selected pair</button><button data-mode=\"all\" data-requires=\"empyrean\">empyrean channels</button></div><div class=\"chart-container\"><div id=\"eph-sep-chart\" style=\"height:{chart_h}px;\" title=\"Separation vs propagation offset, by population\"></div></div>"
         ),
         &t2_eph_timing_html,
-        "<div class=\"disclosures\"><details class=\"more-tables\"><summary class=\"more-sum\">outliers</summary>\n  <div class=\"heatmap-container\">\n    <table class=\"agrid heatmap\" data-grid=\"outliers\" style=\"min-width:100%\" title=\"Rows beyond the sky-plane grid, the itemised runaway list for the selected pair\"><thead><tr><th style=\"text-align:left\">Object</th><th>Channel</th><th>dt</th><th>Observer</th><th><span class=\"u\">dRA·cos(δ)</span></th><th><span class=\"u\">dDec</span></th><th><span class=\"u\">‖d‖</span></th></tr></thead>\n      <tbody id=\"eph-outliers\"></tbody>\n    </table>\n  </div>\n  </details><details><summary>Method</summary><div class=\"disc-body\">By object: each cell is the mean angular separation in mas between the selected tool and the reference over the five sites, on the decade ladder; a cell not run is hatched. The folded outliers list every row beyond &plusmn;100 mas on the selected pair. By population: median separation per population at each horizon, log y, with the 1 mas Gaia single-frame floor.</div></details></div>",
+        "<div class=\"disclosures\"><details class=\"more-tables\"><summary class=\"more-sum\">outliers <span class=\"rwn\" title=\"rows beyond ±100 mas on the selected pair\"></span></summary>\n  <div class=\"heatmap-container\">\n    <table class=\"agrid heatmap\" data-grid=\"outliers\" style=\"min-width:100%\" title=\"Rows beyond the sky-plane grid, the itemised runaway list for the selected pair\"><thead><tr><th style=\"text-align:left\">Object</th><th>Channel</th><th>dt</th><th>Observer</th><th><span class=\"u\">dRA·cos(δ)</span></th><th><span class=\"u\">dDec</span></th><th><span class=\"u\">‖d‖</span></th></tr></thead>\n      <tbody id=\"eph-outliers\"></tbody>\n    </table>\n  </div>\n  </details></div>",
     );
     // 1.3 Orbit determination, A the σ_eq closeness grid (1.3A), B the
     // fit-quality population marginal, C the per-fit cost.
-    let s1_3 = part1_section(
-        "s08b",
-        "1.3",
-        "Orbit determination",
-        "Orbit determination, convergence &amp; closeness",
-        "",
-        &od_closeness_grid_html,
-        &od_fit_quality_html,
-        &t3_od_timing_html,
-        "<div class=\"disclosures\"><details><summary>Method</summary><div class=\"disc-body\">One row per object arc: empyrean is read from each object's plain OD fit (the untagged row, the OD test before the method axis; the per-method rows repeat or refuse that fit and add no row), and an external's per-object fit is read once, an object whose rows disagree being named under the grid and left blank. By object: fill = <code>σ_eq = √(Δᵀ(Σ_fit+Σ_ref)⁻¹Δ/6)</code>, the 6-DOF Mahalanobis distance in Sun-centred ecliptic J2000 elements at a common epoch; shape carries convergence. Objects whose JPL solution used radar are hatched, counted, out of statistics; nine of 82 lack a finite metric (Σ_ref not positive-definite). By population: median n_obs, χ²ᵣ, post-fit RMS″ and σ_eq; the rejected fraction and JPL's solution date are not in the rows.</div></details></div>",
-    );
+    let s1_3 = match &fit_page {
+        // A: the table of objects by tool; B: the residuals over time, then the older tables
+        // (distance from JPL's orbit, fit quality); C: the cost.
+        Some(fp) => part1_section_labelled(
+            "s08b",
+            "1.3",
+            "Orbit determination",
+            "Orbit determination, fit to the observations",
+            "",
+            &fp.table,
+            &format!(
+                "{}<!--LFL:s08b-->{od_closeness_grid_html}{od_fit_quality_html}",
+                fp.plot
+            ),
+            &t3_od_timing_html,
+            "",
+            [
+                "RMS residual by object, arcsec",
+                "Residuals over time",
+                "cost",
+            ],
+        ),
+        None => part1_section(
+            "s08b",
+            "1.3",
+            "Orbit determination",
+            "Orbit determination, convergence &amp; closeness",
+            "<!--LFL:s08b-->",
+            &od_closeness_grid_html,
+            &od_fit_quality_html,
+            &t3_od_timing_html,
+            "",
+        ),
+    };
     let part1_sections = format!("{s1_1}{s1_2}{s1_3}");
     let part1_head = part1_head_html();
     let p1_facts = part1_facts(results);
-    let part1_facts = part1_facts_html(&p1_facts);
     // The summary layer: its data computed once from the rows, then the masthead
     // and the layer rendered from it. The layer is spliced in after every
     // placeholder of the page has been replaced (see the end of this function).
@@ -10877,13 +10346,44 @@ pub fn generate_report(
             dt_values: &dt_values,
             epoch_mjd_tdb: p1_facts.epoch_mjd,
             run_date: report_run_date,
+            correction_date,
+            errata,
+            no_reference,
+            engine_refused: &dropped.engine_refused,
         },
     );
+    // Part 2: the cards' own cells, every tool, by object and by population.
+    let part2_sections = {
+        let (objects, dts, _, _) = prop_like_axes(results);
+        let worst: HashMap<(String, i64), f64> = summary_data
+            .cards
+            .propagation
+            .empyrean
+            .values
+            .iter()
+            .cloned()
+            .collect();
+        part2::sections_html(
+            results,
+            &summary_data.cards,
+            &od_panel_set(results, orbit_comparisons),
+            &prop_like_ordered_blocks(&objects, &dts, &worst),
+        )
+    };
     let masthead_html = summary::masthead_html(&summary_data, "validation.json");
-    let summary_layer = summary::layer_html(&summary_data);
+    let summary_layer = summary::layer_html(&summary_data, fit_page.as_ref());
     let cite_block = summary::cite_html(&summary_data);
     // S7 item 3: the whole sidebar generated from the part/section tree.
-    let rail_html = build_rail_html();
+    let rail_html = build_rail_html(
+        &runners::present(results),
+        has_partials,
+        has_predict,
+        fit_page.is_some(),
+        fit_page
+            .as_ref()
+            .and_then(|f| f.coverage_section.as_ref())
+            .map(|_| if has_predict { "4.3" } else { "4.2" }),
+    );
 
     // ── Hero "quality summary" line, features the cross-channel
     // pass counts and OD convergence rather than raw throughput. Built
@@ -10929,16 +10429,15 @@ pub fn generate_report(
         let n_od_rust = od_results.iter().filter(|r| r.channel == "core").count();
         let n_od_conv = od_results
             .iter()
-            .filter(|r| r.channel == "core" && r.od_converged.unwrap_or(false))
+            .filter(|r| r.channel == "core" && core_od_is_fit(r, core_gate()))
             .count();
         let n_od_fo = od_results
             .iter()
             .filter(|r| {
                 r.channel == "core"
-                    && (r.findorb_rms_residual.is_some()
+                    && (r.findorb_is_a_fit()
                         || r.orbfit_rms_arcsec.is_some()
                         || r.layup_reduced_chi2_shown().is_some()
-                        || r.adam_core_reduced_chi2.is_some()
                         || r.adam_core_rust_reduced_chi2.is_some()
                         || r.grss_rms_arcsec.is_some()
                         || r.ref_od_reduced_chi2.is_some())
@@ -10961,41 +10460,40 @@ pub fn generate_report(
         parts.join(" · ")
     };
 
-    // ── §13 Reproducibility footer, every detail a referee needs to
-    // reproduce a number from this report. Static content for now;
-    // version + git-hash fields hard-coded against the current pins
-    // (empyrean 0.11.0-rc.1 / empyrean-core v0.11.1 / hyperjet 1.15.0). Per-row
-    // run-time provenance (commit hash, kernel hash) is a follow-up.
+    // empyrean's own configuration, stated once in its section at the end of the report.
+    let empyrean_rows = format!(
+        r##"<tr><td>versions</td><td><code>hyperjet {VERSION_HYPERJET}, empyrean-core {VERSION_EMPYREAN_CORE}, C ABI {VERSION_C_ABI}</code></td></tr>
+<tr><td>channels</td><td title="rows: {coverage_line}">{channels_line}</td></tr>
+<tr><td>frame, time</td><td title="propagation: ICRF/J2000 barycentric Cartesian; ephemeris: topocentric astrometric RA/Dec; orbit determination: Sun-centred ecliptic J2000">ICRF/J2000, TDB</td></tr>
+<tr><td>relativity</td><td>1PN EIH</td></tr>
+<tr><td>non-grav terms</td><td>A1, A2, A3, DT, <code>g(r)</code></td></tr>
+<tr><td>integrator</td><td title="15-stage Gauss-Radau, adaptive step; derived solely from Everhart 1985">GR15</td></tr>
+<tr><td>derivatives</td><td>forward mode</td></tr>
+<tr><td>observations</td><td>Minor Planet Center</td></tr>
+<tr><td>weights</td><td>VFC17</td></tr>
+<tr><td>debiasing</td><td>EFCC2020</td></tr>
+<tr><td>outlier rejection</td><td>adaptive &chi;&sup2;</td></tr>
+<tr><td>reference</td><td>JPL Horizons, SBDB ({jpl})</td></tr>
+{facts}{scoring}
+<tr><td>report generated</td><td>{report_run_date}</td></tr>"##,
+        channels_line = channels
+            .iter()
+            .copied()
+            .filter(|c| *c != "assist")
+            .collect::<Vec<_>>()
+            .join(", "),
+        jpl = cards::JPL_GRAVITY,
+        facts = part1_facts_rows(&p1_facts),
+        scoring = if let Some(f) = fits {
+            fit_page::scoring_rows_html(f.coverage.as_ref())
+        } else {
+            String::new()
+        },
+    );
     let provenance_footer_html = format!(
         r##"
 <div class="section" id="s13" data-page="both">
-  <div class="section-num">A.4</div>
-  <div class="section-title" title="Reproducibility, provenance for this run: the frame, ephemeris, force model, and external references behind the numbers.">Provenance</div>
-  <div class="heatmap-container">
-  <table class="agrid list" data-grid="list" style="font-size:11px;">
-    <thead><tr><th style="text-align:left">Component</th><th style="text-align:left">Value</th></tr></thead>
-    <tbody>
-      <tr><td>Frame</td><td>ICRF (J2000), barycentric</td></tr>
-      <tr><td>Time scale</td><td>TDB (Barycentric Dynamical Time)</td></tr>
-      <tr><td>Planetary ephemeris</td><td>JPL DE440</td></tr>
-      <tr><td>Asteroid perturber set</td><td>SB441-N16: <code>1, 2, 3, 4, 7, 10, 15, 16, 31, 52, 65, 87, 88, 107, 511, 704</code></td></tr>
-      <tr><td>Force model (standard)</td><td>Point-mass Sun + 8 planets + Moon + Pluto + 16 SB441-N16 asteroids; 1PN GR Einstein-Infeld-Hoffmann for Sun; non-gravitational A1 (radial) / A2 (transverse) / A3 (normal) accelerations with Marsden's <code>g(r)</code>. For asteroids, A2 ≠ 0 is the standard parameterisation of the <b>Yarkovsky effect</b> (Marsden, Sekanina &amp; Yeomans 1973 / Vokrouhlický et al. 2015).</td></tr>
-      <tr><td>Integrator</td><td>GR15 (15-stage Gauss-Radau, adaptive step; derived solely from Everhart 1985)</td></tr>
-      <tr><td>Autodiff</td><td>forward-mode partials, N = 6 (or 9 with non-grav)</td></tr>
-      <tr><td>External OD references</td><td>JPL SBDB (reported normalized rms → reduced χ² + n_obs) &middot; layup (Holman, Smithsonian/CfA) &middot; find_orb (Project Pluto, B. Gray) &middot; GRSS (Makadia et al., the second radar-capable reference)</td></tr>
-      <tr><td>External propagation references</td><td>ASSIST 1.2.3 (Holman et al. 2023) on REBOUND 4.6.0 IAS15, run under three configurations (see the six-arm section, settings read back after <code>assist.Extras</code> attach): <b>default</b> (mode 1 &ldquo;global&rdquo;, &epsilon; 1e-9, min_dt 0, initial dt 0.001 d), <b>layup</b> (mode 2, else identical), <b>asteroid_institute</b> (mode 1, &epsilon; 1e-6, min_dt 1e-9 d, initial dt 1e-6 d). ASSIST models no Marsden <b>DT</b> (non-gravitational time delay) term, so the five objects whose plan IC carries one, 67P (&Delta;T +45.69 d), 103P/Hartley 2 (+12.23 d), 46P/Wirtanen (&minus;14.15 d), 2I/Borisov (&minus;65.13 d), 3I/ATLAS (+9.48 d), diverge from Horizons under every configuration; empyrean applies &Delta;T and matches Horizons to metres, so those rows are excluded from the ASSIST position medians and marked, never dropped. &middot; OpenOrb (Granvik et al.)</td></tr>
-      <tr><td>Observation source</td><td>Minor Planet Center API; fetched at runtime</td></tr>
-      <tr><td>Observation weights</td><td>Vereš–Farnocchia–Chesley 2017 (VFC17) per-station RMS floors + nightly deweighting; Eggl–Farnocchia–Chamberlin–Chesley 2020 (EFCC2020) star-catalog debiasing</td></tr>
-      <tr><td>Outlier rejection</td><td>empyrean OD: adaptive information-aware χ² rejection (residual statistics per Carpino, Milani &amp; Chesley 2003)</td></tr>
-      <tr><td>JPL source of truth</td><td>One JPL solution, two views: <b>Horizons</b> vectors + ephemerides give the propagation / sky-plane truth; <b>SBDB</b> gives the fitted elements, covariance (Fitted Orbit &amp; Covariance panel), and the reported fit quality (normalized rms, n_obs, radar counts, arc, condition code) used as JPL's OD result.</td></tr>
-      <tr><td>Cross-channel fidelity</td><td>distribution channels are bit-identical to the reference to ≤ 10⁻¹⁰ km (100 nm, a sub-ULP floor; float64 ULP at 1 AU ≈ 30 µm)</td></tr>
-      <tr><td>Coverage</td><td>{coverage_line}</td></tr>
-      <tr><td>Test epoch</td><td>{test_epoch_label}</td></tr>
-      <tr><td>Report generated</td><td>{report_run_date}</td></tr>
-    </tbody>
-  </table>
-  </div>
-  <div class="refs" style="margin-top:24px; font-size:11px;">
+{failed}  <div class="refs" style="margin-top:24px; font-size:11px;">
     <details><summary class="ref-head"><b>References</b></summary>
     <div class="ref">Holman, M. et al. 2023, "ASSIST: An ephemeris-quality test-particle integrator", PSJ 4(4), 69 (DOI 10.3847/PSJ/acc9a9).</div>
     <div class="ref">Vereš, P. et al. 2017, "Statistical analysis of astrometric errors for the most productive asteroid surveys", Icarus 296, 139.</div>
@@ -11008,9 +10506,7 @@ pub fn generate_report(
   </div>
 </div>
 "##,
-        report_run_date = report_run_date,
-        coverage_line = coverage_line,
-        test_epoch_label = test_epoch_label,
+        failed = render_failed_comparators(comparators),
     );
 
     let html = format!(
@@ -11048,7 +10544,7 @@ pub fn generate_report(
   .section-desc {{ font-size: 13px; color: var(--ed-text-secondary); line-height: 1.6; max-width: 900px; margin-bottom: 24px; }}
   .panel-title {{ font-family: var(--ed-font-mono); font-weight: 300; font-size: 10px; letter-spacing: 1.5px; text-transform: uppercase; color: var(--ed-text-muted); margin: 24px 0 8px 0; }}
 
-  .heatmap-container {{ overflow-x: auto; max-width: 100%; padding-bottom: 8px; }}
+  .heatmap-container {{ overflow-x: auto; max-width: 100%; padding-bottom: 8px; --sticky-offset: 0px; }}
   .heatmap-container::-webkit-scrollbar {{ height: 6px; }}
   .heatmap-container::-webkit-scrollbar-track {{ background: var(--ed-bg); border-radius: 3px; }}
   .heatmap-container::-webkit-scrollbar-thumb {{ background: var(--ed-scrollbar-thumb); border-radius: 3px; }}
@@ -11148,7 +10644,6 @@ pub fn generate_report(
   .hero-badge.pass {{ color: #3d9a6d; }}
   .hero-badge.warn {{ color: #e8a040; }}
   #hero-title {{ display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; }}
-  #overview-footer {{ color: var(--ed-text-muted); font-size: 12px; }}
   /* Narrow screens: shrink the 60px gutters so content isn't cramped */
   @media (max-width: 640px) {{
     .header {{ padding: 32px 20px 24px; }}
@@ -11173,8 +10668,8 @@ pub fn generate_report(
   .content {{ flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }}
   .content .section {{ max-width: none; margin: 0; }}
   /* S7 item 3: the content column emits in DOM == visual order, Part 1, Part 2
-     (2.1/2.2/2.3), Part 3, Part 4, then the appendix (run summary, external
-     tools, configurations, provenance). No flex `order` reorders any section, so
+     (2.1/2.2/2.3), Part 3, Part 4, then one section per
+     runner. No flex `order` reorders any section, so
      the DOM order is the visual order the reader and the scroll-spy both see. */
   @media (max-width: 1100px) {{ .rail {{ display: none; }} }}
 
@@ -11192,6 +10687,10 @@ pub fn generate_report(
   .ph-facts .phf {{ display: inline-flex; align-items: baseline; gap: 5px; }}
   .ph-facts .phf::before {{ content: attr(data-k); color: var(--ed-text-muted); letter-spacing: 1px; text-transform: uppercase; }}
   .ph-facts .phf-v + .phf-v::before {{ content: "· "; color: var(--ed-text-muted); }}
+  .ph-facts .phf-list {{ display: inline-block; position: relative; }}
+  .ph-facts .phf-list summary {{ cursor: pointer; color: var(--ed-accent, #5aa0d8); list-style: none; }}
+  .ph-facts .phf-list ul {{ position: absolute; z-index: 30; margin: 4px 0 0; padding: 8px 10px; list-style: none; background: var(--ed-surface, #11181f); border: 1px solid var(--ed-border, #2a3642); border-radius: 4px; min-width: 220px; }}
+  .ph-facts .phf-list li {{ display: flex; justify-content: space-between; gap: 16px; }}
   /* S6 item 1/3: one slot eyebrow (the single uppercase eyebrow role, matching
      .ph-eyebrow's mono 300 10px 1.5px). The slot LETTER and its separator are a
      CSS marker; only the slot name is DOM text. It is the scroll-spy anchor its
@@ -11255,7 +10754,6 @@ pub fn generate_report(
   .more-tables > summary:hover {{ color: var(--ed-accent); border-color: var(--ed-accent); }}
   .more-tables[open] > summary {{ margin-bottom: 8px; }}
   .disclosures summary {{ color: var(--ed-accent); cursor: pointer; }}
-  .disclosures .disc-body {{ font-family: var(--ed-font-body); font-weight: 300; font-size: 13px; color: var(--ed-text-secondary); line-height: 1.6; max-width: 900px; margin-top: 8px; }}
   .refs {{ color: var(--ed-text-secondary); line-height: 1.6; max-width: 900px; }}
   .refs .ref-head {{ margin-bottom: 4px; color: var(--ed-accent); cursor: pointer; }}
   .refs .ref {{ margin-top: 3px; }}
@@ -11265,14 +10763,13 @@ pub fn generate_report(
      median header row. Every value shows in-cell by default (`.shownums` on the
      body); the checkbox turns them off. Nothing below 11px. */
   .grid-summary {{ font-family: var(--ed-font-mono); font-size: 12px; color: var(--ed-text-primary); margin: 4px 0 10px; }}
-  .pair-caveat {{ font-family: var(--ed-font-mono); font-size: 11px; color: var(--ed-text-secondary); margin: 0 0 10px; }}
   .grid-key {{ display: flex; flex-wrap: wrap; gap: 10px 16px; font-family: var(--ed-font-mono); font-size: 11px; color: var(--ed-text-secondary); margin-bottom: 12px; }}
   .grid-key .gk {{ display: inline-flex; align-items: center; gap: 5px; }}
   .grid-key .gk-sw {{ display: inline-block; width: 14px; height: 12px; border-radius: 2px; }}
   .grid-tool-head {{ font-family: var(--ed-font-display); font-weight: 700; font-size: 13px; color: var(--ed-accent); letter-spacing: 0.5px; margin: 20px 0 6px; }}
   .grid-tool-note {{ font-family: var(--ed-font-body); font-weight: 300; font-size: 13px; line-height: 1.6; color: var(--ed-text-muted); margin: 2px 0 10px; }}
   .pair-notcompared {{ font-family: var(--ed-font-mono); font-size: 12px; color: var(--ed-text-secondary); padding: 10px 12px; margin: 4px 0 12px; border: 1px solid var(--ed-border); border-radius: var(--ed-radius-sm); background: var(--ed-hatch); }}
-  .grid-scroll {{ overflow-x: auto; max-width: 100%; padding-bottom: 8px; }}
+  .grid-scroll {{ overflow-x: auto; max-width: 100%; padding-bottom: 8px; --sticky-offset: 0px; }}
   /* H1/H2 tables reclaim the section's side padding so all 17 horizons fit
      inside the content column at 1280/1440; the bottom scrollbar stays visible
      and the fade at the right edge cues any residual overflow. */
@@ -11294,7 +10791,7 @@ pub fn generate_report(
     .agrid-scroll,
     .grid-scroll:has(.odgrid),
     .grid-scroll:has(.r3grid),
-    .grid-sticky {{ overflow: visible; }}
+    .grid-sticky {{ overflow: visible; --sticky-offset: inherit; }}
   }}
   /* Row + column scanning aids for the heatmap family. The row aid is pure CSS;
      the column aid is toggled by one delegated listener per table (wireHeatmapCrosshair). */
@@ -11315,10 +10812,9 @@ pub fn generate_report(
      Part 1 compare bar while that bar is pinned (--sticky-offset, set by the bar's
      scroll listener; 0 elsewhere) so the header stacks directly below it. This is
      the shared sticky-header rule, live for the families that reach the viewport:
-     agreement (h1-prop/h2-eph), OD closeness and the Part 2 grids. table.heatmap th
-     carries the same offset for uniformity, but a table wrapped in .heatmap-container
-     (e.g. the §1.2A folded outliers) scrolls inside that wrapper, so its header pins to the
-     wrapper, not below the bar, the offset is inert there. */
+     the .grid-sticky tables. A table in a wrapper that scrolls sideways pins to that wrapper,
+     not to the page: there the offset is 0 (set on the wrapper), or the header would sit the
+     bar's height down inside the table, over a data row. */
   table.agrid th {{ padding: 5px 4px; color: var(--ed-text-secondary); font-weight: 300; letter-spacing: 0.3px; font-size: 11px; border-bottom: 1px solid var(--ed-border); position: sticky; top: var(--sticky-offset, 0px); background: var(--ed-bg); z-index: 2; text-transform: uppercase; }}
   table.agrid th.gdt {{ text-align: center; min-width: 40px; }}
   table.agrid th.fo-grp {{ text-align: center; border-left: 1px solid var(--ed-border); font-weight: 700; color: var(--ed-text-primary); }}
@@ -11403,6 +10899,8 @@ pub fn generate_report(
   .fidgrid td.fc {{ text-align: center; font-size: 12px; padding: 6px 8px; line-height: 1.4; }}
   .fidgrid td.fc .fc-sub {{ font-size: 11px; opacity: 0.8; }}
   .fidgrid td.fc .fc-obj {{ font-size: 11px; }}
+  .fidgrid .ff {{ color: var(--ed-warning-text); }}
+  :root.theme-light .fidgrid .ff {{ color: #8a4f00; }}
   .fidgrid td.fo {{ text-align: center; font-size: 11px; padding: 3px 2px; }}
   .st-exact {{ background: #1b2a38; color: #cfe0ee; }}
   .st-ulp {{ background: #2c5a7d; color: #eaf2f8; }}
@@ -11506,7 +11004,7 @@ pub fn generate_report(
   :root.theme-light .grid-key .gk-sw.st-tol {{ background: #e6d3a0; }}
   :root.theme-light .grid-key .gk-sw.st-diff {{ background: #e8b3a8; }}
   :root.theme-light .grid-key .gk-sw.rw {{ background: #d3e3f0; }}
-{summary_css}
+{summary_css}{cards_css}/*FIT_CSS*/
 </style>
 </head>
 <body class="shownums">
@@ -11530,14 +11028,9 @@ pub fn generate_report(
   <select id="tool2-select" aria-label="Reference"></select>
   </div>
   </div>
-  {part1_facts}
   </div>
 </div>
 {part1_sections}
-<div class="section" id="overview-footer" hidden>
-  Methods, all six reference tools, per-axis detail and outliers &rarr; <b>Advanced</b> &middot; cross-channel fidelity, timing and covariance &rarr; <b>empyrean internals</b>.
-</div>
-
 <div class="part-head" id="part2" title="No figure combines tools and no cell compares two tools; each states a tool's own numbers against JPL.">{part2_head}</div>
 {part2_sections}
 <div class="part-head" id="part3">{part3_head}</div>
@@ -11547,44 +11040,10 @@ pub fn generate_report(
   {h4_fidelity_grid_html}
   {method_matrix_html}
   {method_outcome_html}
-  <div class="disclosures"><details><summary>{disc_summary}</summary><div class="disc-body">Each channel row pairs to its core row by (object, dt, force model, test type, observer, uncertainty method). Prop/OD compared in Cartesian position (km; ULP ≤ 1e-10 km, floor 1 mm); ephemeris as angular separation (arcsec), RA wrapped modulo a turn so a 360° wrap is no defect (floor 1 µas, 1 mas). A cell is its population's worst state, never the majority; DIFF cells name objects. A channel absent this run is hatched "not run", here <code>c</code>, so the C ABI is unvalidated. The plan carries the full uncertainty-method grid onto every channel: the per-method matrix is each method's worst relative position difference against the rust reference (band 1e-10), <code>0 (bit-id)</code> when every paired row is bit-identical, the auto method keyed on the resolved rung, a refusal shown by name, and <code>not produced</code> where a channel has not produced that method at this pin, never an absent denominator or a coverage-gap halving of the counts. The outcome table carries one row per OD fit, post-fit transport and per-method product, statuses verbatim, with the mixture component count, surviving mass and refusal tallies. Every channel runs against empyrean-core, the validation reference; rust also appears in Parts 1&ndash;2 against JPL.</div></details></div>
 
 </div>
 
-<div class="section" id="s05" data-page="empyrean">
-  <div class="section-num">3.2</div>
-  <div class="section-title" title="Derivatives, first-order cross-validation">Derivatives</div>
-  <div class="panel-title">First-order cross-validation</div>
-  <div class="chart-container">
-    <div id="stm-agree-chart" style="height:{chart_h}px;"></div>
-  </div>
-  <div class="disclosures"><details><summary>{disc_summary}</summary><div class="disc-body">Relative Frobenius difference vs |dt| (log-y): empyrean's first-order partials against the corrected ASSIST variational partials over all first-order rows (median solid, 95th-percentile dashed), and against an ASSIST single-particle finite difference on a representative subset (measured step-size floor 1e-8, dotted). The two analytic methods agree to machine precision on the bulk; the tail is the deep encounters; the finite difference anchors both to truth at its own floor.</div></details></div>
-</div>
-
-<div class="section" id="s09b">
-  <div class="section-num">3.3</div>
-  <div class="section-title" title="Non-gravitational recovery, fitted A1/A2/A3 vs JPL">Non-gravitational recovery</div>
-  <div id="ng-empty" class="section-desc" style="display:none; color:#8b9198">No non-gravitational-recovery rows in this report. Run the OD subset against objects with a known SBDB non-grav signal to populate this section.</div>
-  <div id="ng-content">
-    <div class="panel-title" title="Fitted A1/A2/A3 vs JPL SBDB, empyrean's fit, with cross-channel agreement">Fitted A1/A2/A3 vs JPL SBDB</div>
-    <div class="heatmap-container">
-      <table class="agrid list" data-grid="list">
-        <thead><tr>
-          <th class="obj" style="text-align:left">Object</th>
-          <th title="{coeff_defs}">Coeff</th>
-          <th>Fitted <span class="u">± σ (AU/day²)</span></th>
-          <th>JPL SBDB <span class="u">(AU/day²)</span></th>
-          <th title="{verdict_rule}"><span class="u">z = (fit&minus;JPL)/σ</span></th>
-          <th title="rust, cli and python compared cell by cell on fit and verdict; a mark means they agree, otherwise the differing channels are named">channels</th>
-          <th title="the C ABI channel; absent this run, so the FFI non-grav block is unvalidated, hatched, counted, never dropped">c</th>
-        </tr></thead>
-        <tbody id="ng-overview"></tbody>
-      </table>
-    </div>
-  </div>
-  <div class="disclosures"><details><summary>{disc_summary}</summary><div class="disc-body">Objects with a non-zero JPL non-grav signal (Apophis, Bennu, the comets) are re-fit with <code>solve_for = StateAndNonGrav</code>; the fitted Marsden A1/A2/A3 and their 1σ (the (N=9) covariance diagonal) are compared to JPL. One row per (object, coefficient) states empyrean's fit; <b>PASS</b> when <code>|z| = |od_a − ic_a| / σ ≤ 3</code>. A <code>None</code> is a loud <b>FAIL</b>, not a blank, the (N=9) covariance was absent (silent fall-back to a state-only fit), the regression this section catches. The rust, cli and python channels collapse into one agreement column: a mark when they agree, otherwise the differing channel is named, so an FFI drop shows at once. The C ABI channel <code>c</code> is absent this run, so it is one hatched column, unvalidated, counted, never dropped.</div></details></div>
-</div>
-
+{derivatives_section}
 <div class="part-head" id="part4">{part4_head}</div>
 <div class="section" id="s12">
   <div class="section-num">4.1</div>
@@ -11595,96 +11054,14 @@ pub fn generate_report(
     <div class="chart-container"><div id="cov-cdf-panel" style="height:340px;"></div></div>
   </div>
   {covariance_realism_html}
-  <div class="disclosures"><details><summary>{disc_summary}</summary><div class="disc-body">A sigma-consistency test is not a coverage test: it shows consistency with JPL's stated covariance, not that either is correct. Every metric divides by an outlier-rejected formal covariance, the reference too; the measured post-selection effect is ~1.9–2.0× the formal 1σ, so part of the ~1.4 shortfall may be post-selection rather than a tight covariance, and tuning a threshold to a 0.94 median would tune toward an inflated sigma. Both pipelines sit below unity in reduced χ² under conservative Vereš-2017 weights, empyrean's 0.08 on Apophis reproduces the reference pipeline, visible only against JPL's 0.066 on the same object.</div></details></div>
 
 </div>
 
-<div class="section" id="s15">
-  <div class="section-num" title="Walk-forward predictive power: forward accuracy and covariance realism as the fit arc grows.">4.2</div>
-  <div class="section-title" title="Predictive power, forward accuracy and covariance realism as the fit arc grows">Predictive power</div>
-  {predictive_power_html}
-</div>
-
+{predictive_section}
+{coverage_section}
 <div class="part-head" id="appendix">{appendix_head}</div>
 
-<div class="section" id="s01">
-  <div class="section-num">A.1</div>
-  <div class="section-title" title="What this run holds">Run summary</div>
-  <div class="grid-summary run-counts" title="by population, {pop_counts_line} · by channel, {channel_counts_line}">{n_objects} objects · {n_populations} populations · {n_dt} time offsets · {n_prop} propagation · {n_eph} ephemeris · {n_od} OD · {n_channels} channels</div>
-  <div class="heatmap-container">
-  <table class="agrid list" data-grid="list" style="max-width:720px; margin-bottom:6px;">
-    <thead><tr><th style="text-align:left">Component</th><th style="text-align:left">Purpose</th><th>Version</th></tr></thead>
-    <tbody>
-      <tr><td style="text-align:left">hyperjet</td><td style="text-align:left">Automatic differentiation, STMs / STTs</td><td>{version_hyperjet}</td></tr>
-      <tr><td style="text-align:left">empyrean-core</td><td style="text-align:left">Reference channel (<code>validate-core</code>)</td><td>{version_empyrean_core}</td></tr>
-      <tr><td style="text-align:left">empyrean</td><td style="text-align:left">Distribution under test, Rust wrapper, C ABI, Python wheel, CLI</td><td>{empyrean_version}</td></tr>
-      <tr><td style="text-align:left">empyrean-py</td><td style="text-align:left">Python wheel</td><td>{empyrean_version}</td></tr>
-      <tr><td style="text-align:left">empyrean-cli</td><td style="text-align:left">Command-line interface</td><td>{empyrean_version}</td></tr>
-      <tr><td style="text-align:left">C ABI</td><td style="text-align:left"><code>EMPYREAN_ABI_VERSION</code>, equality-checked at load</td><td>{version_c_abi}</td></tr>
-    </tbody>
-  </table>
-  </div>
-</div>
-<div class="section" id="s01b">
-  <div class="section-num">A.2</div>
-  <div class="section-title" title="External reference tools, transparency">External tools</div>
-  <div class="disclosures"><details><summary>{disc_summary}</summary><div class="disc-body">Every external comparison is driven by a runner script in <a href="https://github.com/Empyrean-Dynamics/empyrean-validation" target="_blank" rel="noopener">empyrean-validation</a> holding that tool's full invocation, settings, force model, weighting, rejection, so any panel number reproduces. The tools are external dependencies, not linked into empyrean: run independently, their JSON outputs merged at the comparison step.</div></details></div>
-  <div class="heatmap-container">
-  <table class="agrid list" data-grid="list" style="margin-top:0.5em">
-    <thead><tr>
-      <th style="text-align:left">Tool</th>
-      <th style="text-align:left">Reference</th>
-      <th style="text-align:left">Our runner</th>
-    </tr></thead>
-    <tbody>
-      <tr>
-        <td><b title="Used for: propagation & ephemeris truth (Horizons); orbit determination, JPL's reported fit quality (normalized rms → reduced χ², n_obs, radar, arc) + fitted orbit & covariance (SBDB)">JPL</b></td>
-        <td>NASA JPL SSD · Horizons + SBDB (one solution)</td>
-        <td><code>plan</code> step, queried, not a runner (SBDB + Horizons disk cache)</td>
-      </tr>
-      <tr>
-        <td><b>ASSIST</b></td>
-        <td>Holman et al. 2023 · REBOUND IAS15 · DE440</td>
-        <td><a href="https://github.com/Empyrean-Dynamics/empyrean-validation/blob/main/runners/assist/run_assist.py" target="_blank" rel="noopener"><code>runners/assist/run_assist.py</code></a></td>
-      </tr>
-      <tr>
-        <td><b title="Used for: orbit determination from ADES; reference for reduced χ² (Veres-2017 weighting)">layup</b></td>
-        <td>Holman / Smithsonian · MIT · ASSIST-backed</td>
-        <td><a href="https://github.com/Empyrean-Dynamics/empyrean-validation/blob/main/runners/layup/run_layup.py" target="_blank" rel="noopener"><code>runners/layup/run_layup.py</code></a></td>
-      </tr>
-      <tr>
-        <td><b title="Used for: propagation, ephemeris and orbit determination with the released adam-core 0.8.0 and adam-assist 0.7.0. OD runs the public CORE_OD_V1 profile (EFCC18 debias, nightly de-weighting); missing per-observation sigma is filled by the suite's public Vereš 2017 model. Iris, Vesta, Pallas and Hygiea are reported unsupported: adam-assist cannot exclude a body from its own force model.">adam-core</b></td>
-        <td>Asteroid Institute &middot; adam-core 0.8.0 + adam-assist 0.7.0 (ASSIST)</td>
-        <td><a href="https://github.com/Empyrean-Dynamics/empyrean-validation/blob/main/runners/adam-core/run_adam_core.py" target="_blank" rel="noopener"><code>runners/adam-core/run_adam_core.py</code></a></td>
-      </tr>
-      <tr>
-        <td><b title="Used for: propagation, ephemeris and orbit determination with the same adam-core release through its public Rust API: adam_core 0.8.0 and adam_assist 0.7.0 (ASSIST). OD runs the public CORE_OD_V1 profile with ASSIST as its provider; missing per-observation sigma is filled by the suite's public Vereš 2017 model. Every file comes from the registered set by explicit path. Iris, Vesta, Pallas and Hygiea are reported unsupported: adam_assist cannot exclude a body from its own force model.">adam-core (Rust API)</b></td>
-        <td>Asteroid Institute &middot; adam_core 0.8.0 + adam_assist 0.7.0 (Rust crates)</td>
-        <td><a href="https://github.com/Empyrean-Dynamics/empyrean-validation/blob/main/runners/adam-core-rust/src/main.rs" target="_blank" rel="noopener"><code>runners/adam-core-rust/src/main.rs</code></a></td>
-      </tr>
-      <tr>
-        <td><b>find_orb</b></td>
-        <td>Gray (Project Pluto) · MPC-grade OD</td>
-        <td><a href="https://github.com/Empyrean-Dynamics/empyrean-validation/blob/main/runners/findorb/run_findorb.py" target="_blank" rel="noopener"><code>runners/findorb/run_findorb.py</code></a></td>
-      </tr>
-      <tr>
-        <td><b title="Used for: propagation, ephemeris and orbit determination, the only external reference covering all three axes, and with find_orb one of only two that ingests radar astrometry (delay + Doppler). Replays the plan's initial conditions (not a fit-then-propagate); its OD is a refit seeded from the plan's IC, holding the plan's Marsden non-grav parameters fixed. Reports the suite's only post-fit radar residuals. GRSS has no Marsden DT (non-grav time delay) term, so the five objects whose plan IC carries one are compared under a different force model, those rows are marked † and carry the reason.">GRSS</b></td>
-        <td>Makadia et al. &middot; Gauss-Radau Small-body Simulator (C++ core, Python interface)</td>
-        <td><a href="https://github.com/Empyrean-Dynamics/empyrean-validation/blob/main/runners/grss/run_grss.py" target="_blank" rel="noopener"><code>runners/grss/run_grss.py</code></a></td>
-      </tr>
-      <tr>
-        <td><b title="Used for: N-body propagation & ephemeris (Bulirsch–Stoer, planets + Moon + Pluto, relativity on; no asteroid perturbers, BC430 not installed, so km-scale asteroid-perturbation signal remains in its residual). The plan's SSB states are converted to OpenOrb's heliocentric convention on the way in and back on the way out.">OpenOrb</b></td>
-        <td>Granvik et al. · University of Helsinki (Fortran)</td>
-        <td><a href="https://github.com/Empyrean-Dynamics/empyrean-validation/blob/main/runners/oorb/run_oorb.py" target="_blank" rel="noopener"><code>runners/oorb/run_oorb.py</code></a></td>
-      </tr>
-      {a2_absent_line}
-    </tbody>
-  </table>
-  </div>
-</div>
-
-{configurations_section}
-
+{runner_sections}
 {provenance_footer_html}
 <!--CITE_BLOCK-->
 </main>
@@ -12450,7 +11827,6 @@ const GROWTH_GAP_OBJS = new Set([...DT_OBJECTS.keys()]);
 //   unit       'km' | 'mas'
 //   fmt        Plotly hover number format for the unit ('.3g' | '.3f')
 //   legalKind  legalPair axis key ('prop_pos' | 'eph')
-//   noun       illegal-pair message noun ('propagation-position' | 'ephemeris')
 //   extra      optional (dts) -> extra traces (the ASSIST model-gap dashed line)
 //   refLines   optional [[y, label], ...] dotted reference guides
 function drawGrowthChart(elId, opts) {{
@@ -12463,7 +11839,7 @@ function drawGrowthChart(elId, opts) {{
         Plotly.react(elId, [], {{
             ...baseLayout,
             xaxis: {{ visible: false }}, yaxis: {{ visible: false }},
-            annotations: [{{ text: `<b>${{toolLabel(TOOL1)}} vs ${{toolLabel(TOOL2)}}</b> has no ${{opts.noun}} comparison stored for this pair.`, showarrow: false, font: {{ color: themeVar('--ed-text-muted'), size: 12 }}, x: 0.5, y: 0.5, xref: 'paper', yref: 'paper' }}],
+            annotations: [{{ text: 'not compared', showarrow: false, font: {{ color: themeVar('--ed-text-muted'), size: 12 }}, x: 0.5, y: 0.5, xref: 'paper', yref: 'paper' }}],
         }}, PLOTLY_CONFIG);
         return;
     }}
@@ -12564,7 +11940,7 @@ function fmtErrorKm(km) {{
     if (km < 1.0) return (km * 1000.0).toFixed(1) + ' m';
     if (km < 1000.0) return km.toFixed(2) + ' km';
     if (km < 1e6) return km.toFixed(0) + ' km';
-    return (km / AU_KM).toFixed(3) + ' AU';
+    return (km / AU_KM).toFixed(3) + ' au';
 }}
 // ─────────── Section 04: ASSIST comparison ───────────
 // The external-tool comparison fields (assist_vs_horizons_km, emp_vs_assist_km,
@@ -12676,8 +12052,7 @@ if (assistResults.length > 0) {{
     }})();
 }}
 
-// S5a: the ASSIST six-arm section is now server-rendered as the
-// "Configurations" appendix (A.3); see render_configurations_section().
+// The ASSIST six-arm table is server-rendered in ASSIST's runner section.
 
 // ─────────── Section 06: Ephemeris angular separation ───────────
 // Ephemeris rows carrying the pairwise offsets: core has Empyrean's d_ra/d_dec
@@ -12825,147 +12200,12 @@ if (ephResults.length > 0) {{
         tr.innerHTML = `<td colspan="7" style="text-align:left; color:#5b9bd5">No rows beyond ±${{SCATTER_CLIP_MAS}} mas on this pair.</td>`;
         outBody.appendChild(tr);
     }}
-    // Summary-line runaway count (S3 item 4): write the deduped number of rows
-    // this fold lists into the selected pair's §1.2A summary line, so the count
-    // and the itemised list come from the same source and cannot disagree.
-    const rwn = document.querySelector(`.pair-panels[data-section="h2-eph"] .pair-panel[data-tool="${{TOOL1}}"][data-ref="${{TOOL2}}"] .rwn`);
-    if (rwn) rwn.textContent = seenOut.size + ' runaway';
+    // The count of the rows this list holds, on its own summary.
+    const rwn = document.querySelector('#s06 .more-sum .rwn');
+    if (rwn) rwn.textContent = '(' + seenOut.size + ')';
     }}
     buildEphScatter();
     onToolChange(() => buildEphScatter());
-}}
-
-// ─────────── Section 09b: Non-gravitational recovery ───────────
-// Rows tagged `non_grav_recovery` carry the fitted Marsden A1/A2/A3 and
-// their 1σ (√ of the 9×9 state+A1/A2/A3 covariance diagonal). The σ are
-// `None` (not 0, not NaN) when the StateAndNonGrav fit did not actually
-// recover non-grav, the loud-failure case this section exists to catch.
-// S3 item 3: one row per (object, coefficient) stating empyrean's (rust) fit;
-// the rust/cli/python channels collapse into one cell-by-cell agreement column
-// and the absent C ABI channel `c` is one hatched column (not a hatched row per
-// object × coefficient), so an FFI drop still shows at once.
-const ngResults = results.filter(r => r.test_type === 'non_grav_recovery');
-if (ngResults.length === 0) {{
-    document.getElementById('ng-empty').style.display = '';
-    document.getElementById('ng-content').style.display = 'none';
-}} else {{
-    document.getElementById('ng-empty').style.display = 'none';
-    // Group by object, then channel.
-    const byObjNg = {{}};
-    for (const r of ngResults) {{
-        if (!byObjNg[r.object]) byObjNg[r.object] = {{}};
-        byObjNg[r.object][r.channel] = r;
-    }}
-    const ngObjects = Object.keys(byObjNg).sort((a, b) => a.localeCompare(b));
-    const NG_CHANNELS = ['rust', 'c', 'cli', 'python'];
-    const overview = document.getElementById('ng-overview');
-    // Compact scientific formatter for AU/day² values, which run ~1e-14.
-    const fmtNg = (v) => (v == null || !isFinite(v)) ? null : v.toExponential(3);
-    // Each coefficient's row-field names are literal strings, so the dataset
-    // projection's test (which scans the page for the names it reads) sees them.
-    const NG_FIELDS = {{
-        a1: {{ fit: 'od_a1', sigma: 'od_a1_sigma', ic: 'ic_a1' }},
-        a2: {{ fit: 'od_a2', sigma: 'od_a2_sigma', ic: 'ic_a2' }},
-        a3: {{ fit: 'od_a3', sigma: 'od_a3_sigma', ic: 'ic_a3' }},
-    }};
-    const COEFFS = [
-        {{ key: 'a1', label: 'A1' }},
-        {{ key: 'a2', label: 'A2' }},
-        {{ key: 'a3', label: 'A3' }},
-    ];
-    // A channel row has a usable non-grav fit for this coefficient when both the
-    // fitted value and its σ are finite (a None/NaN σ is the loud fall-back).
-    const ngFitOk = (r, key) => r != null && r[NG_FIELDS[key].fit] != null && isFinite(r[NG_FIELDS[key].fit]) && r[NG_FIELDS[key].sigma] != null && isFinite(r[NG_FIELDS[key].sigma]);
-    const ngPass = (r, key, ic) => {{
-        if (!ngFitOk(r, key)) return 'fail';
-        if (ic == null || ic === 0) return 'na';
-        return Math.abs((r[NG_FIELDS[key].fit] - ic) / r[NG_FIELDS[key].sigma]) <= 3 ? 'pass' : 'fail';
-    }};
-    // A channel's comparable signature for a coefficient: the fitted value to
-    // displayed precision plus the verdict, or `absent`/`fail`, two channels
-    // agree iff their signatures match.
-    const ngSig = (r, key, ic) => {{
-        if (r == null) return 'absent';
-        if (!ngFitOk(r, key)) return 'fail';
-        return fmtNg(r[NG_FIELDS[key].fit]) + '|' + ngPass(r, key, ic);
-    }};
-    for (const obj of ngObjects) {{
-        const row = byObjNg[obj];
-        const refRow = NG_CHANNELS.map(ch => row[ch]).find(r => r) || {{}};
-        const activeCoeffs = COEFFS.filter(c => {{
-            const ic = refRow[NG_FIELDS[c.key].ic];
-            return ic != null && ic !== 0;
-        }});
-        const coeffs = activeCoeffs.length > 0 ? activeCoeffs : COEFFS;
-        let firstCellEmitted = false;
-        for (const c of coeffs) {{
-            const key = c.key;
-            const ic = refRow[NG_FIELDS[key].ic];
-            const rust = row['rust'];
-            const jplCell = (ic != null) ? fmtNg(ic) : '—';
-            const tr = document.createElement('tr');
-            let cells = '';
-            if (!firstCellEmitted) {{
-                cells += `<td class="obj" rowspan="${{coeffs.length}}" style="vertical-align:top">${{obj}}</td>`;
-                firstCellEmitted = true;
-            }}
-            cells += `<td style="text-align:left">${{c.label}}</td>`;
-            // Fitted ± σ and z from the rust reference (empyrean's own fit).
-            let fittedCell, zCell;
-            if (rust == null) {{
-                fittedCell = `<td class="hatch" title="rust (the engine) emitted no non-grav row for this object, a regression"></td>`;
-                zCell = `<td class="hatch" title="no rust fit to test"></td>`;
-            }} else if (!ngFitOk(rust, key)) {{
-                // Loud fall-back: a None σ means the fit did not recover non-grav.
-                fittedCell = `<td style="color:#e06252; font-weight:600" title="fail · no non-grav covariance (fell back to state-only)">✕</td>`;
-                zCell = `<td style="color:#e06252; font-weight:600" title="fail · no non-grav covariance (fell back to state-only)">✕</td>`;
-            }} else {{
-                const fit = rust[NG_FIELDS[key].fit], sig = rust[NG_FIELDS[key].sigma];
-                fittedCell = `<td style="text-align:left">${{fmtNg(fit)}} <span style="color:#8b9198">± ${{fmtNg(sig)}}</span></td>`;
-                if (ic == null || ic === 0) {{
-                    zCell = `<td class="hatch" title="n/a · no non-zero JPL reference for this coefficient to test against"></td>`;
-                }} else {{
-                    const z = (fit - ic) / sig, zAbs = Math.abs(z), pass = zAbs <= 3;
-                    const zColor = pass ? '#3d9a6d' : '#e06252';
-                    zCell = `<td style="color:${{zColor}}; font-weight:600" title="${{pass ? 'pass · |z| ≤ 3σ' : 'fail · |z| > 3σ'}}">${{z >= 0 ? '+' : '−'}}${{zAbs.toFixed(2)}}σ</td>`;
-                }}
-            }}
-            cells += fittedCell;
-            cells += `<td style="text-align:left">${{jplCell}}</td>`;
-            cells += zCell;
-            // channels: rust/cli/python collapse, a mark when they agree, else
-            // the differing channel named (absent counts as a difference).
-            let channelsCell;
-            if (rust == null) {{
-                channelsCell = `<td class="hatch" title="rust absent, no reference to agree against"></td>`;
-            }} else {{
-                const refSig = ngSig(rust, key, ic);
-                const diffs = [];
-                for (const ch of ['cli', 'python']) {{
-                    const r2 = row[ch];
-                    if (r2 == null) {{ diffs.push(ch + ' absent'); continue; }}
-                    if (ngSig(r2, key, ic) !== refSig) diffs.push(ch);
-                }}
-                channelsCell = diffs.length === 0
-                    ? `<td style="color:#3d9a6d" title="rust, cli, python agree on fit and verdict">·</td>`
-                    : `<td style="color:#e06252" title="differ from rust: ${{diffs.join(', ')}}">${{diffs.join(', ')}}</td>`;
-            }}
-            cells += channelsCell;
-            // c (C ABI): one hatched column when absent; otherwise its agreement.
-            const cRow = row['c'];
-            let cCell;
-            if (cRow == null) {{
-                cCell = `<td class="hatch" title="c (C ABI) emitted no non-grav row this run, the FFI block is unvalidated"></td>`;
-            }} else if (rust != null && ngSig(cRow, key, ic) === ngSig(rust, key, ic)) {{
-                cCell = `<td style="color:#3d9a6d" title="c agrees with rust">·</td>`;
-            }} else {{
-                cCell = `<td style="color:#e06252" title="c differs from rust">&ne;</td>`;
-            }}
-            cells += cCell;
-            tr.innerHTML = cells;
-            overview.appendChild(tr);
-        }}
-    }}
 }}
 
 // ─────────── Section 12: Fitted orbit + covariance vs references ───────────
@@ -13073,17 +12313,17 @@ function buildCovariancePanels() {{
         {{ x: chiLast, y: Math.log10(empChi[objs1[chiLast]]), xref: 'x', yref: 'y', xanchor: 'left', xshift: 6, yanchor: 'middle', text: 'empyrean', showarrow: false, font: {{ size: 9, color: '#5b9bd5' }} }},
         {{ x: chiLast, y: Math.log10(jplChi[objs1[chiLast]]), xref: 'x', yref: 'y', xanchor: 'left', xshift: 6, yanchor: 'middle', text: 'JPL', showarrow: false, font: {{ size: 9, color: '#d05080' }} }},
     ] : [];
-    Plotly.react('cov-chi2-panel', t1, {{ ...baseLayout, title: covTitle('1 · reduced χ², empyrean paired to JPL'), margin: {{ l: 46, r: 72, t: 28, b: 58 }}, xaxis: {{ ...ax('object (sorted by empyrean)'), showticklabels: false }}, yaxis: ax('χ²ᵣ', 'log'), shapes: [{{ type: 'line', x0: -0.5, x1: Math.max(objs1.length - 0.5, 0.5), y0: 1, y1: 1, line: {{ color: '#8b9198', dash: 'dash', width: 1 }} }}], showlegend: false, annotations: chiAnnos }}, PLOTLY_CONFIG);
+    Plotly.react('cov-chi2-panel', t1, {{ ...baseLayout, title: covTitle('reduced χ²'), margin: {{ l: 46, r: 72, t: 28, b: 58 }}, xaxis: {{ ...ax('object (sorted by empyrean)'), showticklabels: false }}, yaxis: ax('χ²ᵣ', 'log'), shapes: [{{ type: 'line', x0: -0.5, x1: Math.max(objs1.length - 0.5, 0.5), y0: 1, y1: 1, line: {{ color: '#8b9198', dash: 'dash', width: 1 }} }}], showlegend: false, annotations: chiAnnos }}, PLOTLY_CONFIG);
     // Panel 2, σ ratio vs observed arc, coloured by population.
     const byPop = {{}};
-    for (const c of recs) {{ if (radarExcluded.has(c.object)) continue; const rr = c.sigma_fit[0] / c.sigma_ref[0]; const a = arc[c.object]; if (!isFinite(rr) || a == null) continue; const p = popOf[c.object] || '?'; (byPop[p] = byPop[p] || []).push([a, rr, c.object]); }}
+    for (const c of recs) {{ if (radarExcluded.has(c.object)) continue; const ps = (v) => Math.hypot(v[0], v[1], v[2]); const rr = ps(c.sigma_fit) / ps(c.sigma_ref); const a = arc[c.object]; if (!isFinite(rr) || a == null) continue; const p = popOf[c.object] || '?'; (byPop[p] = byPop[p] || []).push([a, rr, c.object]); }}
     const t2 = [];
     // S5 item 3: the σ-ratio scatter is ONE hue (the 13-hue population palette is
     // gone); the population is read from the hover, which focuses the point.
     for (const p in byPop) {{ const pts = byPop[p]; t2.push({{ x: pts.map(q => q[0]), y: pts.map(q => q[1]), mode: 'markers', marker: {{ color: POP_HUE, size: 7 }}, name: p, text: pts.map(q => q[2]), hovertemplate: '%{{text}} (' + p + ')<br>arc %{{x}} d<br>σ ratio %{{y:.2f}}<extra></extra>' }}); }}
     const allArc = recs.map(c => arc[c.object]).filter(a => a != null);
     const amin = allArc.length ? Math.min(...allArc) : 1, amax = allArc.length ? Math.max(...allArc) : 1e5;
-    Plotly.react('cov-ratio-panel', t2, {{ ...baseLayout, title: covTitle('2 · σ_emp(a) / σ_JPL(a) vs observed arc'), margin: {{ l: 46, r: 8, t: 28, b: 36 }}, xaxis: ax('observed arc (days)', 'log'), yaxis: ax('σ ratio (a element)', 'log'), shapes: [{{ type: 'line', x0: amin, x1: amax, y0: 1, y1: 1, line: {{ color: '#8b9198', dash: 'dash', width: 1 }} }}], showlegend: false }}, PLOTLY_CONFIG);
+    Plotly.react('cov-ratio-panel', t2, {{ ...baseLayout, title: covTitle('position σ, empyrean / JPL'), margin: {{ l: 46, r: 8, t: 28, b: 36 }}, xaxis: ax('observed arc (days)', 'log'), yaxis: ax('σ ratio (position)', 'log'), shapes: [{{ type: 'line', x0: amin, x1: amax, y0: 1, y1: 1, line: {{ color: '#8b9198', dash: 'dash', width: 1 }} }}], showlegend: false }}, PLOTLY_CONFIG);
     // Panel 3, σ_eq empirical CDF vs χ(6)/√6 expected.
     const sig = recs.filter(c => !radarExcluded.has(c.object)).map(c => c.sigma_equiv_combined).filter(v => v != null && isFinite(v)).sort((a, b) => a - b);
     const n = sig.length;
@@ -13097,7 +12337,7 @@ function buildCovariancePanels() {{
     Plotly.react('cov-cdf-panel', [
         {{ x: ex, y: ey, mode: 'lines', line: {{ color: '#8b9198', width: 2 }}, name: 'expected χ(6)/√6' }},
         {{ x: sig, y: obsY, mode: 'lines', line: {{ color: '#5b9bd5', width: 2 }}, name: `observed (n=${{n}})` }},
-    ], {{ ...baseLayout, title: covTitle('3 · σ_eq empirical CDF vs expected'), margin: {{ l: 46, r: 88, t: 28, b: 64 }}, xaxis: ax('σ_eq', 'log'), yaxis: ax('cumulative fraction'), showlegend: false, annotations: cdfAnnos }}, PLOTLY_CONFIG);
+    ], {{ ...baseLayout, title: covTitle('σ_eq CDF'), margin: {{ l: 46, r: 88, t: 28, b: 64 }}, xaxis: ax('σ_eq', 'log'), yaxis: ax('cumulative fraction'), showlegend: false, annotations: cdfAnnos }}, PLOTLY_CONFIG);
 }}
 try {{ buildCovariancePanels(); }} catch (e) {{ console.error('buildCovariancePanels failed', e); }}
 // Charts follow whatever pair is selected at boot time, and every later change.
@@ -13450,50 +12690,49 @@ try {{ wireMarginalMetric(); }} catch (e) {{ console.error('wireMarginalMetric f
 loadDataset();
 loadPredict();
 </script>
+<!--FIT_SCRIPT-->
 </body>
 </html>"##,
         brand_tokens_css = BRAND_TOKENS_CSS,
         ladder_css = ladder_css(),
         realism_css = realism_css(),
         tool_tokens_css = tool_color_tokens_css(),
-        disc_summary = DISCLOSURE_SUMMARY,
-        coeff_defs = NG_COEFF_DEFS,
-        verdict_rule = NG_VERDICT_RULE,
-        chart_h = FULL_CHART_HEIGHT_PX,
         rail_html = rail_html,
         part1_head = part1_head,
         masthead_html = masthead_html,
         summary_layer = "<!--SUMMARY_LAYER-->",
         summary_css = summary::SUMMARY_CSS,
-        part1_facts = part1_facts,
+        cards_css = cards::CARDS_CSS,
         part1_sections = part1_sections,
         part2_sections = part2_sections,
         part2_head = part_head_inner(PART_NAME_2),
-        part3_head = part_head_inner(PART_NAME_3) + &part3_scope_html(results),
+        part3_head = part_head_inner(PART_NAME_3),
         part4_head = part_head_inner(PART_NAME_4),
         appendix_head = part_head_inner(PART_NAME_APPENDIX),
-        n_prop = n_prop,
-        n_eph = n_eph,
-        n_od = n_od,
-        n_objects = n_objects,
-        n_channels = n_channels,
-        n_populations = n_populations,
-        n_dt = n_dt,
-        pop_counts_line = pop_counts_line,
-        channel_counts_line = channel_counts_line,
-        a2_absent_line = a2_absent_line,
+        runner_sections = "<!--RUNNER_SECTIONS-->",
         h4_fidelity_grid_html = h4_fidelity_grid_html,
         method_matrix_html = method_matrix_html,
         method_outcome_html = method_outcome_html,
         covariance_realism_html = covariance_realism_html,
-        predictive_power_html = predictive_power_html,
+        derivatives_section = derivatives_section,
+        predictive_section = predictive_section,
+        coverage_section = fit_page
+            .as_ref()
+            .and_then(|f| f.coverage_section.clone())
+            .unwrap_or_default(),
         provenance_footer_html = provenance_footer_html,
-        configurations_section = configurations_section,
-        empyrean_version = empyrean_version,
-        version_hyperjet = VERSION_HYPERJET,
-        version_empyrean_core = VERSION_EMPYREAN_CORE,
-        version_c_abi = VERSION_C_ABI,
     );
+
+    // The fit page's sidecar, written beside the page and verified by the page like the dataset
+    // (byte length and FNV-1a-32).
+    if let Some(fp) = &fit_page {
+        if let Some(parent) = output.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create output directory: {e}"))?;
+        }
+        std::fs::write(&fits_path, fp.sidecar.as_bytes())
+            .map_err(|e| format!("Failed to write fits sidecar {}: {e}", fits_path.display()))?;
+    }
 
     // Write the dataset (and fail loudly) BEFORE the HTML, and hand the page a
     // descriptor (name, byte length, row count, FNV-1a-32 hash) so it can verify
@@ -13591,12 +12830,79 @@ loadPredict();
     let html = html.replace("CHANNEL_COLORS_JSON", &channel_colors_json);
     let html = html.replace("ORBIT_COMPARISONS_JSON", &orbit_comparisons_json);
     let html = html.replace("DISAGREEMENT_JSON", &disagreement_json);
-    let html = html.replace("METHOD_RENDER_JS", METHOD_RENDER_JS);
+    let html = html.replace("METHOD_RENDER_JS", &method_render_js(core_gate()));
     let html = html.replace("RADAR_EXCLUDED_JSON", &radar_excluded_json);
     // Last: the summary layer carries tool names and error text, which no
     // placeholder above may rewrite.
     let html = html.replace("<!--SUMMARY_LAYER-->", &summary_layer);
+    // The fit page's style and script, with its inline data, after every placeholder above.
+    let html = match &fit_page {
+        Some(fp) => html.replace("/*FIT_CSS*/", fit_page::FIT_CSS).replace(
+            "<!--FIT_SCRIPT-->",
+            &format!(
+                "<script id=\"fit-page-data\" type=\"application/json\">{}</script>\n<script>\n{}</script>",
+                fp.inline,
+                fit_page::FIT_JS
+            ),
+        ),
+        None => html
+            .replace("/*FIT_CSS*/", "")
+            .replace("<!--FIT_SCRIPT-->", ""),
+    };
+    // The Details tables of the cards: the same numbers as the cards, printed by
+    // the same functions, at the top of each section a card links to.
+    let c = &summary_data.cards;
+    let html = [
+        (
+            "s02",
+            cards::details_table_html(
+                &c.propagation,
+                &cards::no_reference_hover(no_reference, "propagation"),
+            ),
+        ),
+        (
+            "s06",
+            cards::details_table_html(
+                &c.ephemeris,
+                &cards::no_reference_hover(no_reference, "ephemeris"),
+            ),
+        ),
+        (
+            "s08b",
+            cards::od_details_html(&c.orbit_determination, od_arcs, fit_page.is_some()),
+        ),
+        (
+            "s-prop-c",
+            cards::details_table_html(&c.propagation_timing, ""),
+        ),
+        (
+            "s-eph-c",
+            cards::details_table_html(&c.ephemeris_timing, ""),
+        ),
+        (
+            "s-od-c",
+            cards::details_table_html(&c.orbit_determination_timing, ""),
+        ),
+    ]
+    .iter()
+    .fold(html, |h, (id, table)| {
+        h.replace(&format!("<!--LFL:{id}-->"), table)
+    });
+    let html = html.replace(
+        "<!--RUNNER_SECTIONS-->",
+        &runners::sections_html(
+            results,
+            EMPYREAN_VERSION,
+            &empyrean_rows,
+            &not_run_here,
+            // The engine's messages, once, where the Known exceptions chip links.
+            &cards::refused_messages_html(&dropped.engine_refused),
+            &summary::catalog_html(&summary_data.run.catalog),
+        ),
+    );
     let html = html.replace("<!--CITE_BLOCK-->", &cite_block);
+    // Last: no hover of the page carries a tool's own message.
+    let html = fit_page::plain_titles(&html);
 
     std::fs::write(output, html).map_err(|e| format!("Failed to write report: {e}"))
 }
@@ -13714,6 +13020,17 @@ fn predict_path_for(output: &Path) -> std::path::PathBuf {
     output.with_file_name(name)
 }
 
+/// The sidecar of the fit scores' residuals for a report output: the output with its extension
+/// replaced by `.fits.json` (`validation_report.html` -> `validation_report.fits.json`).
+pub fn fits_path_for(output: &Path) -> std::path::PathBuf {
+    let mut name = output
+        .file_stem()
+        .map(|s| s.to_os_string())
+        .unwrap_or_default();
+    name.push(".fits.json");
+    output.with_file_name(name)
+}
+
 /// The dataset path for a report output: the output with its extension replaced
 /// by `.data.json` (`validation_report.html` -> `validation_report.data.json`).
 fn dataset_path_for(output: &Path) -> std::path::PathBuf {
@@ -13777,9 +13094,6 @@ const DATASET_FIELDS_BEYOND_REGISTRY: &[&str] = &[
     "emp_stm",
     "fd_stm",
     "force_model",
-    "ic_a1",
-    "ic_a2",
-    "ic_a3",
     "ic_non_grav_dt",
     "layup_converged",
     "layup_flag",
@@ -13792,14 +13106,9 @@ const DATASET_FIELDS_BEYOND_REGISTRY: &[&str] = &[
     "notes",
     "object",
     "observer",
-    "od_a1",
-    "od_a1_sigma",
-    "od_a2",
-    "od_a2_sigma",
-    "od_a3",
-    "od_a3_sigma",
     "od_chi2",
     "od_converged",
+    "od_iterations",
     "orbit_delivered",
     "orbit_status",
     "population",
@@ -13809,6 +13118,10 @@ const DATASET_FIELDS_BEYOND_REGISTRY: &[&str] = &[
     "resolved_method",
     "test_type",
 ];
+
+/// Keys the sidecar projection computes on the server and adds to a row (they are not row
+/// fields, so they are not in [`dataset_row_fields`]).
+const DATASET_DERIVED_KEYS: &[&str] = &["core_not_delivered_reason"];
 
 /// The row fields the dataset sidecar carries: every field the page reads.
 pub fn dataset_row_fields() -> Vec<&'static str> {
@@ -13823,7 +13136,13 @@ pub fn dataset_row_fields() -> Vec<&'static str> {
 /// holding only the keys of [`dataset_row_fields`]. A key a row does not carry is
 /// absent (the schema skips unset fields), and the page reads absent and null the
 /// same way, so nothing it distinguishes is lost.
-fn project_dataset_json(results: &[ValidationResult]) -> Result<String, String> {
+///
+/// A derived key rides with the row: `core_not_delivered_reason` ([`core_not_delivered_reason`]),
+/// present only on a core row the engine refused.
+fn project_dataset_json(
+    results: &[ValidationResult],
+    core_records_verdict: bool,
+) -> Result<String, String> {
     let keep: HashSet<&str> = dataset_row_fields().into_iter().collect();
     let mut out = String::new();
     out.push('[');
@@ -13849,6 +13168,13 @@ fn project_dataset_json(results: &[ValidationResult]) -> Result<String, String> 
                 other => (k, other),
             })
             .collect();
+        let mut kept = kept;
+        if let Some(why) = core_not_delivered_reason(r, core_records_verdict) {
+            kept.insert(
+                DATASET_DERIVED_KEYS[0].to_string(),
+                serde_json::Value::String(shorten_runner_path(&why).into_owned()),
+            );
+        }
         out.push_str(&serde_json::to_string(&kept).map_err(|e| format!("serialize row {i}: {e}"))?);
     }
     out.push(']');
@@ -13889,6 +13215,55 @@ fn ymd_from_unix_days(unix_days: i64) -> (i32, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A GRSS arc with no start (or no input) is not attempted; a crash, a timeout, an exception
+    /// and a non-convergence are fits that ran and ended without a result, each with its reason.
+    /// An error with no kind is attempted and says its own words, never "did not converge".
+    /// Mutation: map every error to `NotConverged` and the `no_start` case fails.
+    #[test]
+    fn a_grss_no_start_is_not_attempted_and_the_other_failures_are_not_converged() {
+        let cell = |kind: Option<&str>, error: &str| {
+            let mut r = ValidationResult::empty();
+            r.grss_error = Some(error.to_string());
+            r.grss_error_kind = kind.map(str::to_string);
+            grss_convergence_cell(&r)
+        };
+        match cell(Some("no_start"), "no start: no measured IOD scale") {
+            ConvergenceCell::NotAttempted { reason } => {
+                assert!(reason.contains("no measured IOD scale"), "{reason}")
+            }
+            _ => panic!("unexpected cell"),
+        }
+        assert!(matches!(
+            cell(Some("no_input"), "the tool-inputs sidecar carries no start"),
+            ConvergenceCell::NotAttempted { .. }
+        ));
+        for (kind, error) in [
+            (
+                "crashed",
+                "GRSS crashed: the fit process died on SIGSEGV, so no fit was produced",
+            ),
+            ("timeout", "GRSS timed out: the fit process ran past 600 s"),
+            ("exception", "LinAlgError: singular matrix"),
+            (
+                "not_converged",
+                "GRSS LSQ did not converge in 10 iteration(s)",
+            ),
+        ] {
+            match cell(Some(kind), error) {
+                ConvergenceCell::NotConverged { reason: Some(r) } => {
+                    assert!(!r.is_empty(), "{kind}")
+                }
+                _ => panic!("{kind}: unexpected cell"),
+            }
+        }
+        match cell(None, "RuntimeError: degenerate matrix") {
+            ConvergenceCell::NotConverged { reason: Some(r) } => {
+                assert_eq!(r, "RuntimeError: degenerate matrix")
+            }
+            _ => panic!("unexpected cell"),
+        }
+    }
     use crate::schema::ValidationResult;
 
     fn synthetic_rust_prop_row(object: &str, dt_days: f64) -> ValidationResult {
@@ -14128,6 +13503,163 @@ mod tests {
         assert!(html.contains("Plotly"), "missing chart library");
     }
 
+    /// Review E3, E7 and E1: the rows empyrean's engine refused are named on the page as empyrean's
+    /// own failures and carried into the summary; the records no row took and the rows the harness
+    /// refused are listed; a superseding page shows the owner's errata, escaped, without needing a
+    /// click.
+    #[test]
+    fn refused_rows_unmatched_records_and_errata_are_on_the_page() {
+        let rows = vec![
+            synthetic_rust_prop_row("Apophis", 0.0),
+            synthetic_rust_prop_row("Apophis", 30.0),
+        ];
+        let refused = vec![crate::schema::RefusedRow {
+            object: "Apophis".into(),
+            test_type: "propagation".into(),
+            propagation_uncertainty: "none".into(),
+            dt_days: 365.0,
+            observer: None,
+            force_model: "standard".into(),
+            reason: "empyrean FAIL (step size underflow)".into(),
+        }];
+        let mut kete = crate::comparators::ComparatorOutcome::merged("kete", 3);
+        kete.unmatched = vec!["propagation Eros dt=365 kete_time_ms".into()];
+        kete.refused = vec!["kete 2008 TC3 native epoch <off> the reference".into()];
+        let dir = tempfile::tempdir().unwrap();
+        let (html, sum) = (dir.path().join("a.html"), dir.path().join("a.json"));
+        generate_report_corrected(
+            &rows,
+            &[],
+            &html,
+            Some(&sum),
+            None,
+            &[],
+            &[kete],
+            None,
+            Some("2026-12-17"),
+            Some("Bennu's row was wrong.\n<script>x</script>"),
+            &crate::schema::DroppedRows {
+                engine_refused: refused,
+                ..Default::default()
+            },
+            &[],
+            None,
+        )
+        .unwrap();
+        let page = std::fs::read_to_string(&html).unwrap();
+        // Named once in Known exceptions; the Details line it links to names the object, the
+        // engine's message verbatim on the name's hover. The cards carry none of it.
+        assert!(
+            page.contains(">Apophis</td><td class=\"r1c\"><span title=\"empyrean FAIL (step size underflow)\">1</span>"),
+            "the page names the refused object, the engine's message on its count's hover"
+        );
+        assert!(page.contains("Apophis: 1 propagation row"));
+        assert!(page.contains("id=\"refused-messages\""));
+        assert!(!page.contains("refused by empyrean&#39;s engine"));
+        assert!(!page.contains("counted against empyrean"));
+        assert!(page.contains("Runner records no row took (1)"));
+        assert!(page.contains("propagation Eros dt=365 kete_time_ms"));
+        assert!(page.contains("Rows the harness refused (1)"));
+        assert!(page.contains("Corrected 2026-12-17"));
+        assert!(
+            page.contains("Bennu&#39;s row was wrong.") || page.contains("Bennu's row was wrong.")
+        );
+        assert!(
+            !page.contains("<script>x</script>"),
+            "the errata is escaped"
+        );
+        // Shown in the page's own markup (not only in the embedded data), outside any disclosure.
+        assert!(
+            page.contains("<div class=\"vr-errata\"><b>Errata</b><p>Bennu"),
+            "the errata is on the page itself"
+        );
+        let sj: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sum).unwrap()).unwrap();
+        assert_eq!(sj["n_engine_refused"], 1);
+        assert_eq!(
+            sj["engine_refused_rows"][0]["reason"],
+            "empyrean FAIL (step size underflow)"
+        );
+        assert_eq!(
+            sj["comparators"][0]["unmatched"][0],
+            "propagation Eros dt=365 kete_time_ms"
+        );
+        // Nothing given, nothing said.
+        let plain = dir.path().join("b.html");
+        generate_report(&rows, &[], &plain, None, None, &[], &[], None).unwrap();
+        let plain = std::fs::read_to_string(&plain).unwrap();
+        assert!(!plain.contains("refused by empyrean") && !plain.contains("Errata"));
+    }
+
+    /// Rows with no JPL reference are named on the page and counted in the summary `ci-check`
+    /// reads; with none given, neither carries a word of them.
+    #[test]
+    fn rows_with_no_jpl_reference_are_named_on_the_page_and_in_the_summary() {
+        let rows = vec![
+            synthetic_rust_prop_row("Apophis", 0.0),
+            synthetic_rust_prop_row("Apophis", 30.0),
+        ];
+        let named: Vec<crate::schema::NoReferenceRow> = [-5475.0, -3650.0]
+            .into_iter()
+            .map(|dt| crate::schema::NoReferenceRow {
+                object: "Apophis".into(),
+                test_type: "propagation".into(),
+                dt_days: dt,
+                observer: None,
+                reason: crate::schema::no_jpl_reference(
+                    "Apophis",
+                    "2014-DEC-31 23:59:07.1839",
+                    "TDB",
+                ),
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let (html_a, sum_a) = (dir.path().join("a.html"), dir.path().join("a.json"));
+        let (html_b, sum_b) = (dir.path().join("b.html"), dir.path().join("b.json"));
+        generate_report_corrected(
+            &rows,
+            &[],
+            &html_a,
+            Some(&sum_a),
+            None,
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            &crate::schema::DroppedRows {
+                no_reference: named,
+                ..Default::default()
+            },
+            &[],
+            None,
+        )
+        .unwrap();
+        generate_report(&rows, &[], &html_b, Some(&sum_b), None, &[], &[], None).unwrap();
+        let line = "Apophis: 2 rows have no JPL reference (before 2014-12-31), run by no tool";
+        let a = std::fs::read_to_string(&html_a).unwrap();
+        assert!(a.contains(line), "the page names the rows");
+        assert!(!a.contains("counted against no tool"), "no card footnote");
+        assert!(
+            !std::fs::read_to_string(&html_b)
+                .unwrap()
+                .contains("no JPL reference")
+        );
+        let sa: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sum_a).unwrap()).unwrap();
+        assert_eq!(sa["n_no_reference"], 2);
+        assert_eq!(sa["no_reference_rows"][1]["dt_days"], -3650.0);
+        assert!(
+            sa["no_reference_rows"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .ends_with("before 2014-12-31 23:59:07 TDB")
+        );
+        let sb: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sum_b).unwrap()).unwrap();
+        assert_eq!(sb["n_no_reference"], 0);
+    }
+
     #[test]
     fn generate_report_writes_summary_when_path_given() {
         let rows = vec![synthetic_rust_prop_row("Apophis", 0.0)];
@@ -14284,8 +13816,7 @@ mod tests {
     /// 2026-10-17): the page names derivative orders as "state only / first
     /// order / second order", never "Jet1", "Jet2", "6×6", "9×9", "STM" or
     /// "hyperdual" as a label. Crate and type names may remain only in the
-    /// Configurations appendix (s01/s01b/s05c/s13), where a tool's version is
-    /// stated; `<script>` / `<style>` are not reader-facing prose.
+    /// runner sections (`run-<id>`), where a tool's configuration is stated; `<script>` / `<style>` are not reader-facing prose.
     #[test]
     fn vocabulary_no_banned_derivative_tokens_outside_appendix() {
         fn strip_tag(src: &str, tag: &str) -> String {
@@ -14306,9 +13837,9 @@ mod tests {
             out
         }
         // The enclosing section id of a byte offset (last section-start before
-        // it), robust to the covariance block nesting s05c / s13 under s12.
+        // it), robust to the covariance block nesting a later section under s12.
         fn section_of(html: &str, pos: usize) -> &str {
-            const MARK: &str = "<div class=\"section\"";
+            const MARK: &str = "<div class=\"section";
             let mut cur = "(pre)";
             let mut i = 0;
             while let Some(rel) = html[i..].find(MARK) {
@@ -14326,7 +13857,6 @@ mod tests {
             }
             cur
         }
-        const APPENDIX: [&str; 4] = ["s01", "s01b", "s05c", "s13"];
         const BANNED: [&str; 11] = [
             "Jet1",
             "Jet2",
@@ -14346,7 +13876,7 @@ mod tests {
                 while let Some(rel) = html[i..].find(tok) {
                     let pos = i + rel;
                     let sid = section_of(html, pos);
-                    if !APPENDIX.contains(&sid) {
+                    if !sid.starts_with("run-") {
                         let a = pos.saturating_sub(40);
                         let b = (pos + tok.len() + 20).min(html.len());
                         let ctx = html.get(a..b).unwrap_or(tok).to_string();
@@ -14365,8 +13895,8 @@ mod tests {
             "the scanner must catch a planted banned token outside the appendix"
         );
         assert!(
-            scan("<div class=\"section\" id=\"s05c\"><div>Jet1</div></div>").is_none(),
-            "a banned token inside the Configurations appendix must be exempt"
+            scan("<div class=\"section runner\" id=\"run-grss\"><div>STM</div></div>").is_none(),
+            "a banned token inside a runner section must be exempt"
         );
         // Render the exact sites that leaked: the 4.2 configuration-arm and
         // calibration tables (need the predict aggregate) and every 2.2
@@ -14496,7 +14026,10 @@ mod tests {
         // Pass-20 diet: each matrix's reading guidance now rides a hoverable
         // table header-row title (<thead><tr title="...">) instead of a
         // 0-height grid-summary div, so the guidance stays reachable.
-        let header_hovers = html.matches("<thead><tr title=\"").count();
+        let header_hovers = html.matches("<thead><tr title=\"").count()
+            + html
+                .matches("<thead><tr><th class=\"gobj\" title=\"")
+                .count();
         assert!(
             header_hovers >= 3,
             "expected table header-row hovers carrying the moved reading \
@@ -14524,8 +14057,7 @@ mod tests {
 
     #[test]
     fn text_diet_references_and_dt_caveat_collapsed() {
-        // One ASSIST arm so the Configurations appendix renders its subsection
-        // (whose Method fold now carries the ΔT caveat); plus a plain row.
+        // One ASSIST arm so its section renders (with the ΔT caveat); plus a plain row.
         let mut rows = vec![
             synthetic_rust_prop_row("Apophis", 0.0),
             synthetic_rust_prop_row("Bennu", 0.0),
@@ -14557,16 +14089,16 @@ mod tests {
             "no citation may sit outside the collapsed references disclosure"
         );
 
-        // S5a: the ΔT caveat is now one clause of the ASSIST subsection's single
-        // collapsed Method fold (the per-configuration agreement panels are
-        // gone); it must sit inside a disclosure body, never free-standing.
-        let caveat = "ASSIST models no Marsden &Delta;T term";
-        let c = html
-            .find(caveat)
-            .expect("the ΔT caveat must be present in the ASSIST Method fold");
+        // What ASSIST cannot hold is a caveat of its section, once.
+        let caveat = "<li>Holds no DT, AMRAT or RHO term.</li>";
+        let at = html.find("id=\"run-assist\"").expect("ASSIST's section");
         assert!(
-            html[..c].rfind("disc-body").is_some_and(|d| c - d < 200),
-            "the ΔT caveat text must be inside a disclosure body"
+            html[at..].contains(caveat),
+            "the caveat is in ASSIST's section"
+        );
+        assert!(
+            !html[..at].contains("DT, AMRAT or"),
+            "and nowhere before it"
         );
         // Able to fail: the pre-S5a free-standing "ΔT exclusion" panel is gone.
         assert!(
@@ -14815,6 +14347,44 @@ mod tests {
         assert_eq!(py_r.n_unreferenced, 0);
     }
 
+    /// A flagged core fit counts toward `n_converged` and is counted in `n_flagged`; a refused
+    /// method (no position) counts in neither. The summary JSON carries both. Mutation: drop the
+    /// `by_tt_flagged` increment and `n_flagged` reads 0.
+    #[test]
+    fn a_flagged_core_fit_counts_as_converged_and_is_counted_as_flagged() {
+        assert!(core_gate(), "the build's runner ref is a listed one");
+        let od = |object: &str, converged: bool, position: bool| {
+            let mut r = conv_od_row(object, "core", "orbit_determination");
+            r.od_converged = Some(converged);
+            r.emp_pos_au = position.then_some([1.0, 0.0, 0.0]);
+            r
+        };
+        let results = vec![
+            od("A", true, true),
+            od("B", false, true),
+            od("C", false, false),
+        ];
+        let rollups = rollup_channels(&results);
+        let tt = &rollup_for(&rollups, "core").by_test_type["orbit_determination"];
+        assert_eq!((tt.n_rows, tt.n_converged, tt.n_flagged), (3, 2, 1));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("summary.json");
+        write_summary(&rollups, &results, &[], &Default::default(), &path).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let core = v["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["channel"] == "core")
+            .unwrap();
+        assert_eq!(core["by_test_type"]["orbit_determination"]["n_flagged"], 1);
+        assert_eq!(
+            core["by_test_type"]["orbit_determination"]["n_converged"],
+            2
+        );
+    }
+
     // (e5) The summary JSON carries the count, the named rows, and for the axis
     // a floor exception covers (rust radar) the fits with their engine stamp.
     #[test]
@@ -14828,7 +14398,7 @@ mod tests {
         let rollups = rollup_channels(&results);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("summary.json");
-        write_summary(&rollups, &results, &[], &path).unwrap();
+        write_summary(&rollups, &results, &[], &Default::default(), &path).unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["n_reference_declined"], 1);
@@ -14984,7 +14554,7 @@ mod tests {
         let tmp =
             std::env::temp_dir().join(format!("cov-source-summary-{}.json", std::process::id()));
         let rollups = rollup_channels(&[mk("core", "sbdb:220"), mk("python", "none")]);
-        write_summary(&rollups, &[], &[], &tmp).unwrap();
+        write_summary(&rollups, &[], &[], &Default::default(), &tmp).unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&tmp).unwrap()).unwrap();
         let _ = std::fs::remove_file(&tmp);
@@ -15194,7 +14764,7 @@ mod tests {
         let html = std::fs::read_to_string(&out).unwrap();
 
         // (1) the sibling dataset holds the verbatim serialization.
-        let expected = project_dataset_json(&rows).unwrap();
+        let expected = project_dataset_json(&rows, core_gate()).unwrap();
         let data_path = dir.path().join("report.data.json");
         let data_bytes = std::fs::read(&data_path).unwrap();
         assert_eq!(
@@ -15246,13 +14816,10 @@ mod tests {
         // uncertainty-cost duplicate) were deleted outright in the cut-list
         // pass, so they are no longer expected.
         for anchor in [
-            "id=\"s01\"",
-            "id=\"s01b\"",
+            "id=\"run-empyrean\"",
             "id=\"s02\"",
-            "id=\"s05\"",
             "id=\"s06\"",
             "id=\"s08b\"",
-            "id=\"s09b\"",
             "id=\"s10\"",
             "id=\"s12\"",
             "id=\"s13\"",
@@ -15272,7 +14839,7 @@ mod tests {
             assert!(!html.contains(gone), "cut section still present: {gone}");
         }
         assert!(
-            html.contains("<summary class=\"more-sum\">outliers</summary>")
+            html.contains("<summary class=\"more-sum\">outliers <span")
                 && html.contains("<tbody id=\"eph-outliers\">"),
             "the outliers table must fold into §1.2A, not vanish with s07"
         );
@@ -15853,31 +15420,26 @@ mod tests {
         // radar) feeds the statistics: σ_eq 1.50, n 1/1, ≤3σ 1. The VISIBLE count
         // is objects (radar_counts.len(), matching §4.1) in the numbers-only idiom.
         assert!(
-            summary.contains("σ_eq 1.50 · n 1/1 · ≤3σ 1 · 3 radar excluded"),
-            "visible summary must state the excluded OBJECT count (3): {summary}"
+            summary.ends_with(" fit · σ_eq 1.50"),
+            "the line is the count and the median: {summary}"
         );
-        // S4 text-to-marks: the summary line keeps numbers only; its words-naming-
-        // the-numbers hover is removed. The radar-exclusion rationale rides §1.3A's
-        // Method fold now, not this hover — fails on the old structure, which
-        // carried "3 objects … 4 records, both epoch sources" in the title.
+        // The hover states the sample and the withheld objects: three OBJECTS, not four records.
         assert!(
-            !open_tag.contains("title="),
-            "the summary line carries no hover title (numbers only): {open_tag:?}"
+            open_tag.contains("· n 1/1 · 99.73% bound 1"),
+            "{open_tag:?}"
         );
-        // Lock the divergence: had the visible count regressed to the record tally
-        // it would read "4 radar excluded" — objects and records differ here
-        // precisely so that regression cannot hide.
-        assert!(
-            !summary.contains("4 radar excluded"),
-            "visible count must come from radar_counts.len(), not the record tally: {summary}"
-        );
+        let withheld = open_tag
+            .split("σ_eq withheld, JPL used radar: ")
+            .nth(1)
+            .expect("the hover names the withheld objects");
+        assert_eq!(withheld.matches(" delay, ").count(), 3, "{withheld}");
         // A group row's median states its own sample size, which is the
         // non-radar objects only: Ceres alone, never a radar object beside it.
         assert!(
-            html.contains("σ_eq 1.50 · n 1"),
+            html.contains("median σ_eq over 1 object(s)"),
             "group median must state n over non-radar objects"
         );
-        for wrong in ["· n 2", "· n 3", "· n 4"] {
+        for wrong in ["over 2 object", "over 3 object", "over 4 object"] {
             assert!(
                 !html.contains(wrong),
                 "a radar object entered a group median: {wrong}"
@@ -16259,12 +15821,11 @@ mod tests {
                         "cost panel {ts}/{rs} must not draw a two-tool table"
                     );
                     let has_heatmap = panel.contains("class=\"agrid ahgrid\"");
-                    // A JPL member alongside a timed member rides its own hatched
-                    // "not timed" line, its reason on hover.
+                    // The reference is never timed: beside a timed tool nothing is said of it.
                     if (ts == "jpl" || rs == "jpl") && has_heatmap {
                         assert!(
-                            panel.contains("JPL: reference solution, not timed"),
-                            "cost panel {ts}/{rs} missing the hatched JPL reason"
+                            !panel.contains("not timed</div>"),
+                            "cost panel {ts}/{rs} says JPL is not timed"
                         );
                     }
                     // A pair with no timed member collapses to one hatched line.
@@ -16302,7 +15863,7 @@ mod tests {
             for (k, &dt) in dts.iter().enumerate() {
                 let mut r = synthetic_rust_prop_row(obj, dt);
                 r.population = "NEO".to_string();
-                r.propagation_uncertainty = Some("first_order_detection_on".to_string());
+                r.propagation_uncertainty = Some(EMP_ACCURACY_ARM.to_string());
                 r.emp_time_ms = Some(ts[k]);
                 rows.push(r);
             }
@@ -16333,7 +15894,7 @@ mod tests {
             let row = obj_row(obj);
             for &v in &ts {
                 assert!(
-                    row.contains(&format!("title=\"{}\"", fmt_ms(v))),
+                    row.contains(&format!("title=\"{}\"", cards::Unit::Ms.fmt(v))),
                     "{obj} row must show cell {v} ms: {row}"
                 );
             }
@@ -16342,7 +15903,10 @@ mod tests {
         for (obj, med) in [("A", 2.0), ("B", 5.0), ("C", 8.0)] {
             let row = obj_row(obj);
             assert!(
-                row.contains(&format!("<span class=\"wnum\">{}</span>", fmt_ms(med))),
+                row.contains(&format!(
+                    "<span class=\"wnum\">{}</span>",
+                    cards::Unit::Ms.fmt(med)
+                )),
                 "{obj} MEDIAN must be {med} ms: {row}"
             );
         }
@@ -16355,13 +15919,16 @@ mod tests {
         let poprow = &table[ps..pe];
         for v in [4.0_f64, 5.0, 6.0] {
             assert!(
-                poprow.contains(&format!("title=\"{}\"", fmt_ms(v))),
+                poprow.contains(&format!("title=\"{}\"", cards::Unit::Ms.fmt(v))),
                 "NEO population row must show {v} ms: {poprow}"
             );
         }
         assert!(
-            poprow.contains(&format!("<span class=\"wnum\">{}</span>", fmt_ms(5.0))),
-            "NEO population MEDIAN must be 5.0 ms: {poprow}"
+            poprow.contains(&format!(
+                "<span class=\"wnum\">{}</span>",
+                cards::Unit::Ms.fmt(5.0)
+            )),
+            "NEO population MEDIAN must be 5.00 ms: {poprow}"
         );
     }
 
@@ -16388,13 +15955,13 @@ mod tests {
         );
         // The cell is the median (4 ms) and its hover names the three rows.
         assert!(
-            html.contains("title=\"4.0 ms · median of 3 rows\""),
+            html.contains("title=\"4.00 ms · median of 3 rows\""),
             "the ephemeris cell must be the median of its three observer rows"
         );
     }
 
     #[test]
-    fn cost_pair_with_untimed_reference_is_one_heatmap_and_one_hatched_line() {
+    fn cost_pair_with_the_untimed_reference_is_one_heatmap() {
         // empyrean is timed on propagation; JPL is never timed. The default
         // panel draws exactly one heatmap (empyrean) plus one hatched "not
         // timed" line (JPL, reason on hover) and names no tool outside the pair.
@@ -16419,14 +15986,9 @@ mod tests {
             1,
             "exactly one heatmap in the default panel"
         );
-        assert_eq!(
-            panel.matches("class=\"pair-notcompared\"").count(),
-            1,
-            "exactly one hatched line in the default panel"
-        );
         assert!(
-            panel.contains("JPL: reference solution, not timed"),
-            "the JPL hatched line carries its reason on hover"
+            !panel.contains("pair-notcompared"),
+            "the reference is never timed, so nothing is said of it"
         );
         for tok in ["ASSIST", "find_orb", "kete", "jorbit"] {
             assert!(!panel.contains(tok), "the default panel leaks {tok}");
@@ -16489,8 +16051,8 @@ mod tests {
             "the appendix follows Part 4, not precedes Part 1"
         );
         assert!(
-            at("appendix") < at("s01") && at("s01") < at("s01b") && at("s01b") < at("s13"),
-            "run summary (A.1) opens the appendix, then external tools and provenance"
+            at("appendix") < at("run-empyrean") && at("run-empyrean") < at("s13"),
+            "empyrean's section opens the runners, and the references close the page"
         );
     }
 
@@ -16511,7 +16073,6 @@ mod tests {
             HATCH_NOT_IN_RUN,
             HATCH_NOT_TIMED,
             HATCH_NOT_COMPARED,
-            HATCH_NO_RECORD,
             HATCH_NOT_ATTEMPTED,
         ];
         let mut hatched = 0;
@@ -16532,32 +16093,10 @@ mod tests {
             hatched >= 4,
             "expected the untimed and absent-tool grid hatches, found {hatched}"
         );
-        // The by-object-and-fitter matrix (2.3 A) states a fit's state with a
-        // glyph, never as a word, and every glyph carries its reason.
+        // A fit's state is a glyph or a number, never a word.
         for words in [">fit<", ">conv<", ">n/d<"] {
             assert!(!part2.contains(words), "state written as a word: {words}");
         }
-        let fitter = &part2[part2
-            .find("By object and fitter")
-            .expect("2.3 by object and fitter table")..];
-        let mut glyphs = 0;
-        for cell in fitter.split("<td class=\"r1c\"").skip(1) {
-            let (open, rest) = cell.split_once('>').expect("open tag");
-            let text = &rest[..rest.find("</td>").expect("cell end")];
-            // S8 item 1: a fit with no closeness number reads as the one null token
-            // (—); a failed fit keeps ✕. Both still carry their reason on hover.
-            if ["—", "✕"].contains(&text) {
-                assert!(
-                    open.contains("title=\""),
-                    "state glyph {text} without a reason"
-                );
-                glyphs += 1;
-            }
-        }
-        assert!(
-            glyphs >= 1,
-            "expected state glyphs in the fitter matrix, found {glyphs}"
-        );
     }
 
     #[test]
@@ -16630,9 +16169,11 @@ mod tests {
         vals.insert(("2020 CD3".to_string(), 0), 0.5);
         let model_gap: BTreeSet<&str> = BTreeSet::new();
         let impactors: BTreeSet<&str> = ["2020 CD3"].into_iter().collect();
+        let no_reference = HashMap::new();
         let marks = GridMarks {
             model_gap: &model_gap,
             impactors: &impactors,
+            no_reference: &no_reference,
         };
         for (id, axis) in [("h1-prop", GridAxis::PropKm), ("h2-eph", GridAxis::EphMas)] {
             let tool = GridTool {
@@ -16793,7 +16334,7 @@ mod tests {
             "no core-fallback chip when rust carries the wall-clock"
         );
         assert!(
-            html2.contains("5.0 ms"),
+            html2.contains("5.00 ms"),
             "the rust ephemeris wall-clock must render"
         );
     }
@@ -16840,24 +16381,24 @@ mod tests {
         let html = build_timing_grid(&rows, "tg", "", "propagation", &cols, true, "");
 
         let a = timing_row_slice(&html, "A");
-        assert!(a.contains("4.0 ms"), "A median should be 4.0 ms: {a}");
+        assert!(a.contains("4.00 ms"), "A median should be 4.00 ms: {a}");
         assert!(
-            !a.contains("2.0 ms") && !a.contains("6.0 ms"),
+            !a.contains("2.00 ms") && !a.contains("6.00 ms"),
             "A cell must be the median, not the min/max: {a}"
         );
         let b = timing_row_slice(&html, "B");
-        assert!(b.contains("10.0 ms"), "B median should be 10.0 ms: {b}");
+        assert!(b.contains("15.0 ms"), "B median should be 15.0 ms: {b}");
         assert!(
-            !b.contains("20.0 ms"),
-            "B cell must be the median, not the max: {b}"
+            !b.contains("10.0 ms") && !b.contains("20.0 ms"),
+            "B cell must be the median, not the min/max: {b}"
         );
         let block = timing_block_slice(&html, "NEO");
         assert!(
-            block.contains("6.0 ms"),
-            "NEO per-population median should be 6.0 ms: {block}"
+            block.contains("6.00 ms"),
+            "NEO per-population median should be 6.00 ms: {block}"
         );
         assert!(
-            !block.contains("2.0 ms") && !block.contains("20.0 ms"),
+            !block.contains("2.00 ms") && !block.contains("20.0 ms"),
             "the per-population median must not be the min/max: {block}"
         );
     }
@@ -16894,7 +16435,7 @@ mod tests {
         );
         assert!(
             html.contains(
-                "grid-scroll grid-sticky\"><table class=\"agrid fidgrid\" data-grid=\"fidelity\" id=\"g1-prop-time\""
+                "grid-scroll grid-sticky\"><table class=\"agrid r3grid\" id=\"g1-prop-time\""
             ),
             "per-object timing grid wrapper must carry the sticky marker"
         );
@@ -16907,52 +16448,63 @@ mod tests {
         // Rule side: the ≥1360px overflow-drop rule must target the marker, or the
         // wrappers pin nothing.
         assert!(
-            html.contains(".grid-sticky { overflow: visible; }"),
+            html.contains(".grid-sticky { overflow: visible; --sticky-offset: inherit; }"),
             "the min-width:1360px overflow-drop rule must include .grid-sticky"
         );
+        // A wrapper that scrolls sideways is what its table's header sticks to, so the page's
+        // offset is 0 inside it. Mutation: drop the property and, with the Compare bar pinned,
+        // every short table's header covers its third row.
+        for wrapper in [".grid-scroll {", ".heatmap-container {"] {
+            let at = html.find(wrapper).unwrap_or_else(|| panic!("{wrapper}"));
+            let rule = &html[at..at + html[at..].find('}').unwrap()];
+            assert!(
+                rule.contains("overflow-x: auto") && rule.contains("--sticky-offset: 0px"),
+                "{rule}"
+            );
+        }
+    }
+
+    /// Mutation target: rounding the rank down printed the smaller of two fits as both the
+    /// median and the p90.
+    #[test]
+    fn a_percentile_lies_between_its_two_nearest_values() {
+        assert_eq!(percentile(&mut [483.0, 12.0], 0.5), 247.5);
+        assert!((percentile(&mut [483.0, 12.0], 0.9) - 435.9).abs() < 1e-9);
+        assert_eq!(percentile(&mut [3.0, 1.0, 2.0], 0.5), 2.0);
+        assert_eq!(percentile(&mut [7.0], 0.9), 7.0);
+        assert!(percentile(&mut [], 0.5).is_nan());
+        assert_eq!(grid_median(vec![1.0, f64::NAN, 2.0]), Some(1.5));
+        assert_eq!(grid_median(vec![]), None);
     }
 
     #[test]
     fn part2_timing_t1_percentiles_are_correct() {
-        // Only kete propagation timing is populated: 1..=10 ms.
+        // Only empyrean's detection-off arm is populated: 1..=10 ms.
         let mut rows = Vec::new();
         for i in 1..=10 {
             let mut r = synthetic_core_prop_row("A", "NEO", i as f64);
-            r.kete_time_ms = Some(i as f64);
-            r.emp_time_ms = None;
-            r.assist_vs_horizons_km = None;
-            r.findorb_vs_horizons_km = None;
+            r.channel = "rust".into();
+            r.propagation_uncertainty = Some(cards::EMP_TIMING_ARM.to_string());
+            r.emp_time_ms = Some(i as f64);
             rows.push(r);
         }
         let html = build_part2_timing_t1(&rows);
-        // p5 = 1.0, p50 = 5.0, p95 = 9.0, n = 10 (report percentile convention).
-        assert!(
-            html.contains("title=\"1.0 ms\""),
-            "kete p5 should be 1.0 ms"
-        );
-        assert!(
-            html.contains("title=\"5.0 ms\""),
-            "kete p50 should be 5.0 ms"
-        );
-        assert!(
-            html.contains("title=\"9.0 ms\""),
-            "kete p95 should be 9.0 ms"
-        );
+        // p5 = 1.45, p50 = 5.5, p90 = 9.1, n = 10 (linear between order statistics).
+        assert!(html.contains("title=\"1.45 ms\""), "p5 should be 1.45 ms");
+        assert!(html.contains("title=\"5.50 ms\""), "p50 should be 5.50 ms");
+        assert!(html.contains("title=\"9.10 ms\""), "p90 should be 9.10 ms");
         assert!(
             !html.contains("title=\"10.0 ms\""),
-            "p95 must be the percentile, not the maximum"
+            "p90 must be the percentile, not the maximum"
         );
-        assert!(html.contains(">10</td>"), "kete n should be 10");
+        assert!(html.contains(">10</td>"), "n should be 10");
     }
 
-    /// Part-2 OD timing reads one resolved channel (rust preferred), never a
-    /// silent rust+core pool, and T1's OD median agrees with the G3 per-object
-    /// median. The fixture carries rust OD rows (10/20/30 ms) and core OD rows
-    /// (400 ms): the rust-only p50 is 20 ms, while a pool would surface 400 ms.
+    /// Part 2's OD timing is the card's: the rust channel's own fit, never a silent rust+core
+    /// pool. The fixture carries rust OD rows (10/20/30 ms) and core OD rows (400 ms): rust alone
+    /// is 20 ms, while a pool would surface 400 ms.
     #[test]
     fn od_timing_uses_one_channel_and_never_pools_rust_and_core() {
-        // A rust propagation row makes the object canonical for the per-object
-        // grids (their object list is the rust propagation set).
         let mut rows = vec![synthetic_rust_prop_row("Apophis", 0.0)];
         for v in [10.0, 20.0, 30.0] {
             let mut r = synthetic_core_od_row("Apophis");
@@ -16965,60 +16517,13 @@ mod tests {
             r.emp_time_ms = Some(400.0);
             rows.push(r);
         }
-        // rust carries OD timing, so the resolved channel is rust (no fallback).
         assert_eq!(emp_od_channel(&rows), ("rust", false));
-
-        // T1: the empyrean row under the OD boundary group shows the rust-only
-        // p50 (20 ms), never the pooled p50 (which would be 400 ms).
-        let t1 = build_part2_timing_t1(&rows);
-        let od_at = t1
-            .find("orbit determination · per fit")
-            .expect("T1 OD boundary group");
-        let t1_od_row = timing_row_slice(&t1[od_at..], "empyrean");
-        assert!(
-            t1_od_row.contains("20.0 ms"),
-            "T1 OD empyrean p50 must be the rust-only 20.0 ms: {t1_od_row}"
-        );
-        assert!(
-            !t1_od_row.contains("400.0 ms"),
-            "T1 OD empyrean must not pool the core channel (400.0 ms): {t1_od_row}"
-        );
-
-        // G3: the per-object empyrean cell shows the same rust-only median, so
-        // T1 and G3 agree instead of disagreeing across a silent pool.
-        let grids = build_timing_grid_axis(
-            &rows,
-            "orbit_determination",
-            emp_eph_channel(&rows),
-            emp_od_channel(&rows),
-        );
-        let g3_at = grids.find("id=\"g3-od-time\"").expect("G3 OD grid");
-        let g3_row = timing_row_slice(&grids[g3_at..], "Apophis");
-        assert!(
-            g3_row.contains("20.0 ms"),
-            "G3 OD empyrean median must be the rust-only 20.0 ms: {g3_row}"
-        );
-        assert!(
-            !g3_row.contains("400.0 ms"),
-            "G3 OD empyrean must not pool the core channel (400.0 ms): {g3_row}"
-        );
-
-        // A core-only OD run falls back to core and labels it (never silent).
-        let core_only: Vec<_> = (0..3)
-            .map(|_| {
-                let mut r = synthetic_core_od_row("Apophis");
-                r.emp_time_ms = Some(50.0);
-                r
-            })
-            .collect();
-        assert_eq!(emp_od_channel(&core_only), ("core", true));
-        let t1c = build_part2_timing_t1(&core_only);
-        let odc_at = t1c
-            .find("orbit determination · per fit")
-            .expect("T1 OD boundary group (core-only)");
-        assert!(
-            t1c[odc_at..].contains("core channel"),
-            "a core-only OD run must label the core-channel fall-back in T1"
+        let pops = [("Apophis".to_string(), "NEA".to_string())].into();
+        let card = cards::od_timing_card(&rows, &pops);
+        assert_eq!(card.empyrean.stat.as_ref().unwrap().median, 20.0);
+        assert_eq!(
+            card.empyrean.values,
+            vec![(("Apophis".to_string(), 0), 20.0)]
         );
     }
 
@@ -17144,15 +16649,14 @@ mod tests {
 
     #[test]
     fn internals_sections_relocated_after_part_one_in_rail_order() {
-        let html = render_rows(&pair_test_rows());
+        let html = render_rows(&with_partials(pair_test_rows()));
         let at = |needle: &str| {
             html.find(needle)
                 .unwrap_or_else(|| panic!("missing {needle}"))
         };
         // Anchors preserved (a downstream test and deep-links depend on them).
         let s05 = at("id=\"s05\"");
-        let s05c = at("id=\"s05c\"");
-        let s09b = at("id=\"s09b\"");
+        let runners = at("id=\"run-empyrean\"");
         let s10 = at("id=\"s10\"");
         // S5 item 1: the Part 1 head is the sticky Compare bar (#part1-bar);
         // there is no separate #part1 element any more.
@@ -17160,7 +16664,7 @@ mod tests {
         let part2 = at("id=\"part2\"");
         // The Part 1 block ends at the Part 2 head; all three relocated sections
         // now sit after it, none inside the Part 1 DOM block.
-        for (name, off) in [("s05", s05), ("s05c", s05c), ("s09b", s09b)] {
+        for (name, off) in [("s05", s05), ("runners", runners)] {
             assert!(
                 off > part2,
                 "{name} must be after the Part 1 block (part2 head)"
@@ -17170,13 +16674,9 @@ mod tests {
                 "{name} must not sit inside the Part 1 DOM block"
             );
         }
-        // Rail order in the DOM: 3.1 s10, 3.2 s05, 3.3 s09b, then appendix s05c.
+        // Rail order in the DOM: 3.1 s10, 3.2 s05, then the runners.
         assert!(s10 < s05, "s10 (3.1) must precede s05 (3.2)");
-        assert!(s05 < s09b, "s05 (3.2) must precede s09b (3.3)");
-        assert!(
-            s09b < s05c,
-            "s09b must precede the appendix methodology s05c"
-        );
+        assert!(s05 < runners, "s05 must precede the runner sections");
         // The appendix sections must be flex SIBLINGS of the covariance section
         // s12, never DOM descendants of it. A stray unclosed <div> inside the
         // covariance block nests s05c/s13 under s12 so their CSS `order` is
@@ -17210,8 +16710,8 @@ mod tests {
             "the s12 covariance <div> never closes"
         );
         assert!(
-            !(s12_open < s05c && s05c < s12_close),
-            "s05c must be a sibling of s12, not nested inside the covariance section"
+            !(s12_open < runners && runners < s12_close),
+            "the runner sections must be siblings of s12, not nested inside the covariance section"
         );
         assert!(
             !(s12_open < s13 && s13 < s12_close),
@@ -17376,11 +16876,10 @@ mod tests {
     }
 
     #[test]
-    fn s8_part_one_bar_keeps_selects_on_one_line_and_facts_on_a_second_row() {
-        // S8 item 3: the two Compare selects stay on ONE line with "vs" between
-        // them; the four facts render as a full-width second row of the bar.
-        // Fails on the pre-S8 structure (facts nested inside .ph-head, no
-        // .p1b-topline, a wrapping .p1b-compare, a row .p1b-inner).
+    fn s8_part_one_bar_is_the_title_and_the_selects_on_one_line() {
+        // The two Compare selects stay on ONE line with "vs" between them, beside the title, and
+        // the bar holds nothing else: the epoch, frame and force facts are empyrean's
+        // configuration at the end of the report.
         let html = render_rows(&pair_test_rows());
         let bar_open = html
             .find("<div class=\"part1-bar\" id=\"part1-bar\">")
@@ -17388,19 +16887,9 @@ mod tests {
         let bar = &html[bar_open..html.find("<div class=\"section\" id=\"s02\">").unwrap()];
         // 1. A top line wraps the head and the Compare controls on one row.
         let topline = bar.find("class=\"p1b-topline\"").expect("p1b-topline row");
-        let facts = bar.find("class=\"ph-facts\"").expect("ph-facts row");
         let compare = bar.find("class=\"p1b-compare\"").expect("p1b-compare");
-        // 2. The facts are a SEPARATE row after the top line (not inside .ph-head,
-        //    so they clear the Compare controls entirely).
-        assert!(
-            topline < compare && compare < facts,
-            "the facts render after the top line's Compare controls, as the second row"
-        );
-        let ph_head = bar.find("class=\"ph-head\"").expect("ph-head");
-        assert!(
-            ph_head < facts && facts > compare,
-            "the facts are a sibling second row, not nested inside the head/title line"
-        );
+        assert!(topline < compare);
+        assert!(!bar.contains("ph-facts") && !bar.contains("MJD"), "{bar}");
         // 3. The inner bar is a column; the top line and the Compare controls both
         //    refuse to wrap, so the two selects and "vs" never break onto two lines.
         let css = |sel: &str| {
@@ -17610,26 +17099,8 @@ mod tests {
             !ea.contains("find_orb"),
             "empyrean/assist panel must not name find_orb"
         );
-        // The static Section-1 disclosure body is pair-neutral (names no tool).
-        // S6: the merged 1.1 section runs from s02 to the merged 1.2 section s06;
-        // its first disc-body is the one ▸Method fold (the A/B methods merged).
-        let s02 = html.find("id=\"s02\"").expect("s02");
-        let s06 = html[s02..].find("id=\"s06\"").map(|e| s02 + e).unwrap();
-        let sec = &html[s02..s06];
-        let db = sec.find("class=\"disc-body\">").expect("s02 disclosure");
-        let disc = &sec[db..sec[db..].find("</div>").map(|e| db + e).unwrap()];
-        assert!(
-            disc.contains("between the selected tool and the reference"),
-            "s02 disclosure should be rewritten pair-neutral"
-        );
-        assert!(
-            !disc.contains("ASSIST"),
-            "s02 disclosure must not name ASSIST"
-        );
-        assert!(
-            !disc.contains("find_orb"),
-            "s02 disclosure must not name find_orb"
-        );
+        // The panels carry no prose at all.
+        assert!(!html.contains("disc-body"), "a Method note is back");
     }
 
     #[test]
@@ -17726,18 +17197,8 @@ mod tests {
             );
         }
         assert!(
-            fallback.contains("toolLabel(TOOL1)") && fallback.contains("toolLabel(TOOL2)"),
-            "growth fallback must label the pair through toolLabel, not literals"
-        );
-        // The message noun is a per-axis parameter, assembled at draw time; the
-        // propagation config supplies the propagation-position axis.
-        assert!(
-            fallback.contains("${opts.noun} comparison stored for this pair"),
-            "fallback message must be assembled from the per-axis noun"
-        );
-        assert!(
-            html.contains("noun: 'propagation-position'"),
-            "the propagation growth config must pass the propagation-position noun"
+            fallback.contains("text: 'not compared'"),
+            "the fallback says so in two words, and names no tool"
         );
     }
 
@@ -17842,46 +17303,24 @@ mod tests {
             .map(|e| bar + e)
             .expect("part2 head");
         let window = &html[bar..p2];
-        // Three real merged sections; the hidden legacy overview-footer .section
-        // is not a Part-1 content section.
-        let n = window.matches("<div class=\"section\" id=").count()
-            - window.matches("id=\"overview-footer\"").count();
+        let n = window.matches("<div class=\"section\" id=").count();
         assert_eq!(n, 3, "Part 1 holds exactly three content .section elements");
     }
 
     #[test]
-    fn s6_part_one_head_states_the_four_facts_once() {
-        // S6 item 2: the Part 1 head line states, once, epoch (MJD TDB + UTC),
-        // the frame per metric, the force-model pair, and the observing sites —
-        // read from the rows, in the eyebrow role under the title.
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("report.html");
-        generate_report(&timing_fixture(), &[], &out, None, None, &[], &[], None).unwrap();
-        let html = std::fs::read_to_string(&out).unwrap();
-        let bar = html.find("id=\"part1-bar\"").expect("part1-bar");
-        let p2 = html[bar..].find("id=\"part2\"").map(|e| bar + e).unwrap();
-        let head = &html[bar..p2];
-        let facts = head.find("class=\"ph-facts\"").expect("ph-facts");
-        let facts = &head[facts..];
-        // All four facts are present in the eyebrow role, each in its own chip.
-        for k in ["epoch", "frames", "force", "sites"] {
-            assert!(
-                facts.contains(&format!("data-k=\"{k}\"")),
-                "the head states the {k} fact"
-            );
-        }
-        // The epoch fact carries both MJD TDB and a UTC date, from the rows (the
-        // fixture's 61000.0 IC epoch); the frame-per-metric and the force pair
-        // are stated with their reference.
-        assert!(
-            facts.contains("MJD 61000.0 TDB") && facts.contains(" UTC"),
-            "the epoch fact states MJD TDB and UTC"
-        );
-        assert!(facts.contains("ICRF/J2000"), "a per-metric frame is stated");
-        assert!(
-            facts.contains("DE441"),
-            "the reference force model is stated"
-        );
+    fn the_epoch_sites_frame_and_force_facts_are_in_empyreans_section_once() {
+        let html = render_rows(&timing_fixture());
+        let at = html
+            .find("id=\"run-empyrean\"")
+            .expect("empyrean's section");
+        let section = &html[at..at + html[at..].find("</table>").unwrap()];
+        // The fixture's 61000.0 epoch, with its UTC date on hover; the frame of each axis on hover.
+        assert!(section.contains("UTC\">MJD 61000.0 TDB</td>"), "{section}");
+        assert!(section.contains("<td>observing sites</td>"), "{section}");
+        assert!(section.contains(">ICRF/J2000, TDB</td>"), "{section}");
+        assert!(section.contains("DE441 + SB441-N16"), "{section}");
+        let part1 = html.find("id=\"part1-bar\"").unwrap();
+        assert!(!html[part1..at].contains("MJD 61000.0 TDB"));
     }
 
     #[test]
@@ -17928,49 +17367,27 @@ mod tests {
     }
 
     #[test]
-    fn s6_one_method_fold_per_merged_part_one_section() {
-        // S6 item 1: one ▸Method fold per section (the A/B methods merged); 1.2
-        // also keeps the ▸outliers itemised runaway list.
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("report.html");
-        generate_report(&timing_fixture(), &[], &out, None, None, &[], &[], None).unwrap();
-        let html = std::fs::read_to_string(&out).unwrap();
-        let count_methods = |a: &str, b: &str| -> usize {
-            let lo = html.find(a).unwrap();
-            let hi = html[lo..].find(b).map(|e| lo + e).unwrap();
-            html[lo..hi].matches("<summary>Method</summary>").count()
-        };
-        assert_eq!(
-            count_methods("id=\"s02\"", "id=\"s06\""),
-            1,
-            "1.1 has one Method"
-        );
-        assert_eq!(
-            count_methods("id=\"s06\"", "id=\"s08b\""),
-            1,
-            "1.2 has one Method"
-        );
-        assert_eq!(
-            count_methods("id=\"s08b\"", "id=\"overview-footer\""),
-            1,
-            "1.3 has one Method"
-        );
-        // 1.2 keeps the itemised runaway list under its fold.
+    fn no_section_has_a_method_note_and_1_2_keeps_its_outliers_list() {
+        let html = render_rows(&timing_fixture());
+        assert!(!html.contains("<summary>Method</summary>"));
         let s06 = html.find("id=\"s06\"").unwrap();
         let s08b = html[s06..].find("id=\"s08b\"").map(|e| s06 + e).unwrap();
         let sec = &html[s06..s08b];
         assert!(
-            sec.contains("<summary class=\"more-sum\">outliers</summary>")
+            sec.contains("<summary class=\"more-sum\">outliers <span class=\"rwn\"")
                 && sec.contains("<tbody id=\"eph-outliers\">"),
-            "1.2 keeps the itemised ▸outliers runaway list"
+            "1.2 keeps the itemised outliers list, its count on its own summary"
+        );
+        assert!(
+            html.contains("document.querySelector('#s06 .more-sum .rwn')"),
+            "the page writes the count from the rows the list holds"
         );
     }
 
     #[test]
     fn s6_od_grid_drops_the_empty_dr_epoch_column_and_gains_a_fit_quality_marginal() {
         // S6 item 1 (1.3): the all-"—" Δr@epoch column is gone from the OD grid,
-        // and 1.3's B slot is a fit-quality population marginal with named
-        // not-measured states (never blanks).
+        // and 1.3's B slot is a fit-quality population marginal.
         let (rows, cmp) = radar_scenario();
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("report.html");
@@ -17980,8 +17397,7 @@ mod tests {
             !html.contains("Δr @epoch") && !html.contains("not in the sidecar schema yet"),
             "the empty Δr@epoch column is gone from the OD grid"
         );
-        // The 1.3 B slot (s08b-b) holds the fit-quality marginal with the named
-        // not-measured states.
+        // The 1.3 B slot (s08b-b) holds the fit-quality marginal.
         let b_at = html.find("id=\"s08b-b\"").expect("1.3 B slot anchor");
         let c_at = html[b_at..]
             .find("id=\"s08b-c\"")
@@ -17989,8 +17405,8 @@ mod tests {
             .unwrap();
         let b = &html[b_at..c_at];
         assert!(
-            b.contains("not measured"),
-            "the fit-quality marginal names its not-measured states"
+            !b.contains("not measured") && !b.contains("rejected %"),
+            "a column with nothing in it is not drawn"
         );
         for header in ["n_obs", "RMS", "σ_eq"] {
             assert!(
@@ -18179,8 +17595,8 @@ mod tests {
     #[test]
     fn export_attribution_carries_run_date_and_component_version() {
         let html = render_rows(&pair_test_rows());
-        // The run date shown in the provenance table.
-        let rd_anchor = "Report generated</td><td>";
+        // The run date shown in empyrean's configuration.
+        let rd_anchor = "report generated</td><td>";
         let rd_at = html.find(rd_anchor).expect("provenance run date") + rd_anchor.len();
         let run_date = &html[rd_at..rd_at + html[rd_at..].find('<').unwrap()];
         assert_eq!(
@@ -18190,11 +17606,11 @@ mod tests {
         );
         // The empyrean version shown in the component table (the distribution-under-
         // test row), read from the page rather than hardcoded in the test.
-        let hdr = html.find("<th>Version</th>").expect("component table");
-        let row_at = hdr + html[hdr..].find(">empyrean</td>").expect("empyrean row");
-        let row = &html[row_at..row_at + html[row_at..].find("</tr>").unwrap()];
-        let vtd = row.rfind("<td>").unwrap() + "<td>".len();
-        let version = &row[vtd..vtd + row[vtd..].find("</td>").unwrap()];
+        let hdr = html
+            .find("id=\"run-empyrean\"")
+            .expect("empyrean's section");
+        let v0 = hdr + html[hdr..].find("<code>").unwrap() + "<code>".len();
+        let version = &html[v0..v0 + html[v0..].find("</code>").unwrap()];
         // The server-built attribution const carries both.
         let anchor = "const EMP_ATTRIBUTION = ";
         let at = html.find(anchor).expect("attribution const") + anchor.len();
@@ -18358,81 +17774,48 @@ mod tests {
     }
 
     #[test]
-    fn s4_item1_header_sentences_become_a_units_key_line() {
-        // S4 item 1 / S7: the former single "By tool and axis" matrix becomes one
-        // per-axis readout, each stating its units on one short key line; the <th>
-        // carry no header sentence. Fails on the old structure (one matrix with
-        // "km · mas vs JPL · σ_eq · ms" and an .r1sub header sentence).
+    fn each_part_two_readout_names_its_quantity_and_unit_in_its_header() {
         let html = render_rows(&pair_test_rows());
-        assert!(
-            html.contains("<div class=\"grid-summary\">km</div>")
-                && html.contains("<div class=\"grid-summary\">mas</div>")
-                && html.contains("<div class=\"grid-summary\"><span class=\"u\">σ_eq</span></div>"),
-            "each Part-2 section states its axis units on its own readout key line"
-        );
-        // The comparison reference rides the (uncounted) readout table header.
-        assert!(
-            html.contains("<th>propagation vs JPL</th>")
-                && html.contains("<th>ephemeris vs JPL</th>")
-                && html.contains("<th>orbit determination vs JPL</th>"),
-            "the readout table header names the JPL comparison"
-        );
-        assert!(
-            !html.contains("By tool and axis") && !html.contains("km · mas vs JPL · σ_eq · ms"),
-            "the single combined by-tool-and-axis matrix is gone"
-        );
-        // Scope the header-sentence check to Part 2 (r1sub is a legitimate class
-        // in the Part 4.2 ruler elsewhere).
+        for th in [
+            ">offset <span class=\"u\">(km)</span></th>",
+            ">sky offset <span class=\"u\">(mas)</span></th>",
+            ">time <span class=\"u\">(ms)</span></th>",
+            ">arcs fit</th>",
+        ] {
+            assert!(html.contains(th), "missing {th}");
+        }
         let p2s = html.find("id=\"part2\"").unwrap();
         let p2e = html[p2s..].find("id=\"part3\"").map(|i| p2s + i).unwrap();
-        let part2 = &html[p2s..p2e];
-        assert!(
-            !part2.contains("r1sub") && !part2.contains("p50 · p90 · km"),
-            "the readout <th> carry no header sentence — only the quantity name"
-        );
-        // The stat descriptors the sentence carried stay reachable in the Method folds.
-        assert!(
-            html.contains("median and p90 offset from Horizons")
-                && html.contains("p50 wall clock at its own boundary"),
-            "p50/p90/boundary descriptors remain in the Part-2 Method folds"
-        );
+        // A table and nothing above it: no caption line anywhere in Part 2.
+        assert!(!html[p2s..p2e].contains("grid-summary"));
+        assert!(!html[p2s..p2e].contains("r1sub"));
     }
 
     #[test]
-    fn s4_item3_panel_captions_and_summary_hovers_move_to_the_fold() {
+    fn panel_titles_carry_no_caption() {
         // S4 item 3: the 4.2 panel-title captions and the 1.3A/3.1/4.1 summary-line
-        // hovers lose their title text; the content rides the Method fold.
+        // hovers lose their title text.
         let rows = vec![synthetic_rust_prop_row("Apophis", 0.0)];
         let agg = synthetic_predict_aggregates("snap");
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("report.html");
         generate_report(&rows, &[], &out, None, Some(&agg), &[], &[], None).unwrap();
         let html = std::fs::read_to_string(&out).unwrap();
-        // The 4.2 panel titles carry no hover caption (fails on the old structure).
+        // The Surfaces title carries the walk's provenance on hover, the Coverage title nothing.
         assert!(
             html.contains("<div class=\"panel-title\">Coverage</div>")
-                && html.contains("<div class=\"panel-title\">Surfaces</div>"),
-            "the 4.2 panel titles carry no hover caption"
+                && html.contains(", snapshot snap\">Surfaces</div>"),
+            "the walk's provenance is on the Surfaces title"
         );
         assert!(
             !html.contains("How often the next observations land inside the predicted"),
             "the Coverage panel caption is gone from the hover"
         );
-        // The Surfaces provenance (snapshot) moved into its Method fold.
-        assert!(
-            html.contains("snapshot snap"),
-            "the Surfaces provenance rides its Method fold, not the panel-title hover"
-        );
-
         // The 3.1 summary-line hover is gone; its content rides the fold.
         let h2 = render_rows(&pair_test_rows());
         assert!(
             !h2.contains("Each counted channel reproduces empyrean-core to"),
             "the 3.1 summary-line hover caption is removed"
-        );
-        assert!(
-            h2.contains("Every channel runs against empyrean-core, the validation reference"),
-            "the 3.1 caption moved into the channel-fidelity Method fold"
         );
     }
 
@@ -18453,7 +17836,7 @@ mod tests {
         // The boundary names stay visible in the Part 2 timing group labels.
         assert!(
             html.contains("propagation · integrate only")
-                && html.contains("orbit determination · per fit"),
+                && html.contains("propagation · whole call"),
             "the boundary names stay in the timing group labels"
         );
     }
@@ -18546,10 +17929,10 @@ mod tests {
         vec![core, rust, py]
     }
 
-    /// The per-object grid slice: everything after the "Complete per-object grid"
+    /// The per-object grid slice: everything after the "Per object"
     /// panel title (that grid is the last thing the builder emits).
     fn per_object_grid(grid: &str) -> &str {
-        let marker = "Complete per-object grid</div>";
+        let marker = "<div class=\"panel-title\">Per object</div>";
         &grid[grid.find(marker).expect("per-object grid present") + marker.len()..]
     }
 
@@ -18629,144 +18012,31 @@ mod tests {
         );
     }
 
+    /// The report ends with one section per runner, each named in the rail, and nothing else but
+    /// the references and the citation.
     #[test]
-    fn nongrav_verdict_and_coeff_cells_use_marks_not_words() {
-        let html = render_synthetic_html();
-        // Coeff definitions stated exactly once, on the column-header hover.
-        assert_eq!(
-            html.matches("A1 radial · A2 transverse · A3 normal")
-                .count(),
-            1,
-            "the A1/A2/A3 definitions must appear once, on the Coeff header hover"
-        );
-        assert!(
-            html.contains("<th title=\"A1 radial · A2 transverse · A3 normal\">Coeff</th>"),
-            "Coeff header must carry the definitions on its hover"
-        );
-        // Per-row coeff cells read only the label; the sub-labels are gone.
-        assert!(
-            html.contains("${c.label}</td>"),
-            "coeff cell renders only the label"
-        );
-        for sub in ["sub: 'radial'", "sub: 'transverse'", "sub: 'normal'"] {
-            assert!(
-                !html.contains(sub),
-                "the per-row coeff sub-label {sub} must be gone"
-            );
-        }
-        // S3 item 3: one row per (object, coefficient). The per-channel `Channel`
-        // column and the separate `Result` verdict column are gone from the §3.3
-        // table (scoped, since the §1.2A outliers fold has its own Channel column);
-        // the rust, cli and python channels collapse into one agreement column and
-        // the absent C ABI channel `c` is one hatched column.
-        let ng = {
-            let s = html.find("id=\"s09b\"").expect("3.3 non-grav section");
-            let e = html[s..]
-                .find("id=\"part4\"")
-                .map(|i| s + i)
-                .unwrap_or(html.len());
-            &html[s..e]
-        };
-        assert!(
-            !ng.contains(">Channel</th>"),
-            "the §3.3 per-channel Channel column must be gone"
-        );
-        assert!(
-            !ng.contains("Result</th>") && !html.contains("pass ? '·' : '✕'"),
-            "the separate Result glyph column must be gone (z carries the verdict)"
-        );
-        assert!(
-            html.contains(">channels</th>") && html.contains(">c</th>"),
-            "the new columns are the channels-agreement column and the c column"
-        );
-        // The rust/cli/python agreement collapses: a mark when they agree, else
-        // the differing channel named.
-        assert!(
-            html.contains("rust, cli, python agree on fit and verdict")
-                && html.contains("differ from rust:"),
-            "the agreement column must collapse rust/cli/python with a named-difference fallback"
-        );
-        // The absent c channel is one hatched column, not a hatched row.
-        assert!(
-            html.contains("c (C ABI) emitted no non-grav row this run"),
-            "the absent c channel must be one hatched column with its reason"
-        );
-        // One row per (object, coefficient): the object cell spans coeffs.length,
-        // never the old channels × coeffs count.
-        assert!(
-            html.contains("rowspan=\"${coeffs.length}\"") && !html.contains("const totalSubRows"),
-            "the object cell must span one row per coefficient, not per channel × coefficient"
-        );
-        // The z cell still carries the pass/fail verdict on its colour and hover.
-        assert!(
-            html.contains("pass · |z| ≤ 3σ") && html.contains("fail · |z| > 3σ"),
-            "the z cell must carry the |z| ≤ 3 verdict on its hover"
-        );
-        for word in ["'PASS'", "'FAIL'", ">FAIL</td>", ">PASS</td>"] {
-            assert!(
-                !html.contains(word),
-                "a verdict word {word} still renders as a cell"
-            );
-        }
-    }
-
-    #[test]
-    fn appendix_titles_mirror_the_rail_with_descriptors_on_hover() {
-        let html = render_synthetic_html();
-        // Visible titles equal the rail labels; the O8 target name "ASSIST
-        // configurations" is the one shared appendix name for s05c (title and rail).
-        for (title, hover) in [
-            ("Run summary", "What this run holds"),
-            ("External tools", "External reference tools, transparency"),
-            ("Provenance", "Reproducibility, provenance for this run"),
-            (
-                "Configurations",
-                "Configuration of each external reference tool in this run",
-            ),
-        ] {
-            assert!(
-                html.contains(&format!(">{title}</div>")),
-                "appendix visible title must be '{title}'"
-            );
-            assert!(
-                html.contains(&format!("title=\"{hover}")),
-                "the '{title}' descriptor must move to its title hover"
-            );
-        }
-        // Rail labels for every appendix section match their titles, s05c included.
-        for label in [
-            "Run summary",
-            "External tools",
-            "Provenance",
-            "Configurations",
-        ] {
-            assert!(
-                html.contains(&format!(">{label}</a>")),
-                "rail label '{label}' present and equal to the title"
-            );
-        }
-        // Able to fail: the old sentence-titles, the deleted s13 caption, and the
-        // old prefixed s05c rail label that diverged from the section title.
+    fn the_report_ends_with_one_section_per_runner_named_in_the_rail() {
+        // A run of every external fitter, so every section has something to show.
+        let html = render_rows(&all_comparators_run());
+        assert!(html.contains("<span class=\"ph-title\">Runners</span>"));
+        let n = html.matches("<div class=\"section runner\"").count();
+        assert!(n >= 2, "{n} runner sections");
+        assert_eq!(n, html.matches("data-target=\"run-").count());
         for gone in [
-            ">What this run holds</div>",
-            "External reference tools &mdash; transparency",
-            "Reproducibility &mdash; Provenance",
-            "&mdash; six arms",
-            ">ASSIST configurations</div>",
-            "Provenance — frame, ephemeris, force model, references",
-            "Methodology &middot; ASSIST arms",
+            ">Run summary</div>",
+            ">External tools</div>",
+            ">Configurations</div>",
+            ">Provenance</div>",
+            "id=\"s05c",
         ] {
-            assert!(
-                !html.contains(gone),
-                "old appendix text still present: {gone}"
-            );
+            assert!(!html.contains(gone), "old appendix section present: {gone}");
         }
     }
 
     /// Every external tool's subsection renders the version and settings its
     /// runner recorded, never a typed placeholder list.
     #[test]
-    fn configurations_appendix_renders_every_tool_from_its_record() {
+    fn a_runner_section_renders_every_tool_from_its_record() {
         for tool in [
             "findorb", "layup", "orbfit", "grss", "kete", "jorbit", "oorb",
         ] {
@@ -18791,81 +18061,30 @@ mod tests {
             );
             let html = render_rows(&[r]);
             let at = html
-                .find(&format!("id=\"s05c-{tool}\""))
+                .find(&format!("id=\"run-{tool}\""))
                 .unwrap_or_else(|| panic!("{tool} subsection"));
             let sub = &html[at..at + html[at..].find("</table>").unwrap()];
             assert!(
-                sub.contains(&format!("<code>{tool} 9.8.7</code>")),
+                sub.contains("<code>9.8.7</code>"),
                 "{tool}: recorded version in the head"
             );
             assert!(
-                sub.contains("recorded_knob") && sub.contains(&format!("{tool}-value")),
+                sub.contains(&format!(
+                    "<td>recorded knob</td><td><code>{tool}-value</code></td>"
+                )),
                 "{tool}: recorded setting rendered"
             );
         }
     }
 
-    /// adam-core's subsection renders from the version and settings the merge
-    /// folded onto its rows, and shows nothing it was not told. Two rows carry
-    /// different settings counts; the fuller record wins.
-    #[test]
-    fn configurations_appendix_renders_adam_core_from_recorded_settings() {
-        let mut r = synthetic_rust_prop_row("Eros", 0.0);
-        r.channel = "core".into();
-        r.adam_core_vs_horizons_km = Some(0.27);
-        r.tool_versions = Some([("adam-core".to_string(), "0.8.0".to_string())].into());
-        r.tool_settings = Some(
-            [(
-                "adam-core".to_string(),
-                [
-                    ("epsilon".to_string(), "1e-06".to_string()),
-                    ("observation_pipeline".to_string(), "A -> B".to_string()),
-                    (
-                        "planets_kernel".to_string(),
-                        "de440.bsp (sha256 a4ce)".to_string(),
-                    ),
-                ]
-                .into(),
-            )]
-            .into(),
-        );
-        let html = render_rows(&[r]);
-        assert!(
-            html.contains("id=\"s05c-adam-core\""),
-            "adam-core subsection must render"
-        );
-        assert!(
-            html.contains("adam-core &middot; <code>0.8.0</code>"),
-            "head states the recorded version"
-        );
-        for recorded in [
-            "epsilon",
-            "1e-06",
-            "planets_kernel",
-            "de440.bsp (sha256 a4ce)",
-        ] {
-            assert!(
-                html.contains(recorded),
-                "recorded setting {recorded} must appear"
-            );
-        }
-        // Text is escaped, never injected as markup.
-        assert!(html.contains("A -&gt; B") && !html.contains("<code>A -> B</code>"));
-        // With no rows for adam-core there is no subsection (the sibling test also
-        // asserts this against the full multi-tool run).
-        let mut other = synthetic_rust_prop_row("Eros", 0.0);
-        other.channel = "core".into();
-        assert!(!render_rows(&[other]).contains("id=\"s05c-adam-core\""));
-    }
-
     /// Every external tool's named unsupported rows reach the report: the
-    /// Configurations appendix lists each tool's reason with its objects, and an
+    /// tool's section lists each reason with its objects, and an
     /// agreement-grid cell the tool did not run carries the reason on hover.
     /// One row per tool, each tool's reason distinct.
     #[test]
     fn every_tools_unsupported_reason_reaches_the_report() {
         let mut rows = Vec::new();
-        for (key, display) in CONFIG_TOOL_ORDER {
+        for (key, display) in runners::RUNNERS.into_iter().skip(1) {
             let mut r = synthetic_rust_prop_row("Vesta", 30.0);
             r.channel = "core".into();
             r.population = "Self-Perturber".into();
@@ -18888,13 +18107,11 @@ mod tests {
         rows.push(rust);
         rows.push(synthetic_rust_prop_row("Eros", 30.0));
         let html = render_rows(&rows);
-        for (key, display) in CONFIG_TOOL_ORDER {
+        for (key, display) in runners::RUNNERS.into_iter().skip(1) {
             let block = html
-                .split(&format!(
-                    "<div class=\"cfg-unsupported\" data-tool=\"{key}\">"
-                ))
+                .split(&format!("cfg-unsupported\" data-tool=\"{key}\">"))
                 .nth(1)
-                .unwrap_or_else(|| panic!("{key}: no unsupported list in Configurations"));
+                .unwrap_or_else(|| panic!("{key}: no unsupported list in its section"));
             let block = block.split("</table>").next().unwrap();
             assert!(
                 block.contains(&format!("{display} reason: cannot exclude Vesta"))
@@ -18906,6 +18123,98 @@ mod tests {
             html.contains("class=\"gc hatch gu\" title=\"unsupported by this tool: OpenOrb reason: cannot exclude Vesta\""),
             "OpenOrb's Vesta cell in H1 carries its reason"
         );
+    }
+
+    /// Mutation: drop the adam-core branch of `fitter_convergence_cell` and a fit that ran and
+    /// failed reads as one adam-core never tried.
+    #[test]
+    fn an_adam_core_fit_that_found_no_orbit_is_a_failed_fit_and_a_self_perturber_is_not() {
+        let cell = |why: &str| {
+            let mut r = conv_od_row("2008 TC3", "core", test_types::ORBIT_DETERMINATION);
+            r.tool_unsupported = Some([("adam-core-rust".to_string(), why.to_string())].into());
+            fitter_convergence_cell("adam-core-rust", "adam-core", Some(&r))
+        };
+        for why in [
+            "no orbit [iod/no_solution]: no finite Gauss candidate from 32 triplets",
+            "run_od refused: propagation: expected covariance unavailable",
+            "timed out after 15 min",
+        ] {
+            assert!(
+                matches!(cell(why), ConvergenceCell::NotConverged { .. }),
+                "{why}"
+            );
+        }
+        assert!(matches!(
+            cell("self-perturber: it cannot leave the object out of its own forces"),
+            ConvergenceCell::Unsupported { .. }
+        ));
+    }
+
+    /// No hover of the whole page prints a tool's own message: an exception, a traceback, an exit
+    /// status or a home path, in any table or grid. The rows carry such messages for four tools.
+    /// Mutation: drop `plain_titles` from the end of `generate_report_corrected` and this fails.
+    #[test]
+    fn no_hover_of_the_whole_page_carries_a_tools_own_message() {
+        let mut rows = vec![synthetic_rust_prop_row("Apophis", 0.0)];
+        for name in ["Hygiea", "Vesta", "Eros", "Ceres"] {
+            let mut r = synthetic_core_od_row(name);
+            r.od_converged = Some(true);
+            rows.push(r);
+        }
+        rows[1].orbfit_error = Some(
+            "orbitfit exit 1: ValueError: Observatory code 'W84' is not in the station list".into(),
+        );
+        rows[2].grss_error = Some("fit failed: LinAlgError: SVD did not converge".into());
+        rows[2].grss_error_kind = Some("fit_failed".into());
+        rows[3].kete_od_error = Some("fit failed: KeyError: 'O59'".into());
+        rows[4].layup_error = Some(
+            "Traceback (most recent call last):\n  File \"/Users/x/layup.py\", line 3\nValueError: bad".into(),
+        );
+        rows[3].findorb_error = Some("stdout tail: Name (Ctrl-D to quit)? stderr: no".into());
+        rows[1].layup_flag = Some(3);
+        rows[1].layup_flag_name = Some("FLAG_NO_ROOT_CONVERGED".into());
+        rows[1].layup_converged = Some(false);
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("report.html");
+        generate_report(&rows, &[], &out, None, None, &[], &[], None).unwrap();
+        let html = std::fs::read_to_string(&out).unwrap();
+        let mut titles = 0;
+        for piece in html.split(" title=\"").skip(1) {
+            let t = &piece[..piece.find('"').unwrap()];
+            titles += 1;
+            for bad in ["Error:", "Traceback", "/Users", "stdout", "stderr", "Ctrl-"] {
+                assert!(!t.contains(bad), "{bad} in a hover: {t}");
+            }
+            for lead in ["exit ", "flag "] {
+                assert!(
+                    !t.match_indices(lead)
+                        .any(|(i, _)| t[i + 5..].starts_with(|c: char| c.is_ascii_digit())),
+                    "{lead}status in a hover: {t}"
+                );
+            }
+        }
+        assert!(titles > 100, "the page has hovers to check: {titles}");
+    }
+
+    /// OrbFit's arc with no start (the runner's `no_start` kind) is not attempted, with its
+    /// reason; any other OrbFit error is a fit that ran and did not converge. Mutation: dropping
+    /// the kind check makes the first assert fail.
+    #[test]
+    fn orbfits_no_start_arc_is_not_attempted_and_its_other_errors_are_not_converged() {
+        let mut r = synthetic_core_od_row("Hygiea");
+        let why = "no start: no measured IOD scale in the od-start fixture";
+        r.orbfit_error = Some(why.to_string());
+        r.orbfit_error_kind = Some("no_start".to_string());
+        match orbfit_convergence_cell(&r) {
+            ConvergenceCell::NotAttempted { reason } => assert_eq!(reason, why),
+            _ => panic!("expected not attempted"),
+        }
+        r.orbfit_error = Some("neofit2.x produced no post-fit orbit".to_string());
+        r.orbfit_error_kind = None;
+        assert!(matches!(
+            orbfit_convergence_cell(&r),
+            ConvergenceCell::NotConverged { .. }
+        ));
     }
 
     /// Every OD fitter's named unsupported row is a cell of its own with the
@@ -18937,48 +18246,46 @@ mod tests {
     #[test]
     fn adam_core_convergence_cell_reads_its_own_fields() {
         let mut r = synthetic_core_od_row("Vesta");
-        r.adam_core_converged = Some(false);
+        r.adam_core_rust_converged = Some(false);
         assert!(matches!(
-            adam_core_convergence_cell("adam-core", "adam-core", &r),
+            adam_core_convergence_cell("adam-core", &r),
             ConvergenceCell::NotConverged { reason: Some(_) }
         ));
         let mut ok = synthetic_core_od_row("Eros");
-        ok.adam_core_converged = Some(true);
+        ok.adam_core_rust_converged = Some(true);
         assert!(matches!(
-            adam_core_convergence_cell("adam-core", "adam-core", &ok),
+            adam_core_convergence_cell("adam-core", &ok),
             ConvergenceCell::Converged { .. }
         ));
         // No record at all is "not attempted", never a silent pass.
         assert!(matches!(
-            adam_core_convergence_cell("adam-core", "adam-core", &synthetic_core_od_row("Bennu")),
+            adam_core_convergence_cell("adam-core", &synthetic_core_od_row("Bennu")),
             ConvergenceCell::NotAttempted { .. }
         ));
         // A record with data but no flag is a failure, not a pass.
         let mut half = synthetic_core_od_row("Bennu");
-        half.adam_core_time_ms = Some(5.0);
+        half.adam_core_rust_time_ms = Some(5.0);
         assert!(matches!(
-            adam_core_convergence_cell("adam-core", "adam-core", &half),
+            adam_core_convergence_cell("adam-core", &half),
             ConvergenceCell::NotConverged { .. }
         ));
     }
 
-    /// The Rust-API channel reads its own fields: a Python-package result on the
-    /// row says nothing about it, and its own result renders as its own cell.
+    /// The adam-core cell is decided by its own fields on the row, through the fitter dispatch.
     #[test]
     fn adam_core_rust_convergence_cell_reads_only_its_own_fields() {
         let key = "adam-core-rust";
-        let label = "adam-core (Rust)";
+        let label = "adam-core";
         let mut r = synthetic_core_od_row("Eros");
-        r.adam_core_converged = Some(true);
-        r.adam_core_reduced_chi2 = Some(0.4);
         assert!(matches!(
             fitter_convergence_cell(key, label, Some(&r)),
             ConvergenceCell::NotAttempted { .. }
         ));
+        r.adam_core_rust_reduced_chi2 = Some(0.4);
         r.adam_core_rust_converged = Some(false);
         match fitter_convergence_cell(key, label, Some(&r)) {
             ConvergenceCell::NotConverged { reason: Some(why) } => {
-                assert_eq!(why, "adam-core (Rust)'s fit did not converge")
+                assert_eq!(why, "adam-core's fit did not converge")
             }
             _ => panic!("the Rust channel's own flag decides its cell"),
         }
@@ -18991,11 +18298,10 @@ mod tests {
         assert!(!od_tool_present(key, &[synthetic_core_od_row("Eros")]));
     }
 
-    /// The Rust-API channel has its own Configurations subsection, rendered from
-    /// its own record (its Earth-orientation and obscodes versions included),
-    /// separate from the Python package's.
+    /// adam-core has its own section, rendered from its own record (its
+    /// Earth-orientation and obscodes versions included).
     #[test]
-    fn configurations_appendix_renders_adam_core_rust_from_its_record() {
+    fn a_runner_section_renders_adam_core_rust_from_its_record() {
         let mut r = synthetic_rust_prop_row("Eros", 0.0);
         r.channel = "core".into();
         r.adam_core_rust_vs_horizons_km = Some(0.27);
@@ -19013,24 +18319,18 @@ mod tests {
         );
         let html = render_rows(&[r]);
         let at = html
-            .find("id=\"s05c-adam-core-rust\"")
+            .find("id=\"run-adam-core-rust\"")
             .expect("adam-core-rust subsection");
         let sub = &html[at..at + html[at..].find("</table>").unwrap()];
-        assert!(sub.contains("adam-core (Rust API) &middot; <code>0.8.0</code>"));
+        assert!(sub.contains("adam-core <span class=\"run-ver\"><code>0.8.0</code></span>"));
         assert!(sub.contains("naif-eop-high-prec 2026.4.30"));
-        assert!(
-            !html.contains("id=\"s05c-adam-core\""),
-            "no Python-package subsection without its rows"
-        );
     }
 
-    /// S5a: the appendix "ASSIST configurations" (s05c) is now "Configurations"
-    /// with one subsection per EXTERNAL tool that has rows in the run; empyrean
-    /// is not a subsection and a tool with no rows emits nothing. Fails on the
-    /// pre-S5a structure (the old title and the per-configuration agreement
-    /// panels).
+    /// empyrean and every external tool with rows in the run have one section at the end of the
+    /// report; a tool with no rows has none. ASSIST's carries its arms' settings, read from the
+    /// arm rows' notes.
     #[test]
-    fn configurations_appendix_has_one_subsection_per_external_tool_with_rows() {
+    fn every_tool_with_rows_has_a_runner_section_and_no_other() {
         let note = |cfg: &str| -> String {
             match cfg {
                 "assist_default" => "config=assist_default integrator=ias15 epsilon=0.000000001 min_dt=0 adaptive_mode=global initial_dt=0.001 (assist 1.2.3 rebound 4.6.0)".to_string(),
@@ -19069,38 +18369,20 @@ mod tests {
 
         let html = render_rows(&rows);
 
-        // Title, hover and rail all read "Configurations"; the old name is gone.
-        assert!(
-            html.contains(">Configurations</div>")
-                && html.contains(
-                    "title=\"Configuration of each external reference tool in this run\""
-                ),
-            "the appendix title and hover must read Configurations"
-        );
-        assert!(
-            html.contains(">Configurations</a>"),
-            "the rail entry must read Configurations"
-        );
-        assert!(
-            !html.contains("ASSIST configurations"),
-            "the old 'ASSIST configurations' name must be gone"
-        );
-        // One subsection anchor per external tool WITH rows; none for tools with
-        // no rows this run; none for empyrean.
-        for present in ["s05c-assist", "s05c-findorb", "s05c-kete", "s05c-jorbit"] {
+        // empyrean and every external tool WITH rows has a section; a tool with no rows has none.
+        for present in [
+            "run-empyrean",
+            "run-assist",
+            "run-findorb",
+            "run-kete",
+            "run-jorbit",
+        ] {
             assert!(
                 html.contains(&format!("id=\"{present}\"")),
                 "a subsection must render for the present external tool {present}"
             );
         }
-        for absent in [
-            "s05c-layup",
-            "s05c-orbfit",
-            "s05c-grss",
-            "s05c-oorb",
-            "s05c-adam-core",
-            "s05c-empyrean",
-        ] {
+        for absent in ["run-layup", "run-orbfit", "run-grss", "run-oorb"] {
             assert!(
                 !html.contains(&format!("id=\"{absent}\"")),
                 "no subsection may render for {absent} (no rows / not external)"
@@ -19109,7 +18391,7 @@ mod tests {
         // ASSIST head states the recorded version; the arm table carries the
         // recorded settings read from the notes, nothing hand-typed.
         assert!(
-            html.contains("ASSIST &middot; <code>1.2.3</code>"),
+            html.contains("ASSIST <span class=\"run-ver\"><code>1.2.3</code></span>"),
             "the ASSIST subsection head must state the recorded version"
         );
         for recorded in ["prs23", "global", "0.000000001", "0.000001"] {
@@ -19157,11 +18439,9 @@ mod tests {
             !html.contains("gives their factor"),
             "a Part-2 hover still names a factor"
         );
-        // The rest of each hover stays.
-        assert!(html.contains("one decade ladder, smaller closer; dagger = a population"));
-        assert!(
-            html.contains("smaller closer; one decade ladder; hatched where the tool has no rows")
-        );
+        // What a cell is, on the hover of each table's corner.
+        assert!(html.contains("title=\"median by population, and the objects behind it\""));
+        assert!(html.contains("title=\"median over the object's horizons\""));
     }
 
     // ── Part 4.2 predictive power ────────────────────────────────────────
@@ -19924,13 +19204,13 @@ mod tests {
             "a walk with no recorded engine version states the named absent state"
         );
         assert!(
-            html.contains("snapshot 2026-07-29-75ab459bc8b2"),
+            html.contains(">2026-07-29-75ab459bc8b2 · "),
             "head states the snapshot"
         );
         assert!(html.contains("3 arms"), "head states the arm count");
         assert!(
-            html.contains("rows · all populations"),
-            "head names the pooled population scope (every population, class = all)"
+            html.contains("populations pooled\">"),
+            "the head's hover names the pooled population scope"
         );
         // Error-model + information vocabulary on the page; never the raw tokens.
         assert!(
@@ -20204,12 +19484,14 @@ mod tests {
         // the one load-bearing caveat. S4 moved it off the per-matrix corner header
         // onto the always-visible scope key line under the Coverage summary.
         assert!(
-            cov.contains("trust-off · σ_pred-only 2σ% · tool ╲ dt · days"),
-            "the scope key must state trust-off, the σ_pred-only scope, the 2σ unit and the day horizon"
+            cov.contains(">2σ % · days</div>"),
+            "the scope key states the 2σ unit and the day horizon"
         );
         assert!(
-            cov.contains("σ_pred-only"),
-            "the Σ_pred-dominated scope must ride the always-visible corner header"
+            cov.contains(
+                "where the prediction term dominates; not conditioned on the engine's trust flag"
+            ),
+            "the scope of the rate is on the key's hover"
         );
 
         // Finding 6: the covariance arm rides visibly beside the tool group name.
@@ -20501,18 +19783,28 @@ mod tests {
         );
     }
 
+    /// A section the run holds nothing for is not drawn; empyrean's caveats say what was not
+    /// measured. Mutation: draw the 4.2 or 3.2 shell always, or drop a caveat, and this fails.
     #[test]
-    fn report_without_a_walk_renders_the_empty_state() {
+    fn a_section_with_nothing_in_it_is_not_drawn_and_a_caveat_says_so() {
+        const NO_WALK: &str =
+            "<li>How well a covariance holds after propagation is not measured.</li>";
+        const NO_STM: &str =
+            "<li>First-order partials are not compared: this run recorded none.</li>";
         let rows = vec![synthetic_rust_prop_row("Apophis", 0.0)];
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("report.html");
         generate_report(&rows, &[], &out, None, None, &[], &[], None).unwrap();
         let html = std::fs::read_to_string(&out).unwrap();
-        assert!(html.contains("id=\"s15\""), "the 4.2 shell always renders");
-        assert!(
-            html.contains("No walk-forward data"),
-            "empty state must show its message"
-        );
+        for gone in [
+            "id=\"s15\"",
+            "id=\"s05\"",
+            "id=\"stm-agree-chart\"",
+            "data-target=\"s15\"",
+        ] {
+            assert!(!html.contains(gone), "{gone} is drawn with nothing in it");
+        }
+        assert!(html.contains(NO_WALK) && html.contains(NO_STM));
         assert!(
             !html.contains("class=\"agrid pw-grid\""),
             "the empty state must render no grids"
@@ -20525,6 +19817,31 @@ mod tests {
             !predict_path_for(&out).exists(),
             "no walk means no predict sidecar on disk"
         );
+        // With the data, the sections, their rail entries, and no such caveat.
+        let agg = synthetic_predict_aggregates("snap");
+        let rows = with_partials(rows);
+        generate_report(&rows, &[], &out, None, Some(&agg), &[], &[], None).unwrap();
+        let html = std::fs::read_to_string(&out).unwrap();
+        for there in [
+            "id=\"s15\"",
+            "id=\"stm-agree-chart\"",
+            "data-target=\"s15\"",
+            "data-target=\"s05\"",
+        ] {
+            assert!(html.contains(there), "{there} is missing");
+        }
+        assert!(!html.contains(NO_WALK) && !html.contains(NO_STM));
+    }
+
+    /// `rows` with both tools' first-order partials on the first of them.
+    fn with_partials(mut rows: Vec<ValidationResult>) -> Vec<ValidationResult> {
+        let mut identity = [[0.0; 6]; 6];
+        for (i, r) in identity.iter_mut().enumerate() {
+            r[i] = 1.0;
+        }
+        rows[0].emp_stm = Some(identity);
+        rows[0].assist_stm = Some(identity);
+        rows
     }
 
     #[test]
@@ -20715,8 +20032,8 @@ mod tests {
         let send = html[spos..].find("id=\"s-eph\"").map(|i| spos + i).unwrap();
         let after = &html[spos..send];
         let perrow = after
-            .find(">Per row</div>")
-            .expect("the per-row table stays open");
+            .find(">Per arm</div>")
+            .expect("the per-arm table stays open");
         // The C-slot per-object fold is the `per object` disclosure that follows
         // the per-row table (the A slot is also a `per object` fold, before it).
         let fold = perrow
@@ -20788,41 +20105,30 @@ mod tests {
                 "section {sec} missing its B · by population slot"
             );
         }
-        // The ephemeris B is a population × tool matrix (empyrean + find_orb).
-        let se = html.find("id=\"s-eph-b\"").unwrap();
-        let se_end = html[se..].find("id=\"s-eph-c\"").map(|i| se + i).unwrap();
-        let eph_b = &html[se..se_end];
-        assert!(
-            eph_b.contains("<th class=\"gobj\">population</th>")
-                && eph_b.contains("<th>empyrean</th>")
-                && eph_b.contains("<th>find_orb</th>"),
-            "the ephemeris B states each tool's separation by population"
-        );
-        // The OD B is a population × tool matrix (empyrean σ_eq + find_orb conv).
-        let so = html.find("id=\"s-od-b\"").unwrap();
-        let so_end = html[so..].find("id=\"s-od-c\"").map(|i| so + i).unwrap();
-        let od_b = &html[so..so_end];
-        assert!(
-            od_b.contains("empyrean <span class=\"u\">σ_eq</span>")
-                && od_b.contains(">find_orb conv.</th>"),
-            "the OD B states empyrean σ_eq and find_orb convergence by population"
-        );
+        // Each is a population × tool matrix with every tool of its card.
+        for (sec, next, id) in [
+            ("s-prop-b", "s-prop-c", "p2-prop-pop"),
+            ("s-eph-b", "s-eph-c", "p2-eph-pop"),
+            ("s-od-b", "s-od-c", "p2-od-pop"),
+        ] {
+            let at = html.find(&format!("id=\"{sec}\"")).unwrap();
+            let end = html[at..].find(&format!("id=\"{next}\"")).unwrap() + at;
+            assert!(html[at..end].contains(&format!("id=\"{id}\"")), "{sec}");
+            assert!(html[at..end].contains("<th>empyrean</th>"), "{sec}");
+        }
+        // Orbit determination also counts arcs, every fitter by population.
+        assert!(html.contains("id=\"od-arcs-pop\""));
     }
 
     #[test]
     fn s7_parts_3_and_4_heads_have_titles_and_no_lone_letters() {
-        let html = render_rows(&timing_fixture());
-        // 4.1 and 4.2 now render an on-page title (today they render none).
+        let html = render_rows(&with_partials(timing_fixture()));
         assert!(
             html.contains(">Consistency with JPL at epoch</div>"),
             "4.1 renders its on-page title"
         );
-        assert!(
-            html.contains(">Predictive power</div>"),
-            "4.2 renders its on-page title"
-        );
         // The P.n section numbers carry no lone slot letter any more.
-        for n in ["3.1", "3.2", "3.3", "4.1"] {
+        for n in ["3.1", "3.2", "4.1"] {
             assert!(
                 html.contains(&format!("<div class=\"section-num\">{n}</div>")),
                 "section number {n} present without a lone letter"
@@ -20838,7 +20144,14 @@ mod tests {
 
     #[test]
     fn s7_rail_is_generated_for_every_part() {
-        let rail = build_rail_html();
+        let rail = build_rail_html(&[("assist", "ASSIST")], true, true, false, None);
+        assert!(rail.contains("href=\"#run-assist\">ASSIST</a>"));
+        // A section the run holds nothing for is not drawn, so the rail does not name it.
+        let bare = build_rail_html(&[], false, false, false, None);
+        for (sec, present) in [("s05", &rail), ("s15", &rail)] {
+            assert!(present.contains(&format!("data-target=\"{sec}\"")));
+            assert!(!bare.contains(&format!("data-target=\"{sec}\"")));
+        }
         // A rail-part header for each of the five parts.
         for p in [
             PART_NAME_1,
@@ -20866,9 +20179,7 @@ mod tests {
             }
         }
         // Parts 3–4 and the appendix are flat entries, in the tree order.
-        for sec in [
-            "s10", "s05", "s09b", "s12", "s15", "s01", "s01b", "s05c", "s13",
-        ] {
+        for sec in ["s10", "s05", "s12", "s15", "run-assist"] {
             assert!(
                 rail.contains(&format!("data-target=\"{sec}\"")),
                 "rail missing entry {sec}"
@@ -20883,7 +20194,7 @@ mod tests {
 
     #[test]
     fn s7_dom_order_equals_visual_order() {
-        let html = render_rows(&timing_fixture());
+        let html = render_rows(&with_partials(timing_fixture()));
         // No flex `order` reorders the content column: byte position IS the order.
         assert!(!html.contains("{ order:"), "no flex order rule may survive");
         let at = |id: &str| -> usize {
@@ -20898,14 +20209,10 @@ mod tests {
             "part3",
             "s10",
             "s05",
-            "s09b",
             "part4",
             "s12",
-            "s15",
             "appendix",
-            "s01",
-            "s01b",
-            "s05c",
+            "run-empyrean",
             "s13",
         ];
         let mut prev = 0usize;
@@ -20956,33 +20263,6 @@ mod tests {
     }
 
     #[test]
-    fn s3_item3_nongrav_one_row_per_coeff_with_agreement_and_c_hatched() {
-        let html = render_synthetic_html();
-        assert!(
-            html.contains("rowspan=\"${coeffs.length}\"") && !html.contains("const totalSubRows"),
-            "one row per (object, coefficient), not per channel × coefficient"
-        );
-        let ng = {
-            let s = html.find("id=\"s09b\"").expect("3.3 non-grav section");
-            let e = html[s..]
-                .find("id=\"part4\"")
-                .map(|i| s + i)
-                .unwrap_or(html.len());
-            &html[s..e]
-        };
-        assert!(
-            ng.contains(">channels</th>")
-                && ng.contains(">c</th>")
-                && !ng.contains(">Channel</th>"),
-            "rust/cli/python collapse to one agreement column; c is its own column"
-        );
-        assert!(
-            html.contains("c (C ABI) emitted no non-grav row this run"),
-            "the absent c channel is one hatched column with its reason"
-        );
-    }
-
-    #[test]
     fn s3_item4_outliers_fold_into_1_2a_and_section_and_rail_are_gone() {
         let html = render_rows(&pair_test_rows());
         assert!(
@@ -20994,13 +20274,9 @@ mod tests {
         let s06end = html[s06..].find("id=\"s08b\"").map(|i| s06 + i).unwrap();
         let sec = &html[s06..s06end];
         assert!(
-            sec.contains("<summary class=\"more-sum\">outliers</summary>")
+            sec.contains("<summary class=\"more-sum\">outliers <span class=\"rwn\"")
                 && sec.contains("<tbody id=\"eph-outliers\">"),
             "the outliers table folds into §1.2 as the `outliers` disclosure"
-        );
-        assert!(
-            sec.contains("class=\"rwn\"") && sec.contains("runaway</span>"),
-            "the §1.2A summary line gains the runaway count element (JS fills the number)"
         );
     }
 
@@ -21036,25 +20312,17 @@ mod tests {
         generate_report(&rows, &cmp, &out, None, None, &[], &[], None).unwrap();
         let html = std::fs::read_to_string(&out).unwrap();
 
-        // 2.1 "By object and fitter": the empyrean σ_eq column is dropped (1.3A
-        // owns it); the external fitter stays and the panel links to §1.3A.
-        let s2 = html
-            .find("By object and fitter")
-            .expect("2.1 by-object-and-fitter table");
-        let t2 = &html[s2..s2 + html[s2..].find("</table>").expect("2.1 table end")];
-        assert!(
-            t2.contains("<th>find_orb</th>") && !t2.contains("<th>empyrean</th>"),
-            "2.1 keeps the external fitter column and drops the duplicate empyrean σ_eq column"
-        );
-        assert!(
-            html[s2..].contains("href=\"#s08b\""),
-            "2.1 links to §1.3A for empyrean's per-object σ_eq"
-        );
+        // Part 2 states offsets in km and counts, never σ_eq (1.3A owns it).
+        let p2 = html.find("id=\"part2\"").unwrap();
+        let p2 = &html[p2..p2 + html[p2..].find("id=\"part3\"").unwrap()];
+        assert!(!p2.contains("σ_eq"), "Part 2 repeats σ_eq");
 
-        // 4.1A "Complete per-object table": the duplicate σ_eq column is dropped;
+        // 4.1's "Per object" table: the duplicate σ_eq column is dropped;
         // pathology, the paired χ²r, the σ ratio and the JPL arc stay.
-        let s4 = html
-            .find("Complete per-object table")
+        let s12 = html.find("id=\"s12\"").unwrap();
+        let s4 = html[s12..]
+            .find("<div class=\"panel-title\">Per object</div>")
+            .map(|i| s12 + i)
             .expect("4.1A per-object table");
         let t4 = &html[s4..s4 + html[s4..].find("</table>").expect("4.1A table end")];
         assert!(
@@ -21064,7 +20332,7 @@ mod tests {
         assert!(
             t4.contains(">pathology</th>")
                 && t4.contains("χ²ᵣ emp / JPL")
-                && t4.contains("σ ratio (a)")
+                && t4.contains("σ ratio (position)")
                 && t4.contains("arc (days)"),
             "4.1A keeps pathology, the paired χ²r, the σ ratio and the JPL arc"
         );
@@ -21179,16 +20447,11 @@ mod tests {
     #[test]
     fn s5_item4_a1_mono_line_no_chart_cards_modebar_download_only() {
         let html = render_rows(&pair_test_rows());
-        // A.1 is one mono line of counts — no stat cards, no dot legends.
-        assert!(
-            html.contains("class=\"grid-summary run-counts\"")
-                && html.contains(" objects · ")
-                && html.contains(" channels</div>"),
-            "A.1 renders a mono run-counts line (recognised as a summary line)"
-        );
+        // The run's size is on the page's scope line, no stat cards and no dot legends.
+        assert!(html.contains("</b> objects · <b>"));
         assert!(
             !html.contains("class=\"summary-card\"") && !html.contains("<div class=\"legend\">"),
-            "A.1 drops the seven stat cards and the two dot legends"
+            "no stat cards and no dot legends"
         );
         // The modebar carries only the one branded download button.
         assert!(
@@ -21241,27 +20504,17 @@ mod tests {
     }
 
     #[test]
-    fn s5_item6_timing_key_line_and_a2_absent_line_is_data_driven() {
+    fn the_speed_matrix_has_no_line_above_it() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("report.html");
         generate_report(&timing_fixture(), &[], &out, None, None, &[], &[], None).unwrap();
         let html = std::fs::read_to_string(&out).unwrap();
-        // The 2.2 timing tables carry ONE visible key line; the header-row hover
-        // sentence is gone from the speed matrix. Delta 9: the key line is a terse
-        // unit key, not a sentence (reading guidance moved to the Method fold).
-        assert!(
-            html.contains("<div class=\"grid-summary\">ms · p5 p50 p95 · n · by boundary</div>"),
-            "the speed matrix states its reading in one terse unit key line"
-        );
+        // The speed matrix is a table and nothing else: its headers name p5, p50, p90 and n, and its
+        // groups the boundary.
+        assert!(!html.contains("by boundary</div>"));
         assert!(
             html.contains("id=\"t1-speed-matrix\"><thead><tr><th class=\"gobj\">arm</th>"),
             "the speed-matrix header row no longer carries a hover sentence"
-        );
-        // The A.2 "planned / opt-in" line is data-driven: the old static long
-        // hover naming all three tools is gone.
-        assert!(
-            !html.contains("OrbFit Consortium / IAU MPC (CMC2003 rejection)"),
-            "the A.2 planned line is computed from the run, not a static enumeration"
         );
     }
 
@@ -21317,9 +20570,9 @@ mod tests {
             "Median propagation ms per population; read down a column."
         ));
         assert!(is_sentence(
-            "Wall clock (ms) per arm; p5 · p50 · p95 · n, grouped by boundary. Read within a boundary."
+            "Wall clock (ms) per arm; p5 · p50 · p90 · n, grouped by boundary. Read within a boundary."
         ));
-        assert!(!is_sentence("ms · p5 p50 p95 · n · by boundary"));
+        assert!(!is_sentence("ms · p5 p50 p90 · n · by boundary"));
         assert!(!is_sentence("median ms · by population"));
         assert!(!is_sentence("km"));
         assert!(!is_sentence("No walk-forward data in this report."));
@@ -21373,13 +20626,6 @@ mod tests {
         assert!(
             !masthead.contains("Rust"),
             "the masthead carries no 'Rust' at all: {masthead:?}"
-        );
-        // The statement moved once to Part 3's scope line.
-        let p3 = html.find("id=\"part3\"").expect("part3 head");
-        let p3win = &html[p3..(p3 + 800).min(html.len())];
-        assert!(
-            p3win.contains("data-k=\"channels\"") && p3win.contains("rust (under test)"),
-            "Part 3 states the channel under test once in its eyebrow scope line: {p3win:?}"
         );
     }
     // ── Per-method widening panels ──────────────────────────────────
@@ -21667,6 +20913,8 @@ mod tests {
         rust.od_iterations = Some(7);
         let mut core = method_row("Apophis", "core", "first_order", "orbit_determination");
         core.od_converged = Some(false);
+        // A refusal delivers no orbit (a row that did is a flagged fit on a listed ref).
+        core.emp_pos_au = None;
         core.notes = "singular normal matrix".to_string();
         // find_orb folds onto the reference (core) row; low coverage reads as
         // its placeholder fallback, not a fit — an external-tool column with
@@ -21680,7 +20928,7 @@ mod tests {
             "converged cell did not show its iteration count"
         );
         assert!(
-            html.contains("did not converge: singular normal matrix"),
+            html.contains("no fit: singular normal matrix"),
             "a non-converged fit did not render its status"
         );
         // Every tool the plan fits with is a column: the external find_orb
@@ -21819,7 +21067,7 @@ mod tests {
         let html = build_convergence_matrix_html(&rows);
         assert!(
             html.contains(
-                "did not converge: layup flag 3, FLAG_NO_ROOT_CONVERGED: candidates were \
+                "no fit: layup flag 3, FLAG_NO_ROOT_CONVERGED: candidates were \
                  produced, none converged on the primary interval; no fit of the arc, so no \u{3c7}\u{b2} is shown"
             ),
             "the flag-3 cell must name the flag and withhold the chi2"
@@ -21838,7 +21086,7 @@ mod tests {
         let python = method_row("Apophis", "python", "first_order", "propagation");
         let html = build_convergence_matrix_html(&[rust, python]);
         assert!(
-            html.contains("Present in this run with no orbit-determination rows at all"),
+            html.contains("no orbit determination: python</div>"),
             "the no-OD-rows channel call-out is missing"
         );
         assert!(html.contains("python"), "the absent channel is not named");
@@ -21886,7 +21134,7 @@ mod tests {
     // ── The Compare bar offers only what renders (beads 5vru7, e4rre) ──────
     //
     // The first rc.1 publish let a reader select pairs (layup, OrbFit, GRSS and
-    // both adam-core channels against JPL) whose every Part 1 section answered
+    // adam-core against JPL) whose every Part 1 section answered
     // "Not compared". These tests render a run that carries every comparator and
     // assert the Tool / Reference options are exactly the pairs that draw.
 
@@ -21911,8 +21159,6 @@ mod tests {
                 c.grss_vs_horizons_km = Some(0.4);
                 c.emp_vs_grss_km = Some(0.4);
                 c.grss_time_ms = Some(5.0);
-                c.adam_core_vs_horizons_km = Some(0.5);
-                c.adam_core_time_ms = Some(6.0);
                 c.adam_core_rust_vs_horizons_km = Some(0.6);
                 c.adam_core_rust_time_ms = Some(7.0);
                 c.kete_time_ms = Some(8.0);
@@ -21943,10 +21189,6 @@ mod tests {
                 ec.grss_separation_arcsec = Some(0.04);
                 ec.grss_d_ra_arcsec = Some(0.03);
                 ec.grss_d_dec_arcsec = Some(0.02);
-                ec.adam_core_separation_arcsec = Some(0.05);
-                ec.adam_core_d_ra_arcsec = Some(0.03);
-                ec.adam_core_d_dec_arcsec = Some(0.03);
-                ec.adam_core_time_ms = Some(6.0);
                 ec.adam_core_rust_separation_arcsec = Some(0.06);
                 ec.adam_core_rust_d_ra_arcsec = Some(0.04);
                 ec.adam_core_rust_d_dec_arcsec = Some(0.03);
@@ -21974,14 +21216,12 @@ mod tests {
             oc.grss_n_obs_used = Some(97);
             oc.grss_converged = Some(true);
             oc.grss_time_ms = Some(80.0);
-            oc.adam_core_reduced_chi2 = Some(1.2);
-            oc.adam_core_n_obs_used = Some(98);
-            oc.adam_core_converged = Some(true);
-            oc.adam_core_time_ms = Some(90.0);
             oc.adam_core_rust_reduced_chi2 = Some(1.3);
             oc.adam_core_rust_n_obs_used = Some(99);
             oc.adam_core_rust_converged = Some(true);
             oc.adam_core_rust_time_ms = Some(91.0);
+            oc.kete_od_converged = Some(true);
+            oc.kete_od_rms_arcsec = Some(0.45);
             // Each object carries one OD row per uncertainty method beside the plain
             // untagged row, as the real data does: the fit under first_order, none
             // and auto, a refusal (no fit) under the other four. The merge copies the
@@ -22111,7 +21351,6 @@ mod tests {
             "orbfit",
             "layup",
             "grss",
-            "adam-core",
             "adam-core-rust",
         ] {
             assert!(
@@ -22121,14 +21360,7 @@ mod tests {
         }
         // The OD timing slot carries the same tools.
         let timing = panels_of(&html, "t3-od");
-        for t in [
-            "findorb",
-            "orbfit",
-            "layup",
-            "grss",
-            "adam-core",
-            "adam-core-rust",
-        ] {
+        for t in ["findorb", "orbfit", "layup", "grss", "adam-core-rust"] {
             assert!(
                 timing.contains(&(t.to_string(), "jpl".to_string())),
                 "no OD timing panel for {t} vs JPL; got {timing:?}"
@@ -22137,11 +21369,12 @@ mod tests {
     }
 
     #[test]
-    fn propagation_and_ephemeris_render_both_adam_core_channels() {
+    fn propagation_and_ephemeris_render_the_one_adam_core() {
         let html = render_rows(&all_comparators_run());
         let prop = panels_of(&html, "h1-prop");
         let eph = panels_of(&html, "h2-eph");
-        for t in ["adam-core", "adam-core-rust"] {
+        {
+            let t = "adam-core-rust";
             assert!(
                 prop.contains(&(t.to_string(), "jpl".to_string())),
                 "{t} prop"
@@ -22159,7 +21392,7 @@ mod tests {
         assert!(eph.contains(&("empyrean".to_string(), "grss".to_string())));
         // No emp-vs-adam-core position difference is stored, so there is no
         // propagation panel for it (not reconstructable).
-        assert!(!prop.contains(&("empyrean".to_string(), "adam-core".to_string())));
+        assert!(!prop.contains(&("empyrean".to_string(), "adam-core-rust".to_string())));
     }
 
     #[test]
@@ -22167,7 +21400,7 @@ mod tests {
         let html = render_rows(&all_comparators_run());
         for section in ["t1-prop", "t2-eph"] {
             let timing = panels_of(&html, section);
-            for t in ["kete", "jorbit", "adam-core", "adam-core-rust", "grss"] {
+            for t in ["kete", "jorbit", "adam-core-rust", "grss"] {
                 assert!(
                     timing.contains(&(t.to_string(), "jpl".to_string())),
                     "{section}: no timing panel for {t} vs JPL; got {timing:?}"
@@ -22197,10 +21430,11 @@ mod tests {
             r.oorb_time_ms = None;
             r.grss_time_ms = None;
             r.findorb_time_ms = None;
-            r.adam_core_time_ms = None;
             r.adam_core_rust_time_ms = None;
             r.kete_time_ms = None;
             r.jorbit_time_ms = None;
+            r.kete_od_converged = None;
+            r.kete_od_rms_arcsec = None;
         }
         let html = render_rows(&rows);
         let panels = pair_panels_in(&html);
@@ -22374,10 +21608,19 @@ console.log('ok');
             .collect()
     }
 
+    /// The counts of a panel's headline in words: the hover of the line, whose text is the short
+    /// form (`5/6 fit`), held to it here.
     fn summary_of(body: &str) -> String {
         let a = body.find("class=\"grid-summary\"").unwrap();
-        let t0 = a + body[a..].find('>').unwrap() + 1;
-        body[t0..t0 + body[t0..].find("</div>").unwrap()].to_string()
+        let line = &body[a..a + body[a..].find("</div>").unwrap()];
+        let (tag, text) = line.split_once('>').unwrap();
+        let words = tag.split("title=\"").nth(1).unwrap().trim_end_matches('"');
+        let n: Vec<&str> = words.split(' ').take(3).collect();
+        assert!(
+            text.starts_with(&format!("{}/{} fit", n[0], n[2])),
+            "{text} against {words}"
+        );
+        words.to_string()
     }
 
     #[test]
@@ -22385,8 +21628,8 @@ console.log('ok');
         let html = render_rows(&all_comparators_run());
         let panels = od_panel_bodies(&html);
         assert!(
-            panels.len() >= 7,
-            "expected the empyrean, find_orb and five fitter panels"
+            panels.len() >= 6,
+            "expected the empyrean, find_orb and four fitter panels"
         );
         for (name, body) in &panels {
             let rows = body.matches("class=\"gobjr odrow\"").count();
@@ -22448,8 +21691,7 @@ console.log('ok');
     fn fit_quality_medians_weight_every_object_arc_once() {
         // Object A has the plain row and three converged method rows (n_obs 100);
         // object B has the plain row and one (n_obs 10). A median over every row
-        // reads [10, 10, 100 x4] = 100 (the report's lower median); one row per arc
-        // reads [10, 100] = 10.
+        // reads [10, 10, 100 x4] = 100; one row per arc reads [10, 100] = 55.
         let mk = |obj: &str, method: Option<&str>, n: u32| {
             let mut r = synthetic_core_od_row(obj);
             r.channel = "rust".to_string();
@@ -22478,8 +21720,8 @@ console.log('ok');
             "one fit per object arc: {html}"
         );
         assert!(
-            html.contains("median over 2 fit(s); 1 radar fit(s) shown in 1.3 A, not in these medians\">NEO</td><td class=\"od-d\">10</td>"),
-            "the per-arc median n_obs is 10, not the per-row 100: {html}"
+            html.contains("median over 2 fit(s); 1 radar fit(s) shown in 1.3 A, not in these medians\">NEO</td><td class=\"od-d\">55</td>"),
+            "the per-arc median n_obs is 55, not the per-row 100: {html}"
         );
     }
 
@@ -22519,9 +21761,9 @@ console.log('ok');
             core.grss_rms_arcsec = Some(0.4);
             core.grss_reduced_chi2 = Some(1.0);
             core.grss_n_obs_used = Some(91);
-            core.adam_core_converged = Some(true);
-            core.adam_core_reduced_chi2 = Some(1.2);
-            core.adam_core_n_obs_used = Some(92);
+            core.adam_core_rust_converged = Some(true);
+            core.adam_core_rust_reduced_chi2 = Some(1.2);
+            core.adam_core_rust_n_obs_used = Some(92);
             rows.push(core);
         }
         for (o, ok) in [("Apophis", true), ("Bennu", false)] {
@@ -22596,7 +21838,7 @@ console.log('ok');
             "find_orb radar Bennu must not be a fit: {b}"
         );
         // adam-core ran no radar arc: its sub-row says so.
-        let ac = od_panel(&panels, "adam-core/jpl");
+        let ac = od_panel(&panels, "adam-core-rust/jpl");
         for o in ["Apophis", "Bennu"] {
             let r = od_arc_row(ac, o, "+ radar");
             assert!(
@@ -22610,8 +21852,8 @@ console.log('ok');
         assert!(od_arc_row(emp, "Bennu", "+ radar").contains("oc fail"));
     }
 
-    /// `(fit, did not converge, not attempted, total)` from a count phrase such as
-    /// "35 of 55 arcs fit · 2 did not converge · 18 not attempted".
+    /// `(fit, no fit, not attempted, total)` from a count phrase such as
+    /// "35 of 55 arcs fit · 2 no fit · 18 not attempted".
     fn parse_counts(text: &str) -> (usize, usize, usize, usize) {
         let num_before = |marker: &str| -> usize {
             text.find(marker)
@@ -22636,7 +21878,7 @@ console.log('ok');
             .unwrap();
         (
             fit,
-            num_before(" did not converge"),
+            num_before(" no fit"),
             num_before(" not attempted"),
             total,
         )
@@ -22655,7 +21897,7 @@ console.log('ok');
                 + body.matches("class=\"gsub odrow odradar\"").count();
             assert_eq!(listed, 6, "{name}: 4 optical + 2 radar arc rows");
             let head = summary_of(body);
-            let (fit, dnc, na, total) = parse_counts(&head);
+            let (fit, dnc, na, total) = parse_counts(head.split(';').next().unwrap());
             assert_eq!(
                 fit + dnc + na,
                 total,
@@ -22701,20 +21943,22 @@ console.log('ok');
         let head = |key: &str| summary_of(od_panel(&panels, key));
         // empyrean: 5 of 6 fit (Bennu's radar arc did not converge).
         assert!(
-            head("empyrean/jpl")
-                .starts_with("5 of 6 arcs fit \u{b7} 1 did not converge \u{b7} σ_eq"),
+            head("empyrean/jpl").starts_with("5 of 6 arcs fit \u{b7} 1 no fit \u{b7} n "),
             "{}",
             head("empyrean/jpl")
         );
         // find_orb: 3 optical + Apophis radar fit; Bennu radar did not; Ceres never.
-        assert_eq!(
-            head("findorb/jpl"),
-            "4 of 6 arcs fit \u{b7} 1 did not converge \u{b7} 1 not attempted \u{b7} find_orb publishes no covariance, so no closeness metric in this run"
+        assert!(
+            head("findorb/jpl")
+                .starts_with("4 of 6 arcs fit \u{b7} 1 no fit \u{b7} 1 not attempted;"),
+            "{}",
+            head("findorb/jpl")
         );
         // adam-core: no radar arc, so two arcs not attempted, none failed.
-        assert_eq!(
-            head("adam-core/jpl"),
-            "4 of 6 arcs fit \u{b7} 2 not attempted \u{b7} adam-core publishes no closeness metric against JPL in this run"
+        assert!(
+            head("adam-core-rust/jpl").starts_with("4 of 6 arcs fit \u{b7} 2 not attempted;"),
+            "{}",
+            head("adam-core-rust/jpl")
         );
     }
 
@@ -22935,11 +22179,6 @@ console.log('ok');
             offenders.is_empty(),
             "computed row-field keys the dataset projection cannot see: {offenders:?}"
         );
-        // The non-grav coefficient fields are literal names in one table.
-        for f in ["od_a1", "od_a2_sigma", "ic_a3"] {
-            assert!(js_reads_field(&js, f), "NG_FIELDS lost {f}");
-            assert!(dataset_row_fields().contains(&f), "{f} is not projected");
-        }
     }
 
     #[test]
@@ -22956,7 +22195,9 @@ console.log('ok');
         assert_eq!(parsed.len(), rows.len(), "same rows, same order");
         for (p, r) in parsed.iter().zip(&rows) {
             assert!(
-                p.keys().all(|k| listed.contains(k.as_str())),
+                p.keys()
+                    .all(|k| listed.contains(k.as_str())
+                        || DATASET_DERIVED_KEYS.contains(&k.as_str())),
                 "a key outside the list"
             );
             assert_eq!(p["object"], r.object);
@@ -23070,14 +22311,15 @@ console.log('ok');
         let grss = od_panel(&panels, "grss/jpl");
         assert_eq!(
             state_title(&od_arc_row(grss, "Bennu", "+ radar")),
-            "did not converge: GRSS radar fit failed"
+            "no fit: GRSS radar fit failed"
         );
         // find_orb: the coverage floor on a failed radar arc, the not-attempted
         // reason on an object it was never given.
         let fo = od_panel(&panels, "findorb/jpl");
         let t = state_title(&od_arc_row(fo, "Bennu", "+ radar"));
         assert!(
-            t.starts_with("did not converge: find_orb used 10/40 observations"),
+            t.starts_with("no fit: placeholder orbit: find_orb used 10/40 observations (25.0%)")
+                && t.ends_with("placeholder-orbit fallback rather than a fit"),
             "{t}"
         );
         let t = state_title(&od_arc_row(fo, "Ceres", "optical"));
@@ -23089,13 +22331,13 @@ console.log('ok');
         // layup: the flag by name and meaning.
         let lay = od_panel(&panels, "layup/jpl");
         let t = state_title(&od_arc_row(lay, "Bennu", "optical"));
-        assert!(
-            t.starts_with(
-                "did not converge: layup flag 3, FLAG_NO_ROOT_CONVERGED: candidates were produced"
-            ),
-            "{t}"
+        // The reason is shown whole, never cut at its first clause.
+        assert_eq!(
+            t.replace("&#39;", "'"),
+            "no fit: layup flag 3, FLAG_NO_ROOT_CONVERGED: candidates were produced, none \
+             converged; no fit of the arc, so no \u{3c7}\u{b2} is shown (the one the row holds is \
+             a failed candidate's)"
         );
-        assert!(!t.contains("no fit of the arc"), "one short sentence: {t}");
     }
 
     #[test]
@@ -23113,7 +22355,7 @@ console.log('ok');
         }
         let emp = od_panel(&panels, "empyrean/jpl");
         assert!(
-            emp.contains("4 of 5 arcs fit \u{b7} 1 did not converge"),
+            emp.contains("4 of 5 arcs fit \u{b7} 1 no fit"),
             "NEO group summary"
         );
     }
@@ -23149,7 +22391,7 @@ console.log('ok');
         let lay_row = od_arc_row(od_panel(&panels, "layup/jpl"), "Apophis", "optical");
         let t = state_title(&lay_row);
         assert!(
-            t.starts_with("did not converge: layup flag 3, FLAG_NO_ROOT_CONVERGED"),
+            t.starts_with("no fit: layup flag 3, FLAG_NO_ROOT_CONVERGED"),
             "the radar note replaced layup's own reason: {t}"
         );
         assert!(!lay_row.contains("radar observations"), "{lay_row}");
@@ -23159,5 +22401,992 @@ console.log('ok');
             state_title(&grss_row).contains("20 delay and 30 Doppler"),
             "{grss_row}"
         );
+    }
+
+    /// The χ²ᵣ cell of an arcs table shows a value only for an arc the row marks fit. A no-fit
+    /// arc that carries a value shows "—" with the value and the reason in the hover, for every
+    /// tool; a fit keeps its value, a no-fit arc without one stays a plain "—". Run 7 showed
+    /// GRSS's last iterate, 3013496199082407362560.000, on a no-fit arc. Mutation: print
+    /// `fmt_num(c.chi2)` unconditionally again and the Bennu GRSS cell is the number.
+    #[test]
+    fn a_no_fit_arc_shows_a_dash_with_its_last_iterate_in_the_hover() {
+        let mut rows = od_counts_run();
+        for r in rows
+            .iter_mut()
+            .filter(|r| r.channel == "core" && r.test_type == "orbit_determination")
+        {
+            match r.object.as_str() {
+                "Bennu" => {
+                    r.grss_converged = Some(false);
+                    r.grss_error = Some("GRSS LSQ did not converge".into());
+                    r.grss_reduced_chi2 = Some(3.013_496_199_082_407e21);
+                }
+                "Didymos" => {
+                    r.grss_converged = Some(false);
+                    r.grss_error = Some("GRSS LSQ did not converge".into());
+                    r.grss_reduced_chi2 = None;
+                }
+                "Apophis" => r.grss_reduced_chi2 = Some(1.234_56),
+                _ => {}
+            }
+        }
+        let panels = od_counts_panels(&rows);
+        let grss = od_panel(&panels, "grss/jpl");
+        let bennu = od_arc_row(grss, "Bennu", "optical");
+        assert!(bennu.contains("oc fail"), "{bennu}");
+        assert!(
+            bennu.contains(
+                "<td class=\"od-d\" title=\"no fit: did not converge; last-iterate χ²ᵣ 3.01e21\">—</td>"
+            ),
+            "{bennu}"
+        );
+        assert!(!bennu.contains("3013496"), "{bennu}");
+        // A fit keeps its number; a no-fit arc with no value is a plain dash.
+        assert!(od_arc_row(grss, "Apophis", "optical").contains(">1.235<"));
+        let didymos = od_arc_row(grss, "Didymos", "optical");
+        assert!(
+            didymos.contains("oc fail") && !didymos.contains("last-iterate"),
+            "{didymos}"
+        );
+        // The value formatter: three significant figures, scientific from 1e6 up.
+        assert_eq!(no_fit_value_text(3.013e21), "3.01e21");
+        assert_eq!(no_fit_value_text(1_234_567.0), "1.23e6");
+        assert_eq!(no_fit_value_text(12.3456), "12.3");
+        assert_eq!(no_fit_value_text(0.5), "0.500");
+    }
+
+    /// One find_orb fit rule on the whole page: a result under find_orb's coverage floor is a
+    /// placeholder orbit, so the overview count, the per-object grid, and the population
+    /// convergence count all read it as no fit (run 7 counted 2008 TC3's 2 of 883 observations as
+    /// a fit in each), and "find_orb publishes no covariance" is gone: the page says what it says
+    /// of every other external tool. Mutation: make `findorb_no_fit_reason` ignore the coverage
+    /// floor and the overview count is 4/6, not 3/6.
+    #[test]
+    fn a_find_orb_placeholder_orbit_is_not_a_fit_anywhere_on_the_page() {
+        let mut rows = od_counts_run();
+        for r in rows
+            .iter_mut()
+            .filter(|r| r.channel == "core" && r.test_type == "orbit_determination")
+        {
+            if r.object == "Didymos" {
+                r.findorb_rms_residual = Some(0.012);
+                r.findorb_n_obs_used = Some(2);
+                r.findorb_n_obs_rejected = Some(881);
+            }
+        }
+        // The overview groups objects by the population their propagation rows name.
+        for o in ["Apophis", "Bennu", "Didymos", "Ceres"] {
+            let mut p = conv_od_row(o, "rust", "propagation");
+            p.dt_days = 10.0;
+            rows.push(p);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("report.html");
+        generate_report(&rows, &[], &out, None, None, &[], &[], None).unwrap();
+        let html = std::fs::read_to_string(&out).unwrap();
+        // Overview, in arcs (the arcs blocks' own counts): of 6 arcs, find_orb fit Apophis and
+        // Bennu (optical) and Apophis (radar); Didymos and Bennu's radar arc are placeholders.
+        let pop = html.find("id=\"od-arcs-pop\"").unwrap();
+        let pop = &html[pop..pop + html[pop..].find("</table>").unwrap()];
+        assert!(
+            pop.contains("<td class=\"od-d\">3/6</td>"),
+            "find_orb's count must be 3/6 arcs: {pop}"
+        );
+        // The convergence grid: a ran-but-no-fit with the placeholder reason, never "converged" and
+        // never "not attempted".
+        assert!(
+            html.contains("no fit: placeholder orbit: find_orb used 2/883"),
+            "Didymos's find_orb arc names the placeholder"
+        );
+        assert!(
+            !html.contains("find_orb publishes no covariance")
+                && !html.contains("publishes no covariance, so")
+                && !html.contains("converged \u{b7} publishes no covariance")
+                && !html.contains("publishes no covariance in this run"),
+            "the find_orb no-covariance statement is false and gone"
+        );
+    }
+
+    /// `cov_pathology` compares the joint d² with the marginal in ONE basis: a
+    /// record built by `compare_cart` (every field Cartesian) agrees with itself.
+    #[test]
+    fn a_cartesian_record_has_joint_and_marginal_in_the_same_basis() {
+        let mut fit = [[0.0; 6]; 6];
+        let mut jpl = [[0.0; 6]; 6];
+        for i in 0..6 {
+            fit[i][i] = 1.0e-6;
+            jpl[i][i] = 1.0e-6;
+        }
+        // A pure-diagonal pair: joint == marginal, so no CORRELATION call can come
+        // from mixing bases.
+        let c = crate::orbit_compare::compare_cart(
+            "x",
+            "sbdb",
+            60000.0,
+            ([1.0, 0.0, 0.0, 0.0, 0.01, 0.0], Some(fit)),
+            ([1.002, 0.0, 0.0, 0.0, 0.01, 0.0], Some(jpl)),
+        );
+        assert_eq!(c.repr, "cartesian_icrf_ssb");
+        assert!(
+            (c.mahalanobis_d2_marginal - c.mahalanobis_d2_combined_metric).abs() < 1e-9,
+            "{c:?}"
+        );
+        assert!(
+            (c.delta[0] - (-0.002)).abs() < 1e-12,
+            "the delta is Cartesian"
+        );
+        assert_ne!(cov_pathology(&c), "CORRELATION");
+        // A correlated pair (off-diagonal), joint >> marginal, is the CORRELATION call,
+        // in the same basis.
+        let mut cf = fit;
+        cf[0][3] = 0.99e-6;
+        cf[3][0] = 0.99e-6;
+        let mut cr = jpl;
+        cr[0][3] = 0.99e-6;
+        cr[3][0] = 0.99e-6;
+        let d = crate::orbit_compare::compare_cart(
+            "x",
+            "sbdb",
+            60000.0,
+            ([1.0, 0.0, 0.0, 0.0, 0.0, 0.0], Some(cf)),
+            ([1.01, 0.0, 0.0, 0.0, 0.0, 0.0], Some(cr)),
+        );
+        assert!(
+            d.mahalanobis_d2_combined_metric > 4.0 * d.mahalanobis_d2_marginal,
+            "{d:?}"
+        );
+        assert!(d.sigma_equiv_combined >= 1.0);
+        assert_eq!(cov_pathology(&d), "CORRELATION");
+    }
+
+    /// The pathology fingerprint gates and fingerprints on the one Keplerian d² it reads, never
+    /// on the Cartesian σ_eq: a record whose sidecar σ_eq is NaN (the Cartesian score is
+    /// missing) still gets its d² call, and a missing d² says its true reason. Mutation: gate on
+    /// `sigma_equiv_combined` again and both asserts fail.
+    #[test]
+    fn the_pathology_gate_reads_the_d2_it_fingerprints() {
+        let mut c = crate::orbit_compare::compare_cart(
+            "x",
+            "sbdb",
+            60000.0,
+            ([1.0, 0.0, 0.0, 0.0, 0.01, 0.0], None),
+            ([1.0, 0.0, 0.0, 0.0, 0.01, 0.0], None),
+        );
+        // No d² at all: the true reason, not an SPD claim about Σ_ref alone.
+        c.mahalanobis_d2_combined_metric = f64::NAN;
+        assert_eq!(cov_pathology(&c), "no metric (Σ_fit+Σ_ref not SPD)");
+        // A Cartesian σ_eq of 0.2 (or missing) does not decide the Keplerian d² call.
+        c.mahalanobis_d2_combined_metric = 60.0; // sqrt(60/6) = 3.16
+        c.mahalanobis_d2_marginal = 59.0;
+        c.principal_axis_rotation_deg = 0.0;
+        c.sigma_equiv_combined = 0.2;
+        assert_eq!(cov_pathology(&c), "scale-only");
+        c.sigma_equiv_combined = f64::NAN;
+        assert_eq!(cov_pathology(&c), "scale-only");
+        // And a d² under 6 is CONSISTENT whatever the Cartesian score says.
+        c.mahalanobis_d2_combined_metric = 3.0;
+        c.sigma_equiv_combined = 50.0;
+        assert_eq!(cov_pathology(&c), "CONSISTENT");
+    }
+
+    /// empyrean's configuration states the span of the objects' own catalog epochs, not one modal
+    /// epoch (each object's is in the table below it). Mutation: return to the modal epoch and the
+    /// span vanishes.
+    #[test]
+    fn the_configuration_states_the_span_of_the_catalog_epochs() {
+        let row = |obj: &str, epoch: f64| {
+            let mut r = ValidationResult::empty();
+            r.object = obj.to_string();
+            r.test_type = "propagation".to_string();
+            r.epoch_mjd_tdb = epoch;
+            r
+        };
+        let rows = vec![
+            row("Bennu", 60462.0),
+            row("2P/Encke", 54746.0),
+            row("Bennu", 60462.0),
+        ];
+        let html = part1_facts_rows(&part1_facts(&rows));
+        assert!(html.contains(">MJD 54746.0 to 60462.0 TDB<"), "{html}");
+        let one = part1_facts_rows(&part1_facts(&[row("Bennu", 60462.0)]));
+        assert!(one.contains(">MJD 60462.0 TDB<"), "{one}");
+    }
+
+    // ── The flagged-fit state of the OD convergence matrix ─────────────────
+
+    const LISTED_REF: &str = "pin/v0.11.1-validate";
+    const RADAR_NOTE: &str = "core: not run; this runner has no orbit_determination_radar arm";
+
+    /// 96P's rows as run 6 carries them: the core runner's fit with
+    /// `od_converged = false` (its acceptance verdict), the bindings with the
+    /// same fit.
+    fn flagged_96p_rows() -> Vec<ValidationResult> {
+        let note = crate::plan::catalog_note_of("96P/Machholz");
+        assert!(!note.is_empty(), "96P is in the catalog");
+        let mk = |channel: &str, converged: Option<bool>| {
+            let mut r = method_row(
+                "96P/Machholz",
+                channel,
+                "first_order",
+                "orbit_determination",
+            );
+            r.notes = note.to_string();
+            r.emp_pos_au = Some([1.25, -0.5, 0.125]);
+            r.od_iterations = Some(9);
+            r.od_rms_combined_arcsec = Some(1.2090485434250027);
+            r.od_reduced_chi2 = Some(1.09);
+            r.od_converged = converged;
+            r
+        };
+        vec![
+            mk("core", Some(false)),
+            mk("c", None),
+            mk("cli", None),
+            mk("python", Some(true)),
+            mk("rust", Some(true)),
+        ]
+    }
+
+    /// The `<td>` cells of one object's row in the matrix, after the name cell,
+    /// in column order (core, c, cli, python, rust).
+    fn matrix_row_cells(html: &str, label: &str) -> Vec<String> {
+        let start = html
+            .find(&format!(">{label}</td>"))
+            .unwrap_or_else(|| panic!("no row for {label}"));
+        let row = &html[start..html[start..].find("</tr>").map(|e| start + e).unwrap()];
+        row.split("</td>")
+            .skip(1)
+            .filter(|c| c.contains("<td"))
+            .map(|c| c.to_string())
+            .collect()
+    }
+
+    fn title_of(cell: &str) -> String {
+        let t = cell.split("title=\"").nth(1).expect("a title");
+        t[..t.find('"').unwrap()]
+            .replace("&#39;", "'")
+            .replace("&quot;", "\"")
+            .replace("&amp;", "&")
+    }
+
+    const FLAGGED_96P_HOVER: &str = "fit, flagged: 9 iterations, RMS 1.209\u{2033}, reduced \u{3c7}\u{b2} 1.09. The engine's acceptance check did not pass this fit; the core runner records that verdict in place of convergence and gives no reason.";
+
+    /// A core fit with `od_converged = false` on a listed core version renders
+    /// the flag with its count and the mockup's hover, 96P's numbers exact.
+    /// Mutation: drop the flagged branch and the core cell is a no-fit cross.
+    #[test]
+    fn a_flagged_core_fit_on_a_listed_version_renders_the_flag_and_the_hover() {
+        let html = build_convergence_matrix_html_for(&flagged_96p_rows(), LISTED_REF);
+        let cells = matrix_row_cells(&html, "96P/Machholz");
+        assert!(
+            cells[0].ends_with("<span class=\"ff\">&#9873;</span> 9"),
+            "{}",
+            cells[0]
+        );
+        assert_eq!(
+            title_of(&cells[0]),
+            format!(
+                "{FLAGGED_96P_HOVER} c, cli, python and rust carry the same fit, shown as converged."
+            )
+        );
+        // The bindings stay converged, with the same count.
+        for c in &cells[1..] {
+            assert!(c.contains("&#10003; 9"), "{c}");
+        }
+        // The legend names the flag and the unsupported mark.
+        assert!(html.contains("</span> fit, flagged</span>"));
+        assert!(html.contains("&#8856;</span> unsupported</span>"));
+        assert!(html.contains("a fit the core runner flags shows a flag and its iteration count"));
+    }
+
+    /// The bindings sentence names only the columns that render converged and
+    /// carry the same fit bit for bit. Mutation: compare positions with a
+    /// tolerance, or skip the converged check, and a case below fails.
+    #[test]
+    fn the_flagged_hover_names_only_the_bindings_that_carry_the_same_fit() {
+        let hover = |mutate: &dyn Fn(&mut Vec<ValidationResult>)| {
+            let mut rows = flagged_96p_rows();
+            mutate(&mut rows);
+            let html = build_convergence_matrix_html_for(&rows, LISTED_REF);
+            title_of(&matrix_row_cells(&html, "96P/Machholz")[0])
+        };
+        let ch = |rows: &mut Vec<ValidationResult>, c: &str| {
+            rows.iter().position(|r| r.channel == c).unwrap()
+        };
+        // One binding with a different position (one ulp) is left out.
+        let h = hover(&|rows| {
+            let i = ch(rows, "cli");
+            let mut p = rows[i].emp_pos_au.unwrap();
+            p[0] = f64::from_bits(p[0].to_bits() + 1);
+            rows[i].emp_pos_au = Some(p);
+        });
+        assert!(
+            h.ends_with(" c, python and rust carry the same fit, shown as converged."),
+            "{h}"
+        );
+        // A binding with another iteration count is left out.
+        let h = hover(&|rows| {
+            let i = ch(rows, "c");
+            rows[i].od_iterations = Some(10);
+        });
+        assert!(
+            h.ends_with(" cli, python and rust carry the same fit, shown as converged."),
+            "{h}"
+        );
+        // A binding that does not render converged is left out.
+        let h = hover(&|rows| {
+            let i = ch(rows, "python");
+            rows[i].od_converged = Some(false);
+            rows[i].od_iterations = None;
+            rows[i].od_rms_combined_arcsec = None;
+        });
+        assert!(
+            h.ends_with(" c, cli and rust carry the same fit, shown as converged."),
+            "{h}"
+        );
+        // One name.
+        let h = hover(&|rows| {
+            for c in ["c", "cli", "python"] {
+                let i = ch(rows, c);
+                rows[i].emp_pos_au = Some([9.0, 9.0, 9.0]);
+            }
+        });
+        assert!(
+            h.ends_with(" rust carries the same fit, shown as converged."),
+            "{h}"
+        );
+        // None: the sentence is dropped, the hover stays.
+        let h = hover(&|rows| {
+            for c in ["c", "cli", "python", "rust"] {
+                let i = ch(rows, c);
+                rows[i].emp_pos_au = Some([9.0, 9.0, 9.0]);
+            }
+        });
+        assert_eq!(h, FLAGGED_96P_HOVER);
+        // No reduced chi-square: that clause is dropped, not the hover.
+        let h = hover(&|rows| {
+            let i = ch(rows, "core");
+            rows[i].od_reduced_chi2 = None;
+        });
+        assert!(
+            h.starts_with(
+                "fit, flagged: 9 iterations, RMS 1.209\u{2033}. The engine's acceptance check"
+            ),
+            "{h}"
+        );
+    }
+
+    /// An unlisted runner ref keeps the flag as written: a no-fit cross with
+    /// only the runner-appended reason, no flag in the legend. Mutation: list
+    /// every ref and these fail.
+    #[test]
+    fn an_unlisted_runner_ref_renders_the_flag_as_written() {
+        for reference in ["pin/v0.11.1-validate-2", "v0.11.1", "", "main"] {
+            let html = build_convergence_matrix_html_for(&flagged_96p_rows(), reference);
+            let core = &matrix_row_cells(&html, "96P/Machholz")[0];
+            assert!(
+                core.contains("&#10007;") && !core.contains("&#9873;"),
+                "{reference:?}: {core}"
+            );
+            assert_eq!(
+                title_of(core),
+                "ran, no fit (no reason recorded on the row)"
+            );
+            assert!(!html.contains("fit, flagged</span>"), "{reference:?}");
+            assert!(!html.contains("shows a flag and its iteration count"));
+            // The unsupported line is always there.
+            assert!(html.contains("</span> unsupported</span>"));
+        }
+        // Text the runner appended is the reason; the catalog note never is.
+        let mut rows = flagged_96p_rows();
+        rows[0].notes = format!("{}; core FAIL: fit refused", rows[0].notes);
+        let html = build_convergence_matrix_html_for(&rows, "v0.11.1");
+        let core = &matrix_row_cells(&html, "96P/Machholz")[0];
+        assert_eq!(title_of(core), "no fit: core FAIL: fit refused");
+    }
+
+    fn radar_core_rows() -> Vec<ValidationResult> {
+        let mut rust = method_row(
+            "Apophis",
+            "rust",
+            "first_order",
+            "orbit_determination_radar",
+        );
+        rust.od_converged = Some(true);
+        let mut core = method_row(
+            "Apophis",
+            "core",
+            "first_order",
+            "orbit_determination_radar",
+        );
+        core.emp_pos_au = None;
+        core.notes = format!("{}; {RADAR_NOTE}", crate::plan::catalog_note_of("Apophis"));
+        vec![core, rust]
+    }
+
+    /// The core radar row on a listed version is not attempted, with the
+    /// runner's own text; on another version it is a no-fit cross whose reason
+    /// is not the catalog note. Mutation: key the radar branch on nothing and
+    /// the unlisted half fails.
+    #[test]
+    fn core_radar_is_not_attempted_on_a_listed_version_only() {
+        let html = build_convergence_matrix_html_for(&radar_core_rows(), LISTED_REF);
+        let core = &matrix_row_cells(&html, "Apophis (+ radar)")[0];
+        assert!(core.contains("&mdash;"), "{core}");
+        assert_eq!(title_of(core), format!("not attempted: {RADAR_NOTE}"));
+        let html = build_convergence_matrix_html_for(&radar_core_rows(), "pin/v0.11.1-validate-2");
+        let core = &matrix_row_cells(&html, "Apophis (+ radar)")[0];
+        assert!(core.contains("&#10007;"), "{core}");
+        let t = title_of(core);
+        assert!(t.contains(RADAR_NOTE), "{t}");
+        assert!(
+            !t.contains(crate::plan::catalog_note_of("Apophis")),
+            "the catalog note is never a reason: {t}"
+        );
+    }
+
+    /// The catalog note is stripped as an exact prefix, also when it contains
+    /// the separator (C/2023 A3's does). Mutation: split on `; ` and the A3
+    /// case returns half the catalog note.
+    #[test]
+    fn the_runner_text_is_what_follows_the_exact_catalog_note() {
+        let a3 = crate::plan::catalog_note_of("C/2023 A3");
+        assert!(a3.contains("; "), "A3's catalog note carries the separator");
+        let mut r = ValidationResult::empty();
+        r.object = "C/2023 A3".to_string();
+        r.notes = format!("{a3}; core FAIL: x; y");
+        assert_eq!(runner_appended_text(&r).as_deref(), Some("core FAIL: x; y"));
+        r.notes = a3.to_string();
+        assert_eq!(runner_appended_text(&r), None, "nothing appended");
+        r.notes = format!("  {a3}  ");
+        assert_eq!(runner_appended_text(&r), None);
+        // Notes that do not begin with the catalog note are the runner's whole.
+        r.notes = "singular normal matrix".to_string();
+        assert_eq!(
+            runner_appended_text(&r).as_deref(),
+            Some("singular normal matrix")
+        );
+        // A catalog note that is only a prefix of a word is not stripped.
+        r.notes = format!("{a3}x");
+        assert_eq!(runner_appended_text(&r), Some(format!("{a3}x")));
+        // The rendered cell on A3: no catalog text in the hover.
+        let mut core = method_row("C/2023 A3", "core", "first_order", "orbit_determination");
+        core.od_converged = Some(false);
+        // A refusal delivers no orbit (a row that did is a flagged fit on a listed ref).
+        core.emp_pos_au = None;
+        core.notes = a3.to_string();
+        let html = build_convergence_matrix_html(&[core]);
+        let t = title_of(&matrix_row_cells(&html, "C/2023 A3")[0]);
+        assert_eq!(t, "ran, no fit (no reason recorded on the row)");
+    }
+
+    /// A flagged fit counts as a fit; a no-fit cross does not. Mutation: drop
+    /// `Flagged` from `is_fit` and this fails.
+    #[test]
+    fn a_flagged_fit_counts_as_a_fit() {
+        let flagged = ConvergenceCell::Flagged {
+            iterations: Some(9),
+            rms_arcsec: Some(1.2),
+            reduced_chi2: None,
+            same_fit_in: Vec::new(),
+        };
+        assert!(flagged.is_fit());
+        assert!(ConvergenceCell::Converged { iterations: None }.is_fit());
+        assert!(!ConvergenceCell::NotConverged { reason: None }.is_fit());
+        assert!(
+            !ConvergenceCell::NotAttempted {
+                reason: String::new()
+            }
+            .is_fit()
+        );
+    }
+
+    /// The gate lists runner refs exactly, and the ref the report compiles in
+    /// is the one Cargo.toml names. Mutation: change the manifest's ref, or
+    /// make the gate a prefix match, and this fails.
+    #[test]
+    fn the_gate_lists_runner_refs_and_the_compiled_ref_is_the_manifest_ref() {
+        assert!(core_runner_records_acceptance_verdict(
+            "pin/v0.11.1-validate"
+        ));
+        for other in ["pin/v0.11.1-validate-2", "v0.11.1", "pin/v0.11.1", ""] {
+            assert!(!core_runner_records_acceptance_verdict(other), "{other}");
+        }
+        let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+            .expect("Cargo.toml");
+        let table = manifest
+            .split("[package.metadata.empyrean-validation]")
+            .nth(1)
+            .expect("the metadata table");
+        let line = table
+            .lines()
+            .find(|l| l.trim_start().starts_with("reference-core-ref"))
+            .expect("the key");
+        let named = line.split('"').nth(1).expect("a quoted ref");
+        assert!(!named.is_empty());
+        assert_eq!(REFERENCE_CORE_REF, named);
+    }
+
+    /// GRSS's no-start cell hovers with one `not attempted: ` prefix. Mutation:
+    /// put the prefix back in the no_start reason and the hover doubles it.
+    #[test]
+    fn a_grss_no_start_hover_has_one_not_attempted_prefix() {
+        let mut core = method_row("Hygiea", "core", "first_order", "orbit_determination");
+        core.od_converged = Some(true);
+        core.grss_error = Some("no start: no measured IOD scale".to_string());
+        core.grss_error_kind = Some("no_start".to_string());
+        let html = build_convergence_matrix_html(&[core]);
+        let cells = matrix_row_cells(&html, "Hygiea");
+        let grss = cells.last().unwrap();
+        assert_eq!(
+            title_of(grss),
+            "not attempted: no start: no measured IOD scale"
+        );
+    }
+
+    // ── One fit rule and the tool's own reason everywhere (item tests) ─────
+
+    /// Item 1. find_orb's own error is a ran-but-no-fit arc with its text as the reason in the
+    /// arcs block (count and cell), the convergence grid, the by-object table and the overview,
+    /// never "not attempted", and the page no longer claims the merge has no failure marker.
+    /// Mutation: drop `findorb_failure_reason` from `findorb_no_fit_reason` and the arc is "not
+    /// attempted" again.
+    #[test]
+    fn a_find_orb_error_is_a_ran_but_no_fit_arc_on_every_surface() {
+        let mut rows = od_counts_run();
+        let mut rust = conv_od_row("2024 BX1", "rust", "orbit_determination");
+        rust.od_converged = Some(true);
+        rust.n_obs_used = Some(30);
+        rows.push(rust);
+        let mut core = conv_od_row("2024 BX1", "core", "orbit_determination");
+        core.findorb_error = Some("find_orb produced no solution (see log above)".to_string());
+        rows.push(core);
+        for o in ["Apophis", "Bennu", "Didymos", "Ceres", "2024 BX1"] {
+            let mut p = conv_od_row(o, "rust", "propagation");
+            p.dt_days = 10.0;
+            rows.push(p);
+        }
+        // Arcs block: 4 fit, 2 no fit (Bennu's radar placeholder and the error), 1 not attempted.
+        let panels = od_counts_panels(&rows);
+        let fo = od_panel(&panels, "findorb/jpl");
+        assert_eq!(
+            summary_of(fo)
+                .split(';')
+                .next()
+                .unwrap()
+                .split(" · ")
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" · "),
+            "4 of 7 arcs fit · 2 no fit · 1 not attempted"
+        );
+        let t = state_title(&od_arc_row(fo, "2024 BX1", "optical"));
+        assert_eq!(t, "no fit: find_orb produced no solution");
+        // The convergence grid says the same, and the old wording is gone.
+        let grid = build_convergence_matrix_html(&rows);
+        assert!(
+            grid.contains("no fit: find_orb produced no solution\""),
+            "grid"
+        );
+        assert!(!grid.contains("failure marker"));
+        // The whole page: the by-object table's cell and the overview's count.
+        let html = render_rows(&rows);
+        assert!(
+            html.contains("no fit: find_orb produced no solution\""),
+            "convergence grid on the page"
+        );
+        assert!(!html.contains("failure marker") && !html.contains("see log above"));
+        assert!(
+            html.contains("<td class=\"od-d\">4/7</td>"),
+            "find_orb's arcs, by population"
+        );
+    }
+
+    /// find_orb's propagations start from the catalog state, not from its fit: an object whose fit
+    /// is a placeholder orbit keeps them. Mutation: withhold on the fit's coverage and this fails.
+    #[test]
+    fn a_placeholder_fit_does_not_take_find_orbs_propagations_away() {
+        let mut rows = pair_test_rows();
+        for r in rows.iter_mut().filter(|r| r.channel == "core") {
+            r.findorb_vs_horizons_km = Some(7.0);
+        }
+        let mut od = conv_od_row("Apophis", "core", "orbit_determination");
+        od.findorb_rms_residual = Some(0.012);
+        od.findorb_n_obs_used = Some(2);
+        od.findorb_n_obs_rejected = Some(881);
+        rows.push(od);
+        let html = build_prop_agreement_grid(&rows, &[]);
+        let panel = pair_panel_span(&html, "h1-prop", "findorb", "jpl");
+        let at = panel.find(">Apophis<").expect("Apophis row");
+        let row = &panel[at..at + panel[at..].find("</tr>").unwrap()];
+        assert!(row.contains("class=\"gc gb"), "{row}");
+        assert!(!row.contains("placeholder"), "{row}");
+    }
+
+    /// Item 3 (contract). The page carries the gate as the server computes it, and the
+    /// client-side outcome table, run under node, reads a core row's `od_converged = false` by
+    /// the grid's rule: a delivered position on a listed ref is "fit, flagged" (with what the
+    /// row holds), anything else the flag as written. Mutation: drop the flagged branch from
+    /// `renderMethodOutcome` and the first assert fails; inject `false` and the second fails.
+    #[test]
+    fn the_client_outcome_table_reads_the_core_verdict_by_the_grids_rule() {
+        let html = render_rows(&pair_test_rows());
+        assert!(
+            html.contains(&format!("const CORE_RECORDS_VERDICT = {};", core_gate())),
+            "the page carries the server's gate"
+        );
+        assert!(!html.contains("CORE_RECORDS_VERDICT_JSON"));
+        // The server rule, every case.
+        let mk = |channel: &str, converged: Option<bool>, pos: bool| {
+            let mut r = method_row("A", channel, "first_order", "orbit_determination");
+            r.od_converged = converged;
+            if !pos {
+                r.emp_pos_au = None;
+            }
+            r
+        };
+        assert!(core_flagged_fit(&mk("core", Some(false), true), true));
+        assert!(!core_flagged_fit(&mk("core", Some(false), true), false));
+        assert!(!core_flagged_fit(&mk("core", Some(false), false), true));
+        assert!(!core_flagged_fit(&mk("core", Some(true), true), true));
+        assert!(!core_flagged_fit(&mk("python", Some(false), true), true));
+        assert!(core_od_is_fit(&mk("core", Some(true), false), false));
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "node is not on this CI runner image: the client table test cannot run"
+            );
+            eprintln!("node not found: skipping the client outcome-table test locally");
+            return;
+        }
+        let mut with_iter = mk("core", Some(false), true);
+        with_iter.object = "WithCounts".to_string();
+        with_iter.od_iterations = Some(9);
+        with_iter.od_rms_combined_arcsec = Some(1.209);
+        with_iter.od_reduced_chi2 = Some(1.09);
+        let mut bare = mk("core", Some(false), true);
+        bare.object = "NoCounts".to_string();
+        let mut refused = mk("core", Some(false), false);
+        refused.object = "Refused".to_string();
+        refused.notes = "uncertainty method SecondOrder has no honest implementation on determine_object (a whole sentence)"
+            .to_string();
+        let mut silent = mk("core", Some(false), false);
+        silent.object = "Silent".to_string();
+        silent.notes = String::new();
+        let mut python = mk("python", Some(false), true);
+        python.object = "Binding".to_string();
+        let mut ok = mk("core", Some(true), true);
+        ok.object = "Converged".to_string();
+        let list = [with_iter, bare, refused, silent, python, ok];
+        let run = |gate: bool| -> String {
+            // The rows the page fetches: the dataset projection under the gate.
+            let rows: serde_json::Value =
+                serde_json::from_str(&project_dataset_json(&list, gate).unwrap()).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let script = dir.path().join("outcome.js");
+            let js = format!(
+                "const METHOD_ORDER = ['none','first_order','second_order','auto','sigma_point','monte_carlo','gaussian_mixture'];\n\
+                 const results = {};\n\
+                 const store = {{}};\n\
+                 const document = {{ getElementById: (id) => (store[id] = store[id] || {{ innerHTML: '' }}) }};\n\
+                 {}\n\
+                 console.log(store['method-outcome-body'].innerHTML);\n",
+                rows,
+                method_render_js(gate)
+            );
+            std::fs::write(&script, js).unwrap();
+            let out = std::process::Command::new("node")
+                .arg(&script)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let cell = |out: &str, obj: &str| -> String {
+            let at = out
+                .find(&format!(">{obj}</td>"))
+                .unwrap_or_else(|| panic!("{obj}"));
+            out[at..at + out[at..].find("</tr>").unwrap()].to_string()
+        };
+        let on = run(true);
+        let full = cell(&on, "WithCounts");
+        assert!(
+            full.contains("fit, flagged") && full.contains(
+                "fit, flagged: 9 iterations, RMS 1.209\u{2033}, reduced \u{3c7}\u{b2} 1.09. The engine's acceptance check did not pass this fit; the core runner records that verdict in place of convergence and gives no reason."
+            ),
+            "{full}"
+        );
+        let bare_cell = cell(&on, "NoCounts");
+        assert!(
+            bare_cell.contains("title=\"fit, flagged. The engine's acceptance check"),
+            "{bare_cell}"
+        );
+        // A row the engine refused is "not delivered" with the runner's whole reason, and a
+        // row with no appended text says the runner recorded none.
+        let refused_cell = cell(&on, "Refused");
+        assert!(
+            refused_cell.contains("not delivered")
+                && !refused_cell.contains("did not converge")
+                && refused_cell.contains("title=\"uncertainty method SecondOrder has no honest implementation on determine_object (a whole sentence)\"")
+                && refused_cell.contains("title=\"uncertainty method SecondOrder")
+                && !refused_cell.contains(">uncertainty method SecondOrder"),
+            "{refused_cell}"
+        );
+        let silent_cell = cell(&on, "Silent");
+        assert!(
+            silent_cell.contains("not delivered")
+                && silent_cell.contains("the core runner recorded no reason"),
+            "{silent_cell}"
+        );
+        assert!(cell(&on, "Binding").contains("did not converge"));
+        assert!(cell(&on, "Converged").contains("fit converged"));
+        // An unlisted ref reads the flag as written.
+        let off = run(false);
+        assert!(cell(&off, "WithCounts").contains("did not converge"));
+        assert!(cell(&off, "Refused").contains("did not converge"));
+        assert!(!off.contains("not delivered"));
+        assert!(!off.contains("fit, flagged"));
+    }
+
+    /// Item 3 (delivery tallies). A flagged core row delivers its fit on a listed ref; a core
+    /// refusal (no position) does not. Mutation: drop the `core_flagged_fit` arm in
+    /// `od_delivery` and the flagged row is "not delivered" again.
+    #[test]
+    fn a_flagged_core_row_delivers_its_fit_in_the_delivery_tallies() {
+        let mut flagged = method_row("A", "core", "first_order", "orbit_determination");
+        flagged.od_converged = Some(false);
+        assert_eq!(od_delivery(&flagged), Delivery::Delivered);
+        flagged.emp_pos_au = None;
+        assert_eq!(od_delivery(&flagged), Delivery::NotDelivered);
+        let mut other = method_row("A", "python", "first_order", "orbit_determination");
+        other.od_converged = Some(false);
+        assert_eq!(od_delivery(&other), Delivery::NotDelivered);
+    }
+
+    /// Item 4. The overview and the population counts are arcs, the very counts the arcs blocks
+    /// state, never rows across the uncertainty methods. Extra method rows must not move them.
+    /// Mutation: make `arcs_fit` return the not-fit count and both asserts fail.
+    #[test]
+    fn the_overview_and_population_counts_are_arcs_not_rows() {
+        let mut rows = od_counts_run();
+        // The method axis: the same arcs again, once per method row.
+        let tagged: Vec<ValidationResult> = rows
+            .iter()
+            .filter(|r| r.test_type == "orbit_determination")
+            .map(|r| {
+                let mut t = r.clone();
+                t.propagation_uncertainty = Some("first_order_detection_on".to_string());
+                t
+            })
+            .collect();
+        rows.extend(tagged);
+        for o in ["Apophis", "Bennu", "Didymos", "Ceres"] {
+            let mut p = conv_od_row(o, "rust", "propagation");
+            p.dt_days = 10.0;
+            if o == "Ceres" {
+                p.population = "MBA".to_string();
+            }
+            rows.push(p);
+        }
+        let html = render_rows(&rows);
+        // 6 arcs: empyrean fit 5, find_orb fit 3 (Bennu's radar arc is a placeholder, Didymos fit...).
+        assert!(
+            html.contains(
+                "gobjname\">all</td><td class=\"od-d\">5/6</td><td class=\"od-d\">4/6</td>"
+            ),
+            "every fitter's arcs, empyrean's then find_orb's"
+        );
+        let panels = od_counts_panels(&rows);
+        let fo = summary_of(od_panel(&panels, "findorb/jpl"));
+        assert!(fo.starts_with("4 of 6 arcs fit"), "{fo}");
+        // Population cells: NEO has 3 optical + 2 radar arcs, find_orb fit 4 of them.
+        assert!(
+            html.contains("<td class=\"od-d\">4/5</td>"),
+            "NEO population"
+        );
+    }
+
+    /// Item 5. layup's reason is shown whole in the arcs hover, an `layup_error` is the reason
+    /// when present (no flag, no re-run advice, no claim of a χ² the row does not hold), and a
+    /// flag with no name says so without advice. Mutation: drop the `layup_error` early return
+    /// and the cell says "returned flag ≠ 0" again.
+    #[test]
+    fn a_layup_reason_is_whole_and_an_error_is_the_reason() {
+        let mut err = conv_od_row("Eros", "core", "orbit_determination");
+        err.layup_converged = Some(false);
+        err.layup_error = Some("orbitfit exit 1: ValueError: too many rows".to_string());
+        match layup_convergence_cell(&err) {
+            ConvergenceCell::NotConverged { reason } => {
+                assert_eq!(
+                    reason.as_deref(),
+                    Some("orbitfit exit 1: ValueError: too many rows")
+                );
+            }
+            _ => panic!("an error is a ran-but-no-fit arc"),
+        }
+        // A flag-4 arc with no chi-square on the row claims none.
+        let mut flag = conv_od_row("X", "core", "orbit_determination");
+        flag.layup_converged = Some(false);
+        flag.layup_flag = Some(4);
+        flag.layup_flag_name = Some("FLAG_BUILDUP_FAILED".to_string());
+        flag.layup_flag_meaning =
+            Some("primary interval converged; the incremental build-up did not".to_string());
+        let ConvergenceCell::NotConverged { reason: Some(why) } = layup_convergence_cell(&flag)
+        else {
+            panic!("a flag-4 arc is no fit");
+        };
+        assert_eq!(
+            why,
+            "layup flag 4, FLAG_BUILDUP_FAILED: primary interval converged; the incremental \
+             build-up did not; no fit of the arc"
+        );
+        flag.layup_flag_name = None;
+        flag.layup_flag_meaning = None;
+        let ConvergenceCell::NotConverged { reason: Some(why) } = layup_convergence_cell(&flag)
+        else {
+            panic!();
+        };
+        assert!(!why.contains("re-run"), "{why}");
+        flag.layup_flag = None;
+        let ConvergenceCell::NotConverged { reason: Some(why) } = layup_convergence_cell(&flag)
+        else {
+            panic!();
+        };
+        assert!(
+            !why.contains("re-run") && why.contains("no flag value"),
+            "{why}"
+        );
+        // The arcs hover: the whole reason, past its first "; ".
+        let mut rows = od_counts_run();
+        flag.layup_flag = Some(4);
+        flag.layup_flag_name = Some("FLAG_BUILDUP_FAILED".to_string());
+        flag.layup_flag_meaning =
+            Some("primary interval converged; the incremental build-up did not".to_string());
+        flag.object = "Bennu".to_string();
+        rows.retain(|r| {
+            !(r.channel == "core" && r.object == "Bennu" && r.test_type == "orbit_determination")
+        });
+        rows.push(flag);
+        let panels = od_counts_panels(&rows);
+        let t = state_title(&od_arc_row(
+            od_panel(&panels, "layup/jpl"),
+            "Bennu",
+            "optical",
+        ));
+        assert!(
+            t.contains("primary interval converged; the incremental build-up did not"),
+            "{t}"
+        );
+    }
+
+    /// Item 8. A tool whose runner is never handed the optical+radar arc says so on a radar arc;
+    /// find_orb and GRSS, which are handed it, do not claim they were not; an optical arc keeps
+    /// its old reason. Mutation: drop `radar_arc_not_handed` and the radar reasons fall back to
+    /// "the object was not in the set ... was run over".
+    #[test]
+    fn a_radar_arcs_not_attempted_reason_states_what_the_runner_was_handed() {
+        let radar = conv_od_row("Apophis", "core", "orbit_determination_radar");
+        let optical = conv_od_row("Apophis", "core", "orbit_determination");
+        let why = |c: ConvergenceCell| match c {
+            ConvergenceCell::NotAttempted { reason } => reason,
+            _ => panic!("expected not attempted"),
+        };
+        for (key, label, needle) in [
+            ("layup", "layup", "layup's runner fits optical arcs only"),
+            (
+                "adam-core-rust",
+                "adam-core",
+                "adam-core's runner fits the plan's optical",
+            ),
+            (
+                "orbfit",
+                "OrbFit",
+                "OrbFit's runner fits the plan's optical",
+            ),
+            (
+                "kete",
+                "kete",
+                "kete's runner does not replay the optical+radar arc",
+            ),
+        ] {
+            let r = why(fitter_convergence_cell(key, label, Some(&radar)));
+            assert!(r.contains(needle), "{key}: {r}");
+            assert!(
+                !r.contains("outside the fixture set") && !r.contains("not in the set"),
+                "{r}"
+            );
+            let o = why(fitter_convergence_cell(key, label, Some(&optical)));
+            assert!(
+                o.contains("was run over"),
+                "an optical arc keeps its reason, {key}: {o}"
+            );
+        }
+        for (key, label) in [("findorb", "find_orb"), ("grss", "GRSS")] {
+            let r = why(fitter_convergence_cell(key, label, Some(&radar)));
+            assert!(
+                r.contains("is handed optical+radar arcs") && !r.contains("not in the set"),
+                "{key}: {r}"
+            );
+        }
+    }
+
+    /// Item 9. GRSS and kete decide "a fit" by the one rule the CLI scorer reads: GRSS with an
+    /// RMS and no convergence flag is a record that is not read as a fit; kete's error beside a
+    /// converged flag is no fit with the error as the reason. Mutation: restore the old GRSS arm
+    /// (`None if rms.is_some()` is converged) and the first assert fails.
+    #[test]
+    fn the_grss_and_kete_cells_share_the_scorers_rule() {
+        let mut g = conv_od_row("A", "core", "orbit_determination");
+        g.grss_rms_arcsec = Some(0.4);
+        assert!(!g.grss_is_a_fit());
+        assert!(matches!(
+            grss_convergence_cell(&g),
+            ConvergenceCell::NotConverged { .. }
+        ));
+        g.grss_converged = Some(true);
+        assert!(g.grss_is_a_fit() && grss_convergence_cell(&g).is_fit());
+        let mut k = conv_od_row("A", "core", "orbit_determination");
+        k.kete_od_converged = Some(true);
+        k.kete_od_error = Some("ValueError: x".to_string());
+        assert!(!k.kete_is_a_fit());
+        assert!(!kete_convergence_cell(&k).is_fit());
+        k.kete_od_error = None;
+        assert!(k.kete_is_a_fit() && kete_convergence_cell(&k).is_fit());
+    }
+
+    /// A cell JPL has no reference for is hatched with the reason and its date, not the bare
+    /// "not compared". Mutation: drop the `no_reference` branch in `render_grid_table`.
+    #[test]
+    fn a_no_reference_cell_is_hatched_with_its_date() {
+        let rows: Vec<ValidationResult> = pair_test_rows()
+            .into_iter()
+            .filter(|r| !(r.object == "67P" && r.dt_days == 30.0))
+            .collect();
+        let nr = vec![crate::schema::NoReferenceRow {
+            object: "67P".to_string(),
+            test_type: "propagation".to_string(),
+            dt_days: 30.0,
+            observer: None,
+            reason: "no JPL reference before 2014-12-31 23:59:07 TDB".to_string(),
+        }];
+        let html = build_prop_agreement_grid(&rows, &nr);
+        let panel = pair_panel_span(&html, "h1-prop", "empyrean", "jpl");
+        let at = panel.find(">67P<").expect("67P row");
+        let end = at + panel[at..].find("</tr>").unwrap();
+        assert!(
+            panel[at..end].contains("title=\"no JPL reference before 2014-12-31\""),
+            "{}",
+            &panel[at..end]
+        );
+        let bare = build_prop_agreement_grid(&rows, &[]);
+        assert!(!bare.contains("no JPL reference before"));
     }
 }

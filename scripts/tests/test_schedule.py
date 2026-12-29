@@ -20,6 +20,26 @@ def sc():
     return mod
 
 
+@pytest.fixture
+def three_calls(sc, monkeypatch):
+    """Repetition counts above one, as the bindings ran them before the one timing
+    protocol. No channel repeats a row today; these tests keep the replica legs
+    working for a count above one."""
+
+    def reps(channel, r):
+        tt, sampled = r["test_type"], r.get("propagation_uncertainty") in SAMPLED
+        if channel == "rust" or tt not in ("propagation", "ephemeris"):
+            return 1
+        if channel == "core":
+            return 3 if tt == "propagation" and not sampled else 1
+        return 1 if channel == "python" and tt == "propagation" and sampled else 3
+
+    monkeypatch.setattr(sc, "reps", reps)
+
+
+SAMPLED = {"sigma_point_detection_on", "monte_carlo_detection_on", "gaussian_mixture_detection_on"}
+
+
 def row(obj, tt, method=None, dt=0.0, observer=None):
     return {
         "object": obj,
@@ -140,14 +160,13 @@ def test_unit_shapes_per_channel(sc):
         sc.units("nope", plan)
 
 
-def test_repetitions_follow_the_channel_rules(sc):
-    p_fo = row("A", "propagation", "first_order_detection_on")
-    p_mc = row("A", "propagation", "monte_carlo_detection_on")
-    e_mc = row("A", "ephemeris", "monte_carlo_detection_on")
-    assert [sc.reps(c, p_fo) for c in ("rust", "python", "c", "cli", "core")] == [3, 3, 3, 3, 3]
-    assert [sc.reps(c, p_mc) for c in ("rust", "python", "c", "cli", "core")] == [1, 1, 3, 3, 1]
-    assert [sc.reps(c, e_mc) for c in ("rust", "python", "c", "cli", "core")] == [1, 3, 3, 3, 1]
-    assert sc.reps("python", row("A", "orbit_determination")) == 1
+def test_every_channel_times_every_row_once(sc):
+    for tt in ("propagation", "ephemeris", "orbit_determination"):
+        for m in ("first_order_detection_on", "monte_carlo_detection_on"):
+            assert {sc.reps(c, row("A", tt, m)) for c in sc.CHANNELS} == {1}
+
+
+def test_rows_a_channel_does_not_time_cost_nothing(sc):
     assert sc.zero_cost("rust", row("A", "orbit_determination", "none_detection_on"))
     assert sc.zero_cost("c", row("A", "orbit_determination_transport", "none_detection_on"))
     assert not sc.zero_cost("core", row("A", "orbit_determination_transport", "none_detection_on"))
@@ -323,7 +342,7 @@ def test_refresh_costs_prices_heavy_rows_by_name_and_light_rows_by_class(sc, tmp
     assert table["run_id"] == "run-1" and table["engine_pin"] == "pin-1"
     rows = table["channels"]["core"]["rows"]
     assert list(rows) == [keyof(sc, heavy)]
-    assert rows[keyof(sc, heavy)] == pytest.approx(120000.0 * 3 / 60000.0)  # best of 3, in minutes
+    assert rows[keyof(sc, heavy)] == pytest.approx(120000.0 / 60000.0)  # one call, in minutes
     assert table["channels"]["core"]["class_median"]["propagation|first_order_detection_on"] > 0
     # every plan row is a known row, so a light row is not reported as missing
     t = sc.CostTable(json.loads(json.dumps(table)), "x")
@@ -412,10 +431,16 @@ def heavy_table(sc, plan, heavy, mark=True, minutes=45.0):
     return table
 
 
+@pytest.mark.usefixtures("three_calls")
 def test_a_heavy_row_runs_once_in_each_of_its_replica_legs_priced_at_one_run(sc):
     plan, heavy = heavy_plan()
     table = heavy_table(sc, plan, heavy)
-    for ch in ("python", "c", "cli", "core", "rust"):
+    # The rust reference times every call once (the protocol every tool shares): a heavy row there
+    # is one run on one leg, never three replicas folded to a minimum.
+    legs, _, _, _, replicas = sc.pack("rust", plan, table, 5)
+    assert [leg for leg in legs if heavy in leg["rows"]] and replicas == []
+    assert sum(heavy in leg["rows"] for leg in legs) == 1 and all("reps" not in leg for leg in legs)
+    for ch in ("python", "c", "cli", "core"):
         legs, _, _, _, replicas = sc.pack(ch, plan, table, 5)
         holding = [leg for leg in legs if heavy in leg["rows"]]
         assert len(holding) == 3, ch  # the channel times it three times
@@ -440,6 +465,7 @@ def test_a_row_the_table_does_not_mark_does_not_fan_out(sc):
     assert sum(heavy in leg["rows"] for leg in legs) == 1
 
 
+@pytest.mark.usefixtures("three_calls")
 def test_heavy_min_s_fans_out_a_cheap_row_for_a_rehearsal(sc):
     plan, heavy = heavy_plan()
     table = heavy_table(sc, plan, heavy, mark=False, minutes=0.3)  # 6 s a run
@@ -451,6 +477,7 @@ def test_heavy_min_s_fans_out_a_cheap_row_for_a_rehearsal(sc):
     assert high == []
 
 
+@pytest.mark.usefixtures("three_calls")
 def test_a_row_the_channel_times_once_has_no_repetitions_to_fan_out(sc):
     plan, _ = heavy_plan()
     eph = next(i for i, r in enumerate(plan) if r["object"] == "C" and r["test_type"] == "ephemeris" and r["dt_days"] == 20.0)
@@ -474,6 +501,7 @@ def test_replica_legs_of_c_and_cli_each_open_on_a_light_propagation_row(sc):
         assert sc.validate(plan, "p", sched, table) == [], ch
 
 
+@pytest.mark.usefixtures("three_calls")
 def test_too_few_legs_for_the_fan_out_is_refused_by_name(sc):
     plan, heavy = heavy_plan()
     table = heavy_table(sc, plan, heavy)
@@ -494,12 +522,14 @@ def test_validator_accepts_a_replicated_schedule(sc):
     assert sc.validate(plan, "p", sched, table) == []
 
 
+@pytest.mark.usefixtures("three_calls")
 def test_validator_refuses_replicas_that_share_a_leg(sc):
     plan, heavy, table, sched = replica_schedule(sc)
     sched["replicas"][0]["legs"] = [sched["replicas"][0]["legs"][0]] * 3
     assert any("share a leg" in b for b in sc.validate(plan, "p", sched, table))
 
 
+@pytest.mark.usefixtures("three_calls")
 def test_validator_refuses_a_replica_row_missing_from_a_declared_leg_and_a_fan_out_count_that_is_wrong(sc):
     plan, heavy, table, sched = replica_schedule(sc)
     holding = [leg for leg in sched["channels"]["python"]["legs"] if heavy in leg["rows"]]
@@ -514,6 +544,7 @@ def test_validator_refuses_a_replica_row_missing_from_a_declared_leg_and_a_fan_o
     assert any("fans out to 2 legs, but the channel times it 3 times" in b for b in sc.validate(plan, "p", sched, table))
 
 
+@pytest.mark.usefixtures("three_calls")
 def test_validator_refuses_a_replica_leg_without_its_override_and_an_override_without_a_replica(sc):
     plan, heavy, table, sched = replica_schedule(sc)
     legs = sched["channels"]["python"]["legs"]
@@ -535,6 +566,7 @@ def test_an_unreplicated_row_in_two_legs_is_still_refused(sc):
     assert any("is in legs" in b for b in sc.validate(plan, "p", sched, table))
 
 
+@pytest.mark.usefixtures("three_calls")
 def test_refresh_costs_marks_the_heavy_row_by_name(sc, tmp_path):
     plan, heavy = heavy_plan()
     key = keyof(sc, plan[heavy])
@@ -623,8 +655,8 @@ def test_the_reference_heavy_row_fans_out_to_distinct_legs_with_overrides(sc, tm
     costs.write_text(json.dumps(data))
     sched, _, table = sc.build_reference_schedule(cp, op, costs, 5)
     holding = [leg for leg in sched["legs"] if heavy in leg["rows"]]
-    assert len(holding) == 3 and all(leg["reps"] == {str(heavy): 1} for leg in holding)
-    assert sched["replicas"][0]["legs"] == [leg["leg"] for leg in holding]
+    # One timed call per row in the rust reference: no replica legs, whatever the row costs.
+    assert len(holding) == 1 and sched["replicas"] == [] and all("reps" not in leg for leg in sched["legs"])
     assert sc.validate_reference(cands, ["A", "B", "C"], sched["candidates_sha256"], sched, table) == []
 
 
@@ -641,6 +673,7 @@ def test_validate_reference_names_a_dropped_row_a_doubled_od_and_a_stale_candida
     assert any("different candidate list" in b for b in sc.validate_reference(cands, objs, "0" * 64, sched, table))
 
 
+@pytest.mark.usefixtures("three_calls")
 def test_a_small_leg_budget_still_gives_a_heavy_channel_its_replica_legs(sc, tmp_path):
     plan, heavy = heavy_plan()
     table = heavy_table(sc, plan, heavy)
@@ -655,7 +688,7 @@ def test_a_small_leg_budget_still_gives_a_heavy_channel_its_replica_legs(sc, tmp
     assert len(sched["replicas"]) == 4
 
 
-def test_a_small_reference_leg_count_still_gives_the_heavy_row_its_replica_legs(sc, tmp_path):
+def test_a_small_reference_leg_count_gives_the_heavy_row_no_replica_legs(sc, tmp_path):
     cands, cp, op, costs = ref_world(sc, tmp_path)
     heavy = next(i for i, r in enumerate(cands) if r["object"] == "A" and r["test_type"] == "propagation" and r["propagation_uncertainty"] == "auto_detection_on" and r["dt_days"] == 20.0)
     data = json.loads(costs.read_text())
@@ -664,10 +697,11 @@ def test_a_small_reference_leg_count_still_gives_the_heavy_row_its_replica_legs(
     data["heavy"] = {"rows": [key]}
     costs.write_text(json.dumps(data))
     sched, _, table = sc.build_reference_schedule(cp, op, costs, 1)
-    assert len(sched["legs"]) == 3
+    assert len(sched["legs"]) == 1 and sched["replicas"] == []  # one timed call: no replica legs
     assert sc.validate_reference(cands, ["A", "B", "C"], sched["candidates_sha256"], sched, table) == []
 
 
+@pytest.mark.usefixtures("three_calls")
 def test_replicas_of_one_row_land_on_distinct_legs_even_when_another_leg_stays_the_lightest(sc):
     """Three 100-minute units fill three legs; a fourth leg stays the lightest
     after taking one replica. The next replica must still go elsewhere."""
@@ -683,6 +717,7 @@ def test_replicas_of_one_row_land_on_distinct_legs_even_when_another_leg_stays_t
     assert len(holding) == 3 and replicas[0]["legs"] == holding
 
 
+@pytest.mark.usefixtures("three_calls")
 def test_a_replica_is_priced_at_one_run_not_the_whole_best_of_three(sc):
     plan, heavy = heavy_plan()
     table = heavy_table(sc, plan, heavy, minutes=45.0)
@@ -691,3 +726,30 @@ def test_a_replica_is_priced_at_one_run_not_the_whole_best_of_three(sc):
         assert heavy in leg["rows"]
         # one 15-minute run plus the leg's share of the 0.001-minute rows
         assert 15.0 <= leg["predicted_min"] < 15.2, leg
+
+
+def test_the_detection_off_timing_arm_rows_are_scheduled_priced_and_named_as_estimates(sc, tmp_path):
+    """The rust runner lists `none_detection_off` propagation rows as candidates beside the
+    production arms; the committed cost table has never seen the arm. Every such row lands in
+    exactly one reference leg, is priced above zero at its class estimate, and is named in the
+    estimated list. Mutation: drop the arm rows from the candidates and the estimated list is empty."""
+    objs = ("A", "B", "C")
+    base = ref_candidates(*objs)
+    arm = [row(o, "propagation", "none_detection_off", dt) for o in objs for dt in (10.0, 20.0, 30.0)]
+    cands = base + arm
+    table_data = make_table(sc, make_plan(*objs) + base, {}).data  # a table that never saw the arm
+    costs = tmp_path / "costs.json"
+    costs.write_text(json.dumps(table_data))
+    cp = tmp_path / "cands.json"
+    cp.write_text(json.dumps(cands))
+    op = tmp_path / "objects.json"
+    op.write_text(json.dumps([{"name": o, "slug": o} for o in objs]))
+    for n in (1, 3):
+        sched, _, table = sc.build_reference_schedule(cp, op, costs, n)
+        rows = sorted(i for leg in sched["legs"] for i in leg["rows"])
+        assert rows == list(range(len(cands))), n
+        assert sc.validate_reference(cands, list(objs), sched["candidates_sha256"], sched, table) == [], n
+        named = [e for e in sched["estimated_rows"] if "none_detection_off" in e]
+        assert len(named) == len(arm), (n, sched["estimated_rows"])
+        price, why = table.price("rust", arm[0])
+        assert price > 0 and why

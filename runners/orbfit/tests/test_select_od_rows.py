@@ -43,10 +43,24 @@ def test_no_od_rows_selects_nothing(runner):
 def test_every_row_carries_the_version_and_settings_even_a_failed_one(runner, tmp_path):
     row = od("Eros", None)
     out = runner.process_od_row(row, {}, tmp_path, image="img", platform="p", timeout_s=1.0,
-                                source_version="orbfit abc123", sun=None,
+                                source_version="orbfit abc123",
                                 massive=[])  # fails before the seed
     assert out["orbfit_error"]  # no fixture: a named failure
     assert out["orbfit_version"] == "orbfit abc123"
     assert out["orbfit_settings"] is runner.ORBFIT_SETTINGS
     for key in ("program", "options", "rejection", "seed", "perturbers"):
         assert out["orbfit_settings"][key]
+
+
+def test_orbfit_is_told_nothing_of_jpls_terms_and_runs_the_gravity_option_file(runner):
+    """No fitter is told which terms JPL estimated: the helpers that chose the `.ngr` file from the
+    names are gone, and the option file is always `neofit.nop.std`. Mutation: bring `_estimate_terms`
+    back, or let `is_ngr` be True, and this fails."""
+    assert not hasattr(runner, "_estimate_terms") and not hasattr(runner, "_is_ngr")
+    src = open(runner.__file__).read()
+    assert "is_ngr = False" in src and "od_estimate_terms" not in src.replace("`od_estimate_terms`", "")
+    assert "neofit.nop.ngr" in src and src.count("is_ngr = True") == 0
+    # No JPL A value is carried on the initial condition any more.
+    ic = runner._lookup_ic("X", {"X": [{"object": "X", "ic_pos_au": [1, 0, 0], "ic_vel_au_d": [0, 1, 0],
+                                         "epoch_mjd_tdb": 1.0, "ic_a1": 5e-9, "ic_a2": 1e-9}]})
+    assert not any(k.startswith("ic_a") for k in ic)

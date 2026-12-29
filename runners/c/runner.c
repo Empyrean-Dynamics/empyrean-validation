@@ -705,7 +705,7 @@ static void capture_eph_products(struct Products* p,
     }
 }
 
-/* Timing repetitions per row: the default best-of-3, or the count a `reps N`
+/* Timed calls per row: one by default, or the count a `reps N`
  * line set for the NEXT prop / eph line only (the driver sends it for a row
  * whose timing repetitions run on other legs: the heavy row's three
  * repetitions run on three legs, one each). `reps` produces no output. With
@@ -714,7 +714,7 @@ static void capture_eph_products(struct Products* p,
 static int pending_reps = 0;
 
 static int take_reps(const char* what) {
-    int n = pending_reps > 0 ? pending_reps : 3;
+    int n = pending_reps > 0 ? pending_reps : 1;
     pending_reps = 0;
     if (getenv("EMPYREAN_RUNNER_ECHO_REPS")) {
         fprintf(stderr, "reps applied: %s %d\n", what, n);

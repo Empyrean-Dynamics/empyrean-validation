@@ -1,13 +1,14 @@
-"""Tests for the find_orb settings module and the two runners that share it.
+"""Tests for the find_orb settings module and the runners that share it.
 
 Pure Python (stdlib + pytest); no find_orb binary needed:
 
-    runners/adam-core/.venv/bin/python -m pytest runners/findorb/tests -q
+    python -m pytest runners/findorb/tests -q
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -23,6 +24,7 @@ MPC_FMT = RUNNER / "build" / "lunar" / "mpc_fmt.cpp"  # find_orb's catalog-name 
 sys.path.insert(0, str(RUNNER))
 
 import findorb_common as FC  # noqa: E402
+import findorb_state as FS  # noqa: E402
 import run_findorb as OD  # noqa: E402
 import run_findorb_walk as WALK  # noqa: E402
 
@@ -148,7 +150,6 @@ def test_od_and_walk_write_the_same_settings_except_ephemeris_epochs(tmp_path):
 
 ENVIRON_DEF = RUNNER / "build" / "find_orb" / "environ.def"  # find_orb's documented settings
 EPHEM0 = RUNNER / "build" / "find_orb" / "ephem0.cpp"
-LSK = os.environ.get("NAIF_LSK")  # the registered naif0012.tls (layup/ folder of the tool set)
 
 
 def test_neither_runner_sets_a_time_scale_keyword(tmp_path):
@@ -165,10 +166,9 @@ def test_neither_runner_sets_a_time_scale_keyword(tmp_path):
         assert "TT_EPHEMERIS=" not in code and "EPHEMERIS_TIMESCALE=TT\\n" not in code, src
 
 
-def test_the_walk_dates_each_ephemeris_row_in_tt_from_find_orbs_utc(tmp_path):
-    """A row find_orb dates 2024-03-08 09:36:18.144 UTC is the TT instant
-    69.184 s later (37 leap seconds + 32.184 s), and the epoch check compares that
-    with the TT epoch find_orb was handed."""
+def test_the_walk_keeps_find_orbs_utc_date_and_converts_nothing(tmp_path):
+    """A row find_orb dates in UTC keeps that date (`jd_utc`); the epoch check compares it with
+    the harness's `jd_utc` for the instant, so the runner holds no time conversion."""
     mjd_utc = 60377.400210000
     jd_utc = mjd_utc + 2400000.5
     eph = tmp_path / "eph_304.txt"
@@ -176,8 +176,9 @@ def test_the_walk_dates_each_ephemeris_row_in_tt_from_find_orbs_utc(tmp_path):
     rows = WALK._parse_ephem_file(eph)
     assert isinstance(rows, list) and len(rows) == 1, rows
     assert rows[0]["jd_utc"] == pytest.approx(jd_utc, abs=1e-9)
-    assert rows[0]["jd_tt"] == pytest.approx(jd_utc + 69.184 / 86400.0, abs=1e-9)
-    assert abs(rows[0]["jd_tt"] - WALK.mjd_utc_to_jd_tt(mjd_utc)) < 1e-6  # within the walk's epoch check
+    assert "jd_tt" not in rows[0]
+    for gone in ("mjd_utc_to_jd_tt", "iso_utc_to_mjd", "tai_minus_utc_seconds", "LEAP_SECONDS"):
+        assert not hasattr(WALK, gone), gone
 
 
 @pytest.mark.skipif(not ENVIRON_DEF.is_file(), reason="find_orb source not built (runners/findorb/setup.sh)")
@@ -190,23 +191,6 @@ def test_find_orbs_time_scale_keyword_is_ephemeris_timescale_not_tt_ephemeris():
     # which the TT header's extra token breaks (why the runners leave it unset).
     assert "if( hptr == header + 5)   /* second token -> ISO date */" in ephem
     assert '(*timescale == \'T\' ? "(TT) "  : "(UTC)")' in ephem
-
-
-@pytest.mark.skipif(not LSK, reason="set NAIF_LSK to the registered naif0012.tls")
-def test_the_walks_leap_second_table_is_the_registered_lsk():
-    text = Path(LSK).read_text()
-    block = re.search(r"DELTA_AT\s*=\s*\((.*?)\)", text, re.DOTALL).group(1)
-    pairs = re.findall(r"([\d.]+),\s*@(\d{4})-([A-Z]{3})-(\d+)", block)
-    months = {m: i for i, m in enumerate("JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split(), 1)}
-
-    def mjd(y, m, d):  # civil date to MJD (Fliegel and Van Flandern)
-        a = (14 - m) // 12
-        yy, mm = y + 4800 - a, m + 12 * a - 3
-        jdn = d + (153 * mm + 2) // 5 + 365 * yy + yy // 4 - yy // 100 + yy // 400 - 32045
-        return jdn - 2400001
-
-    lsk = [(mjd(int(y), months[mo], int(d)), float(s)) for s, y, mo, d in pairs]
-    assert lsk == [(m, s) for m, s in WALK.LEAP_SECONDS]
 
 
 # ── the walk's fit debiases as the reference walk's does ────
@@ -229,9 +213,10 @@ def test_the_walk_runs_the_reference_walks_fit_side_debias():
 
 def _manifest_object(name: str) -> dict:
     obs = [{"stn": "703", "obs_time": f"2020-01-0{i}T00:00:00.000Z", "mjd_utc": 58849.0 + i,
-            "excluded": None} for i in range(1, 5)]
+            "jd_utc": 58849.0 + i + 2400000.5, "jd_tt": 58849.0 + i + 2400000.5 + 69.184 / 86400.0,
+            "jd_tdb": 58849.0 + i + 2400000.5 + 69.184 / 86400.0, "excluded": None} for i in range(1, 5)]
     return {"object": name, "mpc_designation": name, "observations": obs, "windows": [
-        {"index": 0, "profiles": ["ladder"], "cut_utc": "2020-01-04T12:00:00Z", "n_obs_fit": 3,
+        {"index": 0, "profiles": ["ladder"], "cut_utc": "2020-01-04T12:00:00Z", "cut_mjd_utc": 58852.5, "n_obs_fit": 3,
          "targets": [{"obs_idx": 3}], "in_sample": [0]}]}
 
 
@@ -444,3 +429,163 @@ def test_the_walk_reads_find_orbs_commit_not_this_repositorys():
                            "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
     assert WALK._findorb_version(RUNNER / "install" / "bin" / "fo") == want
     assert WALK._findorb_version(RUNNER / "run_findorb.py").startswith("unknown (")
+
+
+def test_the_od_runner_states_the_frame_of_the_fitted_state():
+    # Behavioural: the label the runner writes is the harness contract's `<frame>/<origin>`
+    # (src/adapter.rs `FindOrb`), which the merge checks and refuses by name if it differs.
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("run_findorb_label", RUNNER / "run_findorb.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.FO_STATE_FRAME == "ecliptic_j2000/sun"
+
+
+
+def test_an_unreadable_config_directory_is_skipped_not_raised(monkeypatch, tmp_path):
+    """A non-root CI user cannot enter /root: on Python < 3.14, Path.is_file raises
+    PermissionError there instead of returning False. The real lookup must skip such a
+    directory, as find_orb's own fopen would, never raise."""
+    from pathlib import Path
+
+    import findorb_common as fc
+
+    denied = tmp_path / "home"
+    real_is_file = Path.is_file
+
+    def is_file(self):
+        if str(self).startswith(str(denied)):
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: denied))
+    assert fc._readable_file(denied / ".find_orb" / "cospar.txt") is False
+    found = fc.home_config_dir()  # must not raise
+    assert found is None or not str(found).startswith(str(denied))
+
+
+def test_the_settings_state_that_the_timer_includes_program_start_up(tmp_path):
+    """find_orb has no library interface: its timer surrounds the whole process, and the settings
+    say so in one line. Mutation: drop the `timer` key and this fails."""
+    rec = FC.settings_record(_data_dir(tmp_path), debiasing=True)
+    assert "program start-up included" in rec["timer"] and "\n" not in rec["timer"]
+
+
+def test_only_the_objects_the_plan_fits_are_fitted() -> None:
+    """A run over a few objects fits those only: hosted run 51205567358 asked for two objects and
+    find_orb fitted all 50, which `ci-check` names UNMATCHED and fails. Both passes read the plan.
+    Mutation: return every file, or drop `--plan` from the radar pass, and this fails."""
+    plan = [
+        {"object": "Apophis", "test_type": "orbit_determination"},
+        {"object": "Apophis", "test_type": "orbit_determination_radar"},
+        {"object": "2P/Encke", "test_type": "orbit_determination"},
+        {"object": "Eros", "test_type": "propagation"},
+    ]
+    files = [Path(f"{n}.psv") for n in ("2P_Encke", "Apophis", "Bennu", "Eros")]
+    fitted = lambda tt: [p.stem for p in OD.fixtures_the_plan_asks_for(files, plan, tt)]  # noqa: E731
+    assert fitted("orbit_determination") == ["2P_Encke", "Apophis"]
+    assert fitted("orbit_determination_radar") == ["Apophis"]
+    recipe = (REPO / "Makefile").read_text().split("\nrun-findorb:")[1].split("\n\n")[0]
+    calls = recipe.split("run_findorb.py")[1:]
+    assert len(calls) == 2 and all("--plan $(PLAN)" in c for c in calls)
+
+
+# ── the supplied state, against the real binary ─────────────
+
+# The catalog state and JPL Horizons' answer, heliocentric, equatorial J2000, au and au/day, MJD TDB.
+EROS = {
+    "epoch": 53311.0, "target": 53341.0,
+    "pos": [0.37397426111757237, 0.9771563321928913, 0.6227690580155225],
+    "vel": [-0.016400890707975936, 0.0036570073373130337, -0.000882002147904752],
+    "want": [-0.13384115376630767, 1.0085177965688057, 0.5489369228612976],
+    "ng": (0.0, 0.0, 0.0),
+    # Astrometric, geocentric (code 500), degrees.
+    "radec": (161.393406154, 19.991060129),
+}
+APOPHIS = {
+    "epoch": 59215.0, "target": 59580.0,
+    "pos": [-0.4098530841678245, 0.9070198866055368, 0.3267919471109773],
+    "vel": [-0.01507552412165599, -0.0037135599277301813, -0.0017618679872439908],
+    "want": [-0.9100334028712797, 0.5838025425934249, 0.19399906636136235],
+    "ng": (5e-13, -2.901766637153165e-14, 0.0),
+}
+
+VESTA = {
+    "epoch": 58849.0, "target": 58879.0,
+    "pos": [1.2436054616771273, 2.1338704059251263, 0.6874866847792291],
+    "vel": [-0.008779290950360752, 0.004462599423330408, 0.002927653651035032],
+    "want": [0.9711255810145145, 2.2505995115332382, 0.7696743871181623],
+    "ng": (0.0, 0.0, 0.0),
+}
+
+
+def _state_run(tmp_path, monkeypatch, body, name, *, kind="propagation", ng=None, extra=None):
+    """The real `fo` from `body`'s state; needs the leg's build and its registered data."""
+    if not MPC_FMT.is_file():
+        pytest.skip("find_orb source not built (runners/findorb/setup.sh)")
+    data = os.environ.get("FINDORB_DATA_DIR")
+    assert data, "find_orb is built here: set FINDORB_DATA_DIR to its folder of the third-party set"
+    if extra is not None:
+        monkeypatch.setattr(FS, "ENVIRON_EXTRA", extra)
+    a = body["ng"] if ng is None else ng
+    row = {
+        "object": "x", "test_type": kind, "dt_days": body["target"] - body["epoch"], "observer": "500",
+        "ic_a1": a[0], "ic_a2": a[1], "ic_a3": a[2], "propagation_uncertainty": None,
+        "ic_g_alpha": 1.0, "ic_g_r0": 1.0, "ic_g_m": 2.0, "ic_g_n": 5.093, "ic_g_k": 0.0,
+        "tool_inputs": {"findorb": {
+            "frame": "icrf", "origin": "sun", "time_scale": "tdb", "distance_unit": "au",
+            "epoch_mjd": body["epoch"], "target_mjd": body["target"], "target_mjd_utc": None,
+            "pos": body["pos"], "vel": body["vel"],
+        }},
+    }
+    # The number comes from the object's fixture; "DUMMY" is what an unnumbered one is called.
+    tmp_path.mkdir(exist_ok=True)
+    perm = "" if name == "DUMMY" else name
+    (tmp_path / "x.psv").write_text(f"permID |provID|obsTime\n{perm} | |2004-11-02\n")
+    cfg = FC.stage_cfg_dir(tmp_path, Path(data), debiasing=True)
+    n, (rec,) = OD.state_records([row], OD.FO_BINARY, cfg, Path(data), tmp_path)
+    assert n == 1, rec
+    return rec
+
+
+def _metres(rec, body):
+    return math.dist(rec["fo_native"]["pos"], body["want"]) * 149_597_870_700.0
+
+
+def test_find_orb_propagates_a_supplied_state_without_fitting(tmp_path, monkeypatch):
+    """Measured: 0.3 m from Horizons after 30 days. The bound also fails the TT conversion (17 m)."""
+    assert _metres(_state_run(tmp_path, monkeypatch, EROS, "433"), EROS) < 3.0
+
+
+def test_the_state_stage_integrates_with_jpls_sixteen_and_a_fit_with_find_orbs_own():
+    src = (RUNNER / "run_findorb.py").read_text()
+    assert "environ_lines(debiasing=True, pert_list=FC.JPL_SIXTEEN, extra=FS.ENVIRON_EXTRA)" in src
+    assert "lines = FC.environ_lines(debiasing=True)\n" in src, "the fit keeps find_orb's default"
+    assert len(FC.JPL_SIXTEEN.split(",")) == 16
+
+
+def test_find_orb_leaves_a_body_out_of_its_own_forces_by_its_number(tmp_path, monkeypatch):
+    """Vesta is one of the sixteen. Under its number it does not attract itself; under another name
+    it does, and ends far from Horizons after 30 days."""
+    assert _metres(_state_run(tmp_path, monkeypatch, VESTA, "4"), VESTA) < 5.0
+    assert _metres(_state_run(tmp_path / "b", monkeypatch, VESTA, "DUMMY"), VESTA) > 10_000.0
+
+
+def test_find_orb_holds_jpls_a_terms(tmp_path, monkeypatch):
+    """Measured on Apophis after a year: 22 m with A1 and A2, 1258 m without."""
+    assert _metres(_state_run(tmp_path, monkeypatch, APOPHIS, "99942"), APOPHIS) < 50.0
+    assert _metres(_state_run(tmp_path / "b", monkeypatch, APOPHIS, "99942", ng=(0.0, 0.0, 0.0)), APOPHIS) > 1000.0
+
+
+def test_find_orbs_light_bending_can_be_turned_off(tmp_path, monkeypatch):
+    """Measured on Eros: 0.008 mas from Horizons' astrometric place with it off, 2.8 mas with it on."""
+    def mas(rec):
+        ra, dec = EROS["radec"]
+        s = rec["fo_native_sky"]
+        return 3.6e6 * math.hypot((s["ra"] - ra) * math.cos(math.radians(dec)), s["dec"] - dec)
+
+    assert mas(_state_run(tmp_path, monkeypatch, EROS, "433", kind="ephemeris")) < 0.05
+    on = tuple(ln for ln in FS.ENVIRON_EXTRA if not ln.startswith("DISABLE_LIGHT_BENDING"))
+    assert mas(_state_run(tmp_path / "b", monkeypatch, EROS, "433", kind="ephemeris", extra=on)) > 1.0

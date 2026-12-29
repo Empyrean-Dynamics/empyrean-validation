@@ -376,3 +376,180 @@ def test_walk_window_records_a_chi2_only_for_a_fit_of_the_arc():
     rec = W._window_record("X", 0, False, False, 1.0, failure=RL.layup_flag_failure(3),
                            row=_csv_row(3))
     assert rec["failure"].startswith("orbitfit_flag_3 (FLAG_NO_ROOT_CONVERGED:")
+
+
+def _cov_row(diag=1e-12):
+    row = _csv_row(0)
+    for i in range(6):
+        for j in range(6):
+            row[f"cov_{i}_{j}"] = str(diag * (1 + i) if i == j else 1e-14 * (i + j))
+    return row
+
+
+def test_the_fitted_covariance_is_read_from_the_36_columns():
+    cov = RL._covariance_from_row(_cov_row())
+    assert len(cov) == 6 and all(len(r) == 6 for r in cov)
+    assert cov[2][2] == pytest.approx(3e-12) and cov[1][4] == pytest.approx(5e-14)
+
+
+def test_a_partial_or_non_finite_covariance_is_never_written():
+    row = _cov_row()
+    row["cov_3_3"] = "nan"
+    assert RL._covariance_from_row(row) is None
+    del row["cov_3_3"]
+    assert RL._covariance_from_row(row) is None
+    assert RL._covariance_from_row(_csv_row(0)) is None
+
+
+def test_the_payload_writes_the_covariance_key():
+    # The wiring: the payload builder calls the reader and writes its result under
+    # the schema's key (the full payload needs the layup package; see above).
+    src = open(RL.__file__).read()
+    assert 'payload["layup_cov_bcart_eq"] = cov' in src
+
+
+def test_the_covariance_is_read_row_major_as_layup_writes_it():
+    row = _cov_row()
+    row["cov_1_4"], row["cov_4_1"] = "7e-14", "9e-14"
+    cov = RL._covariance_from_row(row)
+    assert cov[1][4] == pytest.approx(7e-14) and cov[4][1] == pytest.approx(9e-14)
+    src = open(RL.__file__).read()
+    assert "BCART_EQ" in src and "row-major" in src
+
+
+def _fake_bounded(monkeypatch, tmp_path, ms, returncode, timeout=False):
+    """Replace the fit driver's process with one that writes the fit time it was asked for."""
+    import subprocess as sp
+
+    def fake(cmd, timeout_s, work, env):
+        if timeout:
+            raise sp.TimeoutExpired(cmd, timeout_s)
+        if ms is not None:
+            Path(cmd[cmd.index("--time-out") + 1]).write_text(repr(ms))
+        return sp.CompletedProcess(cmd, returncode, "", "boom" if returncode else "")
+
+    monkeypatch.setattr(RL, "run_bounded", fake)
+
+
+def test_a_failed_or_timed_out_attempt_carries_the_time_it_cost(tmp_path, monkeypatch):
+    """The timing protocol on layup: the driver's own timer around `orbitfit` is the fit time; a
+    failed attempt keeps it, a timeout costs the whole cap, a driver that died before the fit has
+    none. Mutation: drop `--time-out` from the command, or return the bare reason, and the times
+    are lost."""
+    p = _psv(tmp_path, [_row("500", f"2020-01-0{i}T00:00:00.000Z", 10.0 + i, 5.0, "0.3", "0.3")
+                        for i in range(1, 4)])
+    _fake_bounded(monkeypatch, tmp_path, 1234.5, returncode=1)
+    payload, reason = RL._fit_one(p, "X", "/nodata", 120.0)
+    assert payload is None and reason.startswith("orbitfit exit") and reason.time_ms == 1234.5
+    _fake_bounded(monkeypatch, tmp_path, None, returncode=0, timeout=True)
+    payload, reason = RL._fit_one(p, "X", "/nodata", 120.0)
+    assert payload is None and reason.time_ms == 120000.0
+    _fake_bounded(monkeypatch, tmp_path, None, returncode=1)
+    assert RL._fit_one(p, "X", "/nodata", 120.0)[1].time_ms is None
+    # A fresh process per object has none to warm: the driver runs the ONE `orbitfit` call, and the
+    # clock is layup's per-object fit inside it (below). Mutation: call `run()` twice (a warm-up)
+    # and this fails.
+    src = (RL.FIT_ONE).read_text()
+    assert src.count("fit = run()") == 1, "one call, no warm-up"
+    assert "--time-out" in src
+    timer = RL.LAYUP_SETTINGS["timer"]
+    assert "no warm-up" in timer and "_orbitfit" in timer and "outside" in timer and "JIT" not in timer
+
+
+# ── the timer holds layup's per-object fit, not the data load or the worker start ───────
+
+
+def _fit_one_module():
+    spec = importlib.util.spec_from_file_location("fit_one_t", RUNNER / "fit_one.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def test_the_clock_times_only_the_per_object_function_and_a_raising_fit_too():
+    """`in_process_by_id` stands in for layup's pool. It splits by id in layup's order, joins in
+    that order, and times only the call to the per-object function. Mutation: start the timer before
+    the split, or time the join, and the sleep-free assertion on `calls` still holds but the
+    raising case loses its time; drop the `finally` and the raising case leaves ms at 0."""
+    import numpy as np
+
+    F = _fit_one_module()
+    clock = F.FitClock()
+    data = np.array([("b", 1.0), ("a", 2.0), ("b", 3.0)], dtype=[("id", "U1"), ("v", "f8")])
+    seen = []
+
+    def func(chunk, **kw):
+        seen.append((chunk["id"][0], len(chunk), sorted(kw)))
+        return chunk["v"]
+
+    out = F.in_process_by_id(clock)(data, 4, func, "id", per_object_budget_s=9.0, extra=1)
+    assert [s[:2] for s in seen] == [("a", 1), ("b", 2)]  # np.unique order, one chunk per object
+    assert out.tolist() == [2.0, 1.0, 3.0] and clock.calls == 2
+    assert all(s[2] == ["extra", "primary_id_column_name"] for s in seen)  # layup's kwargs, no budget
+    assert F.in_process_by_id(clock)(data[:0], 1, func, "id").shape == (0,)  # an empty input passes through
+
+    clock2 = F.FitClock()
+
+    def boom(chunk, **kw):
+        import time as t
+
+        t.sleep(0.02)
+        raise ValueError("fit failed")
+
+    with pytest.raises(ValueError):
+        F.in_process_by_id(clock2)(data, 1, boom, "id")
+    assert clock2.calls == 1 and clock2.ms >= 15.0  # the failed attempt cost its time
+
+
+def test_the_driver_loads_the_bias_table_before_the_clock_and_rebinds_only_two_names():
+    """The two names `orbfit` reads from its own module are replaced and nothing of layup is copied.
+    Mutation: leave `process_data_by_id` alone and the pool (and its worker start) is back inside the
+    call; leave `generate_bias_dict` alone and each call parses the 594 MB table again."""
+    src = (RL.FIT_ONE).read_text()
+    assert "lo.generate_bias_dict = " in src and "lo.process_data_by_id = " in src
+    assert src.count("lo.") == 2  # nothing else of layup.orbitfit is touched
+    assert src.index("install_timed_fit(args.ar, clock)") < src.index("fit = run()")
+    # The table is loaded in install_timed_fit, outside every timer.
+    body = src[src.index("def install_timed_fit"):src.index("def main")]
+    assert "generate_bias_dict(cache_dir)" in body and "perf_counter" in body
+    assert "clock" not in body.split("bias = ")[0].split("load_ms")[0].replace("clock: FitClock", "")
+
+
+@pytest.mark.skipif(not DATA.is_dir(), reason="layup data directory not staged (make setup-layup)")
+def test_the_timed_fit_is_bit_identical_to_the_public_call(tmp_path):
+    """On a real fit, layup's public `orbitfit` and the driver's in-process path give the same bytes.
+    The two runs are separate processes (the driver rebinds module names). Mutation: any change to
+    what `_orbitfit` is given (the bias dict, the kwargs, the data) changes the hash."""
+    import os
+
+    fx = Path(os.environ.get("FIXTURES_PSV", RUNNER.parents[1] / "fixtures" / "psv")) / "2026 DA.psv"
+    if not fx.exists():
+        pytest.skip("fixture absent")
+    prepared, _ = RL._prepare_input(fx, "2026_DA", tmp_path)
+    script = (
+        "import hashlib, sys\n"
+        f"sys.path.insert(0, {str(RUNNER)!r})\n"
+        "import fit_one\n"
+        "from layup.orbitfit import INPUT_FORMAT_READERS, REQUIRED_INPUT_OBSERVATIONS_COLUMN_NAMES, orbitfit\n"
+        "rc, sep = INPUT_FORMAT_READERS['ADES_psv']\n"
+        f"r = rc({str(prepared)!r}, primary_id_column_name='layupID', sep=sep, required_columns=REQUIRED_INPUT_OBSERVATIONS_COLUMN_NAMES)\n"
+        "from layup.utilities.data_processing_utilities import create_chunks\n"
+        "data = r.read_objects(next(iter(create_chunks(r, 10000))))\n"
+        f"ar = {str(DATA.absolute())!r}\n"
+        "if sys.argv[1] == 'timed':\n"
+        "    fit_one.install_timed_fit(ar, fit_one.FitClock())\n"
+        "fit = orbitfit(data, cache_dir=ar, initial_guess=None, num_workers=1, primary_id_column_name='layupID',\n"
+        "               debias=True, weight_data='supplied', iod='auto', engine='cartesian', fit_nongrav='auto')\n"
+        "from layup.utilities.file_io.file_output import write_csv\n"
+        "import os, tempfile\n"
+        "out = os.path.join(tempfile.mkdtemp(), 'o.csv')\n"
+        "write_csv(fit, out)\n"
+        "print(hashlib.sha256(open(out, 'rb').read()).hexdigest(), len(fit))\n"
+    )
+    env = RL.layup_env(str(DATA.absolute()))
+    out = {}
+    for mode in ("public", "timed"):
+        p = subprocess.run([sys.executable, "-c", script, mode], capture_output=True, text=True, env=env, timeout=900)
+        assert p.returncode == 0, p.stderr[-600:]
+        out[mode] = p.stdout.strip().splitlines()[-1]
+    assert out["public"] == out["timed"], out

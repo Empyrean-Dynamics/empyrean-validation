@@ -14,15 +14,14 @@ model = Veres2017SigmaModel.from_csv()
 filled_ra, filled_dec, report = fill_missing(obs_codes, astcats, ra_sigma, dec_sigma, model)
 ```
 
-Consumers: the `adam-core` runner (adam-core's public `CORE_OD_V1` profile has no
-sigma-fill stage and requires finite, positive input variances) and the `layup`
+Consumers: the `adam-core-rust` runner (adam-core's public `CORE_OD_V1` profile has
+no sigma-fill stage and requires finite, positive input variances) and the `layup`
 runners (layup's `weight_data="supplied"` uses each observation's `rmsRA` /
 `rmsDec` and gives a missing one its flat C++ default). Both fill from this one
 model, which is why it lives here and not inside either runner.
 
-The `adam-core-rust` runner (the same `CORE_OD_V1` profile through adam-core's
-Rust crates) is not Python, so it reaches the same `fill_missing` through
-`fill_json.py`: one JSON object on stdin (`stn`, `astcat`, `rms_ra`, `rms_dec`)
+The `adam-core-rust` runner is not Python, so it reaches the same `fill_missing`
+through `fill_json.py`: one JSON object on stdin (`stn`, `astcat`, `rms_ra`, `rms_dec`)
 and one on stdout (`ra_sigma`, `dec_sigma` and `fill_missing`'s report), standard
 library only. One implementation and one set of labels, not a port.
 
@@ -61,7 +60,7 @@ removed.
 
 ## Fixture branch counts
 
-Measured by `runners/adam-core/count_fill_branches.py` over the 50 optical fixtures
+Measured over the 50 optical fixtures
 (space-based stations dropped first, as the OD rows do): 167,323 observations, of
 which 46,291 carry a reported sigma and 121,032 are filled:
 
@@ -82,5 +81,5 @@ so over the same 50 fixtures they see 183,464 observations: 58,764 reported, and
 124,700 filled (18,575 `station`, 90,539 `catalog`, 15,586 `no_catalog`, 0
 `catalog_unrecognized`), measured through `run_layup._prepare_input`.
 
-Per-object counts are recorded on every OD row (`adam_core_sigma_source`,
+Per-object counts are recorded on every OD row (`adam_core_rust_sigma_source`,
 `layup_sigma_source`).

@@ -21,11 +21,15 @@ description: >
   ACT_DATA_DIR), is the only fallback, as in engine-setup.
 
   After restoring, the action verifies that every file the engine names as
-  required is present and non-empty and prints what it staged (names, sizes,
-  the dataset slug). The files were hash-verified when prep synced them from
-  the registered set (empyrean-data.py sync checks every file against the set's
-  manifest); the cache is keyed by that slug, so restoring it is restoring those
-  bytes. The set itself ships no manifest file to re-verify against here.
+  required is present and non-empty, prints what it staged (names, sizes, the
+  dataset slug), and then VERIFIES THE RESTORED FILES BY HASH against the
+  registered dataset's manifest (size and sha256 of every file it names). prep
+  fetched that manifest from the bucket this run and kept it in a cache of its
+  own (key empyrean-data-manifest-<slug>-<run id>), so the bytes every job runs
+  the engine on are the registered bytes, not merely present ones. A hosted run
+  with no manifest, or a file that differs, refuses by name. (Under `gh act` the
+  host's synced copy has no bucket to fetch from, so the hash check is skipped
+  there, with a notice; a hosted run never skips it.)
 
 inputs:
   dataset:
@@ -43,6 +47,13 @@ runs:
       with:
         path: data
         key: empyrean-data-${{ inputs.dataset }}-set-only
+
+    - name: Restore the dataset manifest prep fetched this run
+      id: manifest
+      uses: actions/cache/restore@v4
+      with:
+        path: kernel-manifest
+        key: empyrean-data-manifest-${{ inputs.dataset }}-${{ github.run_id }}
 
     - name: Require a warm kernel cache (hosted run)
       if: env.ACT != 'true' && steps.cache.outputs.cache-hit != 'true'
@@ -92,3 +103,17 @@ runs:
         for f in $required; do
           printf '  %-40s %12s bytes\n' "$f" "$(wc -c < "$dir/$f" | tr -d ' ')"
         done
+
+    - name: Verify the kernel set by hash against the dataset manifest
+      shell: bash
+      run: |
+        if [ "${ACT:-}" = "true" ]; then
+          echo "engine-data: running under act, which has no bucket to fetch the dataset manifest from; the hash check is skipped (a hosted run never skips it)."
+          exit 0
+        fi
+        if [ "${{ steps.manifest.outputs.cache-hit }}" != "true" ]; then
+          echo "::error title=Dataset manifest missing::engine-data: no manifest on key empyrean-data-manifest-${{ inputs.dataset }}-${{ github.run_id }}; prep (engine-setup, writer role) saves it each run. Refusing to run the engine on kernels that cannot be verified against the registered hashes." >&2
+          exit 1
+        fi
+        python3 "${{ github.action_path }}/../../../scripts/verify_kernel_set.py" verify \
+          --manifest kernel-manifest/MANIFEST.json --data "$EMPYREAN_DATA_DIR"

@@ -1,16 +1,16 @@
 {
   "schema": 1,
-  "snapshot_id": "2026-10-25-e8a651a038fa",
+  "snapshot_id": "2026-12-22-ccf863b4fa47",
   "bucket": "gs://empyrean-validation/inputs",
-  "tree_hash": "e8a651a038faba586c2771ed083f9ffd02b6ea1c5a6786818c1ab0f4c63061fc",
-  "files_total": 5197,
+  "tree_hash": "ccf863b4fa47d757e6a827a1a2390947a22ede4fcd571600b3a26e123d2d7d98",
+  "files_total": 5747,
   "products": {
     "psv": 50,
     "psv-radar": 5,
-    "horizons": 5092,
+    "horizons": 5642,
     "sbdb": 50
   },
   "partial": false,
-  "minted_utc": "2026-10-25T20:57:08Z",
-  "minted_by": "https://github.com/Empyrean-Dynamics/empyrean-validation/actions/runs/40231662519"
+  "minted_utc": "2026-12-22T06:01:39Z",
+  "minted_by": "https://github.com/Empyrean-Dynamics/empyrean-validation/actions/runs/50973613662"
 }

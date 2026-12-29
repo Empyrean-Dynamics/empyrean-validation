@@ -1,22 +1,29 @@
 //! Canonical-plan generator.
 //!
 //! [`build_plan`] reads the [`crate::catalog`], queries JPL SBDB for
-//! initial conditions and non-gravitational parameters, queries JPL
-//! Horizons for reference state vectors and reference ephemerides at
-//! every `(object, dt)`, and emits a [`ValidationPlan`] (`Vec<ValidationResult>`
+//! initial conditions and non-gravitational parameters, reads the sealed
+//! Horizons references (state vectors and observer tables at every
+//! `(object, dt)`) with the suite's own reader ([`crate::horizons_ref`], never
+//! the engine's Horizons client), and emits a [`ValidationPlan`] (`Vec<ValidationResult>`
 //! with `channel = "plan"`) that every replay channel consumes.
 //!
 //! # Inputs come from the pinned snapshot, never the network
 //!
-//! Both SBDB and Horizons queries go through the published `empyrean`
-//! crate's disk-cached JPL clients (`cache_dir`-keyed), but the suite points
-//! `cache_dir` at the pinned inputs snapshot on disk (`fixtures/sbdb`,
-//! `fixtures/horizons`) and seals the JPL and MPC hosts, so the clients read
-//! the snapshot and never reach the network. A query that misses the snapshot
+//! SBDB goes through the published `empyrean` crate's disk-cached client
+//! (`cache_dir`-keyed); the Horizons references are read by
+//! [`crate::horizons_ref`] from the snapshot's files directly. The suite points
+//! both at the pinned inputs snapshot on disk (`fixtures/sbdb`,
+//! `fixtures/horizons`) and seals the JPL and MPC hosts, so nothing reaches the
+//! network. A reference that misses the snapshot
 //! is a gap in the pinned inputs, not a transient outage: [`build_plan`] fails
 //! the whole plan naming the object, the product and the lookup key (see
 //! [`crate::inputs`]) rather than dropping the object, so a short reference can
 //! never look complete.
+//!
+//! One absence is not a gap: Horizons itself declining an ephemeris before the start of an
+//! object's span, sealed in the snapshot as the refusal ([`crate::horizons_ref::RefError::OutsideSpan`]).
+//! The rows at that horizon (and observer) are dropped by name, for every tool alike
+//! ([`crate::schema::NoReferenceRow`]); every other row of the object is planned as usual.
 //!
 //! # Plan row shape
 //!
@@ -63,11 +70,13 @@
 use std::collections::HashMap;
 
 #[cfg(feature = "distribution")]
-use empyrean::EphemerisEntry;
+use crate::horizons_ref::ObserverRef;
 
 #[cfg(feature = "distribution")]
 use crate::catalog::{DEFAULT_DT_DAYS, OBSERVER_CODES};
 use crate::catalog::{ValidationObject, is_close_approach};
+#[cfg(feature = "distribution")]
+use crate::schema::NoReferenceRow;
 #[cfg(feature = "distribution")]
 use crate::schema::{ValidationPlan, ValidationResult};
 use crate::schema::{channels, test_types, uncertainty_modes};
@@ -126,25 +135,21 @@ impl Default for PlanConfig {
 /// rather than skipping the object, so the plan is either the full catalog or
 /// an explicit failure naming the missing input.
 ///
-/// Needs the `distribution` feature: the SBDB and Horizons query clients live in
+/// Needs the `distribution` feature: the SBDB query client lives in
 /// the `empyrean` wrapper.
 #[cfg(feature = "distribution")]
-pub fn build_plan(
+pub fn fetch_sbdb_only(
     objects: &[&ValidationObject],
-    config: &PlanConfig,
     sbdb_cache_dir: &std::path::Path,
-    horizons_cache_dir: &std::path::Path,
-) -> Result<ValidationPlan, String> {
-    use crate::inputs::{InputProduct, ephemeris_key, missing_input, vectors_key};
-    let timestamp = chrono::Utc::now().to_rfc3339();
-    let mut plan: ValidationPlan = Vec::new();
-
-    eprintln!("Fetching initial conditions and reference values...");
-
+) -> Result<usize, String> {
+    use crate::inputs::{InputProduct, missing_input};
+    // The mint legs fetch SBDB only: the Horizons references come from the suite's own client
+    // (`scripts/horizons_mint.py`), never from the engine's, so JPL is not loaded twice and
+    // nothing of the engine's Horizons client reaches the snapshot.
+    let mut n = 0;
     for obj in objects {
-        // 1. SBDB → IC epoch + non-grav parameters.
-        let sbdb = match empyrean::query_sbdb(&[obj.sbdb_query], Some(sbdb_cache_dir)) {
-            Ok(b) if !b.orbits.is_empty() => b,
+        match empyrean::query_sbdb(&[obj.sbdb_query], Some(sbdb_cache_dir)) {
+            Ok(b) if !b.orbits.is_empty() => n += 1,
             Ok(_) => {
                 return Err(missing_input(
                     obj.name,
@@ -163,70 +168,90 @@ pub fn build_plan(
                     &e.to_string(),
                 ));
             }
-        };
-        let epoch = match sbdb.orbits[0].state.epoch.mjd_tdb() {
-            Ok(t) => t,
-            Err(e) => {
-                // The SBDB record is present but its epoch does not convert —
-                // a malformed pinned input, not a miss. Still fatal: dropping
-                // the object silently shrank the reference.
+        }
+    }
+    Ok(n)
+}
+
+/// Build the plan from the pinned inputs snapshot, and name every row it drops for want of a JPL
+/// reference.
+///
+/// A horizon whose reference the snapshot seals as Horizons declining it
+/// ([`RefError::OutsideSpan`]) has none of its rows planned, for any tool and any uncertainty
+/// method: the second value names each of them, with Horizons' boundary
+/// ([`NoReferenceRow`]). Every other horizon of the object is planned as usual, and the object's
+/// orbit-determination rows are unaffected. The initial state at the catalog epoch cannot be
+/// dropped: with no reference there the whole plan fails by name.
+#[cfg(feature = "distribution")]
+pub fn build_plan(
+    objects: &[&ValidationObject],
+    config: &PlanConfig,
+    sbdb_cache_dir: &std::path::Path,
+    horizons_cache_dir: &std::path::Path,
+    engine: &dyn crate::adapter::Engine,
+) -> Result<(ValidationPlan, Vec<NoReferenceRow>), String> {
+    use crate::horizons_ref::{RefError, read_observer, read_vectors};
+    use crate::inputs::{InputProduct, missing_input};
+    let timestamp = chrono::Utc::now().to_rfc3339();
+    let mut plan: ValidationPlan = Vec::new();
+    let mut no_reference: Vec<NoReferenceRow> = Vec::new();
+
+    eprintln!("Fetching initial conditions and reference values...");
+
+    for obj in objects {
+        // 1. JPL's non-gravitational model, read raw from the pinned SBDB record. The engine's
+        //    SBDB reader is never consulted for a reference (its Marsden alpha is 0.1113, not
+        //    JPL's 0.1112620426: bead empyrean-xm3k8).
+        let jpl_ng = crate::seed::load_nongrav(obj.sbdb_query, sbdb_cache_dir).map_err(|e| {
+            missing_input(
+                obj.name,
+                InputProduct::Sbdb,
+                obj.sbdb_query,
+                sbdb_cache_dir,
+                &e,
+            )
+        })?;
+        // The catalog epoch is the epoch SBDB publishes its state and covariance together (the
+        // covariance block's), never the orbit-element epoch: every Horizons reference below is
+        // built at it plus each dt. An object whose record publishes no covariance has no catalog
+        // epoch and is refused by name.
+        let seed = crate::seed::load(obj.sbdb_query, sbdb_cache_dir)
+            .map_err(|e| format!("{}: SBDB covariance: {e}", obj.name))?;
+        let epoch = match seed.as_ref() {
+            Some(sd) => sd.epoch_mjd_tdb,
+            None => {
                 return Err(format!(
-                    "{}: SBDB record in the pinned snapshot has an unreadable epoch: {e}",
+                    "{}: the SBDB record publishes no covariance, so the object has no catalog \
+                     epoch; refused by name",
                     obj.name
                 ));
             }
         };
 
-        // The object's own SBDB covariance (with the state it belongs to), or
-        // `None` when the record publishes none. Every uncertainty row starts
-        // from it; nothing is ever made up in its place.
-        let seed = crate::seed::load(obj.sbdb_query, sbdb_cache_dir)
-            .map_err(|e| format!("{}: SBDB covariance: {e}", obj.name))?;
+        // 2. No initial state here. A row starts from the CATALOG state (JPL's SBDB state at the
+        //    catalog epoch, converted by the engine), which `jpl_fit::apply_catalog_state` sets and
+        //    refuses by name when it cannot; the plan never carries Horizons' vector as a row's start
+        //    (it used to, until the caller overwrote it: a plan built and used without that step
+        //    started every row from the reference it is compared with, review E14). Horizons is the
+        //    reference at each horizon below, the dt = 0 one included.
 
-        // 2. Horizons IC at SBDB epoch.
-        let (ic_pos, ic_vel) = match empyrean::query_horizons_vectors(
-            obj.horizons_command,
-            empyrean::Epoch::from_mjd_tdb(epoch),
-            Some(horizons_cache_dir),
-        ) {
-            Ok(h) => h,
-            Err(e) => {
-                return Err(missing_input(
-                    obj.name,
-                    InputProduct::HorizonsVectors,
-                    &vectors_key(obj.horizons_command, epoch),
-                    horizons_cache_dir,
-                    &e.to_string(),
-                ));
-            }
-        };
-
-        // Marsden non-grav from SBDB. SBDB defaults to inverse_square for
-        // asteroids and water-ice for comets. `dt` is the SBDB time-delay
-        // (days) applied to g(r) — non-zero for Jupiter-family comets and
-        // some interstellar objects (67P=+45.7d, 2I/Borisov=−65.1d).
-        let (a1, a2, a3, g_alpha, g_r0, g_m, g_n, g_k, ng_dt) = {
-            let o = &sbdb.orbits[0];
-            // The wrapper carries the Marsden g(r) parameters as flat
-            // fields with an all-zero sentinel for the inverse-square
-            // default; the plan rows record the canonical inverse-square
-            // constants (α=1, r0=1, m=2, n=0, k=0) in that case, exactly
-            // as the engine-typed client did.
-            let has_g = o.ng_alpha != 0.0
-                || o.ng_r0 != 0.0
-                || o.ng_m != 0.0
-                || o.ng_n != 0.0
-                || o.ng_k != 0.0;
-            let (ga, gr0, gm, gn, gk) = if has_g {
-                (o.ng_alpha, o.ng_r0, o.ng_m, o.ng_n, o.ng_k)
-            } else {
-                (1.0, 1.0, 2.0, 0.0, 0.0)
-            };
-            (o.a1, o.a2, o.a3, ga, gr0, gm, gn, gk, o.non_grav_dt)
-        };
+        // JPL's Marsden terms, exactly as SBDB lists them (A1..A3, DT, ALN, R0, NM, NN, NK); a
+        // g(r) parameter the record omits takes the Marsden water-sublimation constant
+        // (`seed::JPL_DEFAULT_*`; JPL documents no default, the choice is measured).
+        let (a1, a2, a3, g_alpha, g_r0, g_m, g_n, g_k, ng_dt) = (
+            jpl_ng.a1,
+            jpl_ng.a2,
+            jpl_ng.a3,
+            jpl_ng.g[0],
+            jpl_ng.g[1],
+            jpl_ng.g[2],
+            jpl_ng.g[3],
+            jpl_ng.g[4],
+            jpl_ng.dt,
+        );
 
         eprintln!(
-            "  {}: epoch={:.1} MJD TDB (Horizons IC, a1={:.2e}, dt={:?})",
+            "  {}: catalog epoch={:.1} MJD TDB (a1={:.2e}, dt={:?})",
             obj.name, epoch, a1, ng_dt
         );
 
@@ -240,41 +265,28 @@ pub fn build_plan(
         let mut sun_vectors: HashMap<i64, ([f64; 3], [f64; 3])> = HashMap::new();
         for &dt in dt_list {
             let target = epoch + dt;
-            match empyrean::query_horizons_vectors(
-                obj.horizons_command,
-                empyrean::Epoch::from_mjd_tdb(target),
-                Some(horizons_cache_dir),
-            ) {
+            match read_vectors(horizons_cache_dir, obj.horizons_command, target) {
                 Ok(h) => {
-                    horizons_vectors.insert(dt as i64, h);
+                    horizons_vectors.insert(dt as i64, (h.pos_au, h.vel_au_d));
                 }
-                Err(e) => {
-                    return Err(missing_input(
-                        obj.name,
-                        InputProduct::HorizonsVectors,
-                        &vectors_key(obj.horizons_command, target),
-                        horizons_cache_dir,
-                        &e.to_string(),
-                    ));
+                // Horizons declines here: no row of this horizon is planned, for any tool.
+                Err(e @ RefError::OutsideSpan { .. }) => {
+                    no_reference.push(NoReferenceRow {
+                        object: obj.name.to_string(),
+                        test_type: "propagation".to_string(),
+                        dt_days: dt,
+                        observer: None,
+                        reason: e.no_reference_reason().unwrap_or_default(),
+                    });
+                    continue;
                 }
+                Err(e) => return Err(e.for_object(obj.name, InputProduct::HorizonsVectors)),
             }
-            match empyrean::query_horizons_vectors(
-                "10",
-                empyrean::Epoch::from_mjd_tdb(target),
-                Some(horizons_cache_dir),
-            ) {
+            match read_vectors(horizons_cache_dir, "10", target) {
                 Ok(h) => {
-                    sun_vectors.insert(dt as i64, h);
+                    sun_vectors.insert(dt as i64, (h.pos_au, h.vel_au_d));
                 }
-                Err(e) => {
-                    return Err(missing_input(
-                        obj.name,
-                        InputProduct::HorizonsVectors,
-                        &vectors_key("10", target),
-                        horizons_cache_dir,
-                        &e.to_string(),
-                    ));
-                }
+                Err(e) => return Err(e.for_object(obj.name, InputProduct::HorizonsVectors)),
             }
         }
 
@@ -283,40 +295,33 @@ pub fn build_plan(
         // report averages the pairwise sky-plane separation over the sites.
         // (Propagation state vectors above are observer-independent — one
         // per (object, dt) — so they are not looped over observers.)
-        let mut horizons_ephemeris: HashMap<(&str, i64), EphemerisEntry> = HashMap::new();
+        let mut horizons_ephemeris: HashMap<(&str, i64), ObserverRef> = HashMap::new();
         for &obs in OBSERVER_CODES {
             // The whole dt grid, epoch included: the rust runner queries and
             // validates the ephemeris at dt = 0 too, so the from-scratch plan
             // must carry every (observer, dt) to match the stripped reference.
             for &dt in dt_list {
                 let target = epoch + dt;
-                match empyrean::query_horizons(
-                    &[obj.horizons_command],
+                match read_observer(
+                    engine,
+                    horizons_cache_dir,
+                    obj.horizons_command,
                     obs,
-                    &[empyrean::Epoch::from_mjd_tdb(target)],
-                    Some(horizons_cache_dir),
+                    target,
                 ) {
-                    Ok(r) if !r.is_empty() => {
-                        horizons_ephemeris.insert((obs, dt as i64), r.into_iter().next().unwrap());
+                    Ok(r) => {
+                        horizons_ephemeris.insert((obs, dt as i64), r);
                     }
-                    Ok(_) => {
-                        return Err(missing_input(
-                            obj.name,
-                            InputProduct::HorizonsEphemeris,
-                            &ephemeris_key(obj.horizons_command, obs, target),
-                            horizons_cache_dir,
-                            "ephemeris query returned no records",
-                        ));
+                    Err(e @ RefError::OutsideSpan { .. }) => {
+                        no_reference.push(NoReferenceRow {
+                            object: obj.name.to_string(),
+                            test_type: "ephemeris".to_string(),
+                            dt_days: dt,
+                            observer: Some(obs.to_string()),
+                            reason: e.no_reference_reason().unwrap_or_default(),
+                        });
                     }
-                    Err(e) => {
-                        return Err(missing_input(
-                            obj.name,
-                            InputProduct::HorizonsEphemeris,
-                            &ephemeris_key(obj.horizons_command, obs, target),
-                            horizons_cache_dir,
-                            &e.to_string(),
-                        ));
-                    }
+                    Err(e) => return Err(e.for_object(obj.name, InputProduct::HorizonsEphemeris)),
                 }
             }
         }
@@ -339,8 +344,6 @@ pub fn build_plan(
                         epoch,
                         dt,
                         tier,
-                        ic_pos,
-                        ic_vel,
                         (a1, a2, a3, g_alpha, g_r0, g_m, g_n, g_k, ng_dt),
                         ref_pos,
                         ref_vel,
@@ -369,8 +372,6 @@ pub fn build_plan(
                         epoch,
                         dt,
                         obs,
-                        ic_pos,
-                        ic_vel,
                         (a1, a2, a3, g_alpha, g_r0, g_m, g_n, g_k, ng_dt),
                         hor,
                         Some(&tag),
@@ -404,7 +405,20 @@ pub fn build_plan(
     }
 
     eprintln!("Plan: {} rows", plan.len());
-    Ok(plan)
+    for n in &no_reference {
+        eprintln!(
+            "  dropped, no JPL reference: {} {} dt={}{}: {}",
+            n.object,
+            n.test_type,
+            n.dt_days,
+            n.observer
+                .as_deref()
+                .map(|o| format!(" observer {o}"))
+                .unwrap_or_default(),
+            n.reason
+        );
+    }
+    Ok((plan, no_reference))
 }
 
 /// The uncertainty **methods** the plan emits for one object.
@@ -514,8 +528,6 @@ fn propagation_plan_row(
     epoch: f64,
     dt: f64,
     tier: &str,
-    ic_pos: [f64; 3],
-    ic_vel: [f64; 3],
     nongrav: (f64, f64, f64, f64, f64, f64, f64, f64, Option<f64>),
     ref_pos: [f64; 3],
     ref_vel: [f64; 3],
@@ -533,8 +545,9 @@ fn propagation_plan_row(
     r.force_model = tier.to_string();
     r.test_type = test_types::PROPAGATION.to_string();
     r.channel = channels::PLAN.to_string();
-    r.ic_pos_au = Some(ic_pos);
-    r.ic_vel_au_d = Some(ic_vel);
+    // The start state is set by `jpl_fit::apply_catalog_state`, never here.
+    r.ic_pos_au = None;
+    r.ic_vel_au_d = None;
     r.ic_a1 = Some(a1);
     r.ic_a2 = Some(a2);
     r.ic_a3 = Some(a3);
@@ -563,10 +576,8 @@ fn ephemeris_plan_row(
     epoch: f64,
     dt: f64,
     obs_code: &str,
-    ic_pos: [f64; 3],
-    ic_vel: [f64; 3],
     nongrav: (f64, f64, f64, f64, f64, f64, f64, f64, Option<f64>),
-    hor: &EphemerisEntry,
+    hor: &ObserverRef,
     uncertainty: Option<&str>,
     timestamp: &str,
 ) -> ValidationResult {
@@ -581,8 +592,9 @@ fn ephemeris_plan_row(
     r.test_type = test_types::EPHEMERIS.to_string();
     r.channel = channels::PLAN.to_string();
     r.observer = Some(obs_code.to_string());
-    r.ic_pos_au = Some(ic_pos);
-    r.ic_vel_au_d = Some(ic_vel);
+    // The start state is set by `jpl_fit::apply_catalog_state`, never here.
+    r.ic_pos_au = None;
+    r.ic_vel_au_d = None;
     r.ic_a1 = Some(a1);
     r.ic_a2 = Some(a2);
     r.ic_a3 = Some(a3);
@@ -945,11 +957,17 @@ fn plan_exclusion(row: &serde_json::Map<String, serde_json::Value>) -> Option<Pl
 fn catalog_note_for(row: &serde_json::Map<String, serde_json::Value>) -> &'static str {
     row.get("object")
         .and_then(|o| o.as_str())
-        .and_then(|name| {
-            crate::catalog::filter_by_name(&[name])
-                .first()
-                .map(|o| o.notes)
-        })
+        .map(catalog_note_of)
+        .unwrap_or("")
+}
+
+/// The catalog's own note for an object by name (empty when the catalog does
+/// not hold it). Every result row's `notes` begins with this text; a runner
+/// appends its outcome after it.
+pub(crate) fn catalog_note_of(object: &str) -> &'static str {
+    crate::catalog::filter_by_name(&[object])
+        .first()
+        .map(|o| o.notes)
         .unwrap_or("")
 }
 
@@ -1069,6 +1087,249 @@ mod tests {
         assert!(cfg.uncertainty_axis);
     }
 
+    /// An engine with a fixed TDB - TT, standing in for the registered one (these tests read no
+    /// kernel): the TT instant of a TDB epoch is `epoch - offset / 86400`.
+    #[cfg(feature = "distribution")]
+    struct FixedOffset(f64);
+    #[cfg(feature = "distribution")]
+    impl crate::adapter::Engine for FixedOffset {
+        fn move_state(
+            &self,
+            _: f64,
+            _: [f64; 6],
+            _: (crate::jpl_fit::FitFrame, crate::jpl_fit::FitOrigin),
+            _: (crate::jpl_fit::FitFrame, crate::jpl_fit::FitOrigin),
+        ) -> Result<[f64; 6], String> {
+            Err("no state moves here".into())
+        }
+        fn mjd_utc_of_tdb(&self, _: f64) -> Result<f64, String> {
+            Err("no UTC here".into())
+        }
+        fn mjd_tdb_of_utc(&self, _: f64) -> Result<f64, String> {
+            Err("no UTC here".into())
+        }
+        fn tdb_minus_tt_seconds(&self, _: f64) -> Result<f64, String> {
+            Ok(self.0)
+        }
+    }
+
+    /// `template` with the Julian date its first table row prints replaced by `jd` (the printed
+    /// epoch is the only thing the reader ties to the key; the rest of a table is the template's).
+    #[cfg(feature = "distribution")]
+    fn with_printed_jd(template: &str, jd: &str) -> String {
+        let (head, rest) = template.split_once("$$SOE\n").unwrap();
+        let end = rest.find([' ', ',']).unwrap();
+        format!("{head}$$SOE\n{jd}{}", &rest[end..])
+    }
+
+    #[cfg(feature = "distribution")]
+    fn write_entry_file(dir: &std::path::Path, key: &str, result: &str) {
+        let doc =
+            serde_json::json!({"key": key, "response": {"result": result, "signature": null}});
+        std::fs::write(
+            dir.join(crate::inputs::cache_file_name(key)),
+            doc.to_string(),
+        )
+        .unwrap();
+    }
+
+    /// A recorded table with its `Target body name` line naming `body`: the synthesized tables of
+    /// these tests stand in for another object's, and the reader checks the printed body against the
+    /// command asked for.
+    #[cfg(feature = "distribution")]
+    fn with_target(table: &str, body: &str) -> String {
+        table
+            .lines()
+            .map(|l| {
+                if l.trim_start().starts_with("Target body name:") {
+                    format!("Target body name: {body}")
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// 2020 CD3 with Horizons declining its two earliest horizons (the real refusals, sealed in the
+    /// snapshot): for EVERY tool, no row at those horizons is planned, each is named with Horizons'
+    /// boundary, and every other horizon and the object's orbit-determination rows are planned as
+    /// usual. The references of the other horizons are synthesized from hardcoded tables with the
+    /// printed epoch set to each key's own, in a temporary snapshot.
+    #[cfg(feature = "distribution")]
+    #[test]
+    fn horizons_declining_a_horizon_drops_its_rows_by_name_and_only_those() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let obj = catalog::filter_by_name(&["2020 CD3"])[0];
+        let sbdb = root.join("fixtures/sbdb");
+        let epoch = crate::seed::load(obj.sbdb_query, &sbdb)
+            .unwrap()
+            .unwrap()
+            .epoch_mjd_tdb;
+        use crate::horizons_ref::test_tables as tables;
+        let vec_table = tables::bennu_vectors();
+        let obs_table = tables::bennu_observer_500();
+        let vec_refusal = tables::VECTORS_REFUSED.to_string();
+        let obs_refusal = tables::OBSERVER_REFUSED.to_string();
+        let engine = FixedOffset(1.5e-3);
+        let outside = [-5475.0, -3650.0];
+        let tmp = tempfile::tempdir().unwrap();
+        for &dt in DEFAULT_DT_DAYS {
+            let target = epoch + dt;
+            let refused = outside.contains(&dt);
+            let vkey = crate::inputs::vectors_key(obj.horizons_command, target);
+            let jd = format!("{:.9}", target + 2_400_000.5);
+            write_entry_file(
+                tmp.path(),
+                &vkey,
+                &if refused {
+                    vec_refusal.clone()
+                } else {
+                    with_target(&with_printed_jd(&vec_table, &jd), "(2020 CD3)")
+                },
+            );
+            if !refused {
+                let skey = crate::inputs::vectors_key("10", target);
+                write_entry_file(
+                    tmp.path(),
+                    &skey,
+                    &with_target(&with_printed_jd(&vec_table, &jd), "Sun (10)"),
+                );
+            }
+            let tt = crate::adapter::Engine::mjd_tt_of_tdb(&engine, target).unwrap();
+            for obs in OBSERVER_CODES {
+                let okey = format!(
+                    "{}|{obs}|{}",
+                    obj.horizons_command,
+                    crate::inputs::jd_key_string(target)
+                );
+                let body = if refused {
+                    obs_refusal.clone()
+                } else {
+                    with_target(
+                        &with_printed_jd(&obs_table, &format!("{:.10}", tt + 2_400_000.5)),
+                        "(2020 CD3)",
+                    )
+                };
+                write_entry_file(tmp.path(), &okey, &body);
+            }
+        }
+        let (plan, no_ref) =
+            build_plan(&[obj], &PlanConfig::default(), &sbdb, tmp.path(), &engine).unwrap();
+        // No row starts from Horizons' vector (review E14): the start state is the catalog's,
+        // set afterwards by `apply_catalog_state`, which refuses by name what it cannot set.
+        assert!(
+            plan.iter()
+                .filter(|r| r.test_type == "propagation" || r.test_type == "ephemeris")
+                .all(|r| r.ic_pos_au.is_none() && r.ic_vel_au_d.is_none()),
+            "a plan row was started from Horizons' vector"
+        );
+
+        // Named: one entry per (test type, horizon, observer): 2 vectors + 2 x 5 observer tables.
+        assert_eq!(no_ref.len(), 2 + 2 * OBSERVER_CODES.len(), "{no_ref:?}");
+        for n in &no_ref {
+            assert_eq!(n.object, "2020 CD3");
+            assert!(outside.contains(&n.dt_days), "{n:?}");
+            assert!(
+                n.reason.starts_with(crate::schema::NO_JPL_REFERENCE_PREFIX),
+                "{n:?}"
+            );
+            let scale = if n.test_type == "propagation" {
+                "TDB"
+            } else {
+                "TT"
+            };
+            assert!(
+                n.reason
+                    .ends_with(&format!("before 2014-12-31 23:59:07 {scale}")),
+                "{n:?}"
+            );
+            assert_eq!(n.observer.is_some(), n.test_type == "ephemeris", "{n:?}");
+        }
+        // Dropped for every tool: the plan is what every tool replays, and holds no row there.
+        let methods = plan_methods_for_object(obj, true).len();
+        let kept = DEFAULT_DT_DAYS.len() - outside.len();
+        let count = |tt: &str| plan.iter().filter(|r| r.test_type == tt).count();
+        assert_eq!(count("propagation"), kept * methods);
+        assert_eq!(count("ephemeris"), OBSERVER_CODES.len() * kept * methods);
+        for r in plan
+            .iter()
+            .filter(|r| r.test_type == "propagation" || r.test_type == "ephemeris")
+        {
+            assert!(
+                !outside.contains(&r.dt_days),
+                "{} dt {}",
+                r.test_type,
+                r.dt_days
+            );
+        }
+        // Everything else stays: the epoch's own rows, the other rungs, and the OD rows.
+        assert!(
+            plan.iter()
+                .any(|r| r.test_type == "propagation" && r.dt_days == 0.0)
+        );
+        assert!(
+            plan.iter()
+                .any(|r| r.test_type == "propagation" && r.dt_days == -1825.0)
+        );
+        assert!(
+            plan.iter()
+                .any(|r| r.test_type == "propagation" && r.dt_days == 5475.0)
+        );
+        let od_expected: usize = PlanConfig::default()
+            .tiers
+            .iter()
+            .map(|t| od_plan_rows(obj, t, true, "t").len())
+            .sum();
+        assert!(od_expected > 0);
+        assert_eq!(
+            plan.iter()
+                .filter(|r| r.test_type != "propagation" && r.test_type != "ephemeris")
+                .count(),
+            od_expected + usize::from(crate::catalog::has_radar_fixture(obj.name))
+        );
+
+        // The control: with every reference present (no refusal) nothing is dropped, so the
+        // counts above come from the refusals and nothing else.
+        for &dt in &outside {
+            let target = epoch + dt;
+            let jd = format!("{:.9}", target + 2_400_000.5);
+            write_entry_file(
+                tmp.path(),
+                &crate::inputs::vectors_key(obj.horizons_command, target),
+                &with_target(&with_printed_jd(&vec_table, &jd), "(2020 CD3)"),
+            );
+            write_entry_file(
+                tmp.path(),
+                &crate::inputs::vectors_key("10", target),
+                &with_target(&with_printed_jd(&vec_table, &jd), "Sun (10)"),
+            );
+            let tt = crate::adapter::Engine::mjd_tt_of_tdb(&engine, target).unwrap();
+            for obs in OBSERVER_CODES {
+                let okey = format!(
+                    "{}|{obs}|{}",
+                    obj.horizons_command,
+                    crate::inputs::jd_key_string(target)
+                );
+                write_entry_file(
+                    tmp.path(),
+                    &okey,
+                    &with_target(
+                        &with_printed_jd(&obs_table, &format!("{:.10}", tt + 2_400_000.5)),
+                        "(2020 CD3)",
+                    ),
+                );
+            }
+        }
+        let (full, none) =
+            build_plan(&[obj], &PlanConfig::default(), &sbdb, tmp.path(), &engine).unwrap();
+        assert!(none.is_empty());
+        assert_eq!(
+            full.len(),
+            plan.len() + (2 + 2 * OBSERVER_CODES.len()) * methods
+        );
+    }
+
     #[cfg(feature = "distribution")]
     #[test]
     fn propagation_plan_row_carries_test_identity_and_ic() {
@@ -1078,8 +1339,6 @@ mod tests {
             61000.0,
             30.0,
             "standard",
-            [1.0, 0.0, 0.0],
-            [0.0, 0.017, 0.0],
             (5e-13, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None),
             [1.0, 0.0, 0.0],
             [0.0, 0.017, 0.0],
@@ -1096,6 +1355,9 @@ mod tests {
         assert_eq!(r.t_mjd_tdb, 61030.0);
         assert!(r.emp_pos_au.is_none());
         assert_eq!(r.propagation_uncertainty.as_deref(), Some("none"),);
+        // Review E14: a plan row never carries Horizons' vector as its start; the catalog state is
+        // set by `jpl_fit::apply_catalog_state` or the plan is refused.
+        assert!(r.ic_pos_au.is_none() && r.ic_vel_au_d.is_none());
     }
 
     #[cfg(feature = "distribution")]
@@ -1151,8 +1413,6 @@ mod tests {
             61000.0,
             30.0,
             "standard",
-            [1.0, 0.0, 0.0],
-            [0.0, 0.017, 0.0],
             (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None),
             [1.0, 0.0, 0.0],
             [0.0, 0.017, 0.0],
@@ -1167,47 +1427,18 @@ mod tests {
     #[test]
     fn ephemeris_plan_row_marks_self_perturbers() {
         let pallas = catalog::filter_by_name(&["Pallas"])[0];
-        // `EphemerisEntry` has no `Default`; the plan row only reads
-        // ra/dec/rho/light-time, the rest is filler.
-        let hor = EphemerisEntry {
-            orbit_id: "Pallas".to_string(),
-            epoch: empyrean::Epoch::from_mjd_tdb(61030.0),
+        let hor = ObserverRef {
             ra_deg: 10.0,
             dec_deg: -5.0,
             rho_au: 1.5,
-            vrho_au_day: 0.0,
-            vra_deg_day: 0.0,
-            vdec_deg_day: 0.0,
             light_time_days: 0.01,
-            phase_angle_deg: 0.0,
-            elongation_deg: 0.0,
-            heliocentric_distance_au: 2.5,
-            mag: 9.0,
-            mag_sigma: 0.0,
-            zenith_angle_deg: 0.0,
-            azimuth_deg: 0.0,
-            hour_angle_deg: 0.0,
-            lunar_elongation_deg: 0.0,
-            position_angle_deg: 0.0,
-            sky_rate_deg_day: 0.0,
-            obs_code: "W84".to_string(),
-            covariance: None,
-            aberrated_state: [0.0; 6],
-            aberrated_covariance: None,
-            // 0.11.0 carriers: the row's own kind + packed joint + mixture
-            // tally. This filler row carries no covariance, so the joint and
-            // tally are absent and the kind is the first-order default.
-            cov_kind: empyrean::CovarianceKind::Linear,
-            joint: None,
-            mixture_tally: None,
+            epoch_offset_us: 0.0,
         };
         let r = ephemeris_plan_row(
             pallas,
             61000.0,
             30.0,
             "W84",
-            [1.0, 0.0, 0.0],
-            [0.0, 0.017, 0.0],
             (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None),
             &hor,
             Some(uncertainty_modes::NONE),
@@ -1368,8 +1599,6 @@ mod tests {
                 61000.0,
                 30.0,
                 "standard",
-                [1.0, 0.0, 0.0],
-                [0.0, 0.017, 0.0],
                 (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None),
                 [1.0, 0.0, 0.0],
                 [0.0, 0.017, 0.0],
@@ -1676,6 +1905,19 @@ mod tests {
         // OD rows carry no uncertainty tag and are always in the plan.
         let (plan, drops) = strip_to_plan(&[rust_row_with_unknown_fields(None)]).unwrap();
         assert_eq!((plan.len(), drops.total()), (1, 0));
+    }
+
+    /// The reference runner's timing arm (`none_detection_off`) is rust-only: the strip drops it,
+    /// so no replay channel and no external tool is asked to reproduce it, and the published plan
+    /// still holds the `detection_on` grid alone. Mutation: add the arm to
+    /// [`PLAN_UNCERTAINTY_AXES`] and it reaches the plan.
+    #[test]
+    fn the_detection_off_timing_arm_never_reaches_the_plan() {
+        let arm = uncertainty_modes::NONE_DETECTION_OFF;
+        assert!(!PLAN_UNCERTAINTY_AXES.contains(&arm));
+        let (plan, drops) = strip_to_plan(&[rust_row_with_unknown_fields(Some(arm))]).unwrap();
+        assert!(plan.is_empty(), "the timing arm leaked into the plan");
+        assert_eq!(drops.uncertainty_axis, 1);
     }
 
     #[test]

@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
+use super::cards::{LflCard, OdCard, Unit};
 use super::*;
 
 /// The data contract's version. Bump it when a field changes meaning.
@@ -30,17 +31,9 @@ pub fn archive_url(timestamp: &str) -> String {
     format!("{ARCHIVE_URL_PREFIX}{timestamp}/validation_report.html")
 }
 
-/// ASSIST's arm the timing card reads: the first-order arm, the one that matches
-/// the derivative order of the empyrean arm the card reads ([`EMP_SECTION1_ARM`]).
-const ASSIST_TIMING_ARM: &str = "assist_default_variational_on";
-
-/// The timing card's per-row upper percentile (the Part 2 timing matrix prints p5,
-/// p50 and p95).
-const TIMING_UPPER_PERCENTILE: u32 = 95;
-
 /// The Gaia single-frame astrometric floor, in milliarcseconds, drawn on the
 /// ephemeris card (owner, 2026-11-22). There is no JPL floor on propagation.
-const GAIA_FLOOR_MAS: f64 = 1.0;
+pub(super) const GAIA_FLOOR_MAS: f64 = 1.0;
 
 /// The whole summary layer's data.
 #[derive(Debug, Clone, Serialize)]
@@ -56,6 +49,11 @@ pub struct SummaryData {
 /// What this run is.
 #[derive(Debug, Clone, Serialize)]
 pub struct RunInfo {
+    /// The date this run's report was corrected after publication, if it was.
+    pub correction_date: Option<String>,
+    /// The owner's errata text of a superseding page, shown with the correction line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub errata: Option<String>,
     pub product: String,
     pub empyrean_version: String,
     /// The archive timestamp the publish step minted, `None` for a render that is
@@ -69,86 +67,67 @@ pub struct RunInfo {
     /// The first and last horizon, in years from the epoch.
     pub horizon_min_years: f64,
     pub horizon_max_years: f64,
+    /// Each object's catalog epoch and the zero-propagation check: at dt = 0 the
+    /// catalog state against Horizons at the same epoch. Empty when the rows carry
+    /// no catalog state (an older run).
+    pub catalog: Vec<CatalogCheck>,
 }
 
-/// The six cards, in the order the page shows them.
+/// One object's catalog epoch and the zero-propagation check.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CatalogCheck {
+    pub object: String,
+    /// The epoch at which SBDB publishes the state with its covariance, MJD TDB.
+    pub epoch_mjd_tdb: f64,
+    /// Distance between the catalog state and Horizons at that epoch, km.
+    pub offset_km: f64,
+    /// The same as time along the orbit: the offset over the orbital speed, seconds.
+    pub offset_seconds: f64,
+}
+
+/// The catalog epoch and the zero-propagation offset of every object whose dt = 0
+/// propagation row carries both the catalog state (`ic_*`) and Horizons' (`ref_*`),
+/// in object order.
+pub fn catalog_checks(results: &[ValidationResult]) -> Vec<CatalogCheck> {
+    let mut by: BTreeMap<&str, CatalogCheck> = BTreeMap::new();
+    for r in results
+        .iter()
+        .filter(|r| r.channel == "core" && r.test_type == "propagation" && r.dt_days == 0.0)
+    {
+        let (Some(ic), Some(rf), Some(v)) = (r.ic_pos_au, r.ref_pos_au, r.ref_vel_au_d) else {
+            continue;
+        };
+        let km = ((ic[0] - rf[0]).powi(2) + (ic[1] - rf[1]).powi(2) + (ic[2] - rf[2]).powi(2))
+            .sqrt()
+            * crate::compare::AU_KM;
+        let speed =
+            (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt() * crate::compare::AU_KM / 86_400.0;
+        if !(km.is_finite() && speed > 0.0) {
+            continue;
+        }
+        by.entry(r.object.as_str()).or_insert(CatalogCheck {
+            object: r.object.clone(),
+            epoch_mjd_tdb: r.epoch_mjd_tdb,
+            offset_km: km,
+            offset_seconds: km / speed,
+        });
+    }
+    by.into_values().collect()
+}
+
+/// The cards, in the order the page shows them: the six tool cards in a 3 by 2
+/// grid (accuracy over timing, one column per product), then channel fidelity and
+/// uncertainty.
 #[derive(Debug, Clone, Serialize)]
 pub struct Cards {
-    pub propagation: RangeCard,
-    pub ephemeris: RangeCard,
-    pub orbit_determination: FitCard,
-    pub timing: RangeCard,
+    pub propagation: LflCard,
+    pub ephemeris: LflCard,
+    pub orbit_determination: OdCard,
+    pub propagation_timing: LflCard,
+    pub ephemeris_timing: LflCard,
+    pub orbit_determination_timing: LflCard,
     pub channel_fidelity: FidelityCard,
     pub uncertainty: UncertaintyCard,
-}
-
-/// A card that draws each tool as a range strip on one shared log scale: a median
-/// dot and an upper-percentile tick.
-#[derive(Debug, Clone, Serialize)]
-pub struct RangeCard {
-    /// The section anchor the card links to.
-    pub anchor: String,
-    pub subtitle: String,
-    /// The label of the upper statistic (`p90`, `p95`).
-    pub upper_label: String,
-    /// The shared scale, `None` when no tool has a number.
-    pub axis: Option<LogAxis>,
-    /// A reference floor drawn as a dashed line, where the axis has one.
-    pub floor: Option<Floor>,
-    pub tools: Vec<RangeRow>,
-    /// A footnote for rows measured on a different boundary, `None` when none.
-    pub footnote: Option<String>,
-}
-
-/// A shared log10 scale: the decades the strips span.
-#[derive(Debug, Clone, Serialize)]
-pub struct LogAxis {
-    pub lo_decade: i32,
-    pub hi_decade: i32,
-    pub lo_text: String,
-    pub hi_text: String,
-}
-
-/// A reference floor on a range card.
-#[derive(Debug, Clone, Serialize)]
-pub struct Floor {
-    pub value: f64,
-    pub label: String,
-    pub text: String,
-}
-
-/// One tool's strip.
-#[derive(Debug, Clone, Serialize)]
-pub struct RangeRow {
-    pub slug: String,
-    pub label: String,
-    pub median: Option<f64>,
-    pub upper: Option<f64>,
-    pub median_text: Option<String>,
-    pub upper_text: Option<String>,
-    /// How many cells (rows) the statistic is over.
-    pub n: usize,
-    /// Why the tool has no number, or what its number is measured on.
-    pub note: Option<String>,
-}
-
-/// The orbit-determination card: every tool's fit counts over the same arc set.
-#[derive(Debug, Clone, Serialize)]
-pub struct FitCard {
-    pub anchor: String,
-    pub subtitle: String,
-    pub tools: Vec<FitRow>,
-}
-
-/// One tool's arcs: fit, ran without converging, never attempted.
-#[derive(Debug, Clone, Serialize)]
-pub struct FitRow {
-    pub slug: String,
-    pub label: String,
-    pub fit: usize,
-    pub not_converged: usize,
-    pub not_attempted: usize,
-    pub total: usize,
 }
 
 /// The channel-fidelity card: the 4 x 3 matrix the section-3.1 summary shows.
@@ -191,7 +170,9 @@ pub struct UncertaintyCard {
     pub n_objects: usize,
     pub n_radar_excluded: usize,
     pub within_1: FractionStat,
-    pub within_3: FractionStat,
+    /// Fits within the chi-square 99.73% bound (σ_eq at most 1.83 for k = 6): what "within 3σ"
+    /// means for a 6-dimensional distance, never σ_eq at most 3.
+    pub within_bound: FractionStat,
     pub median: MedianStat,
 }
 
@@ -234,8 +215,17 @@ pub enum ExceptionKind {
     FindorbCoverageFloor,
     /// layup fits that did not converge, named by its flag.
     LayupNotConverged,
+    /// Fits that used fewer than [`MIN_OBS_FOR_A_REPEATABLE_FIT`] observations: they do not
+    /// determine the orbit, so they vary run to run.
+    FewObservationFit,
     /// An external tool's radar fit that did not converge.
     ExternalRadarNotConverged,
+    /// A tool that ran but is left out of a card's comparison.
+    NotCompared,
+    /// Rows the reference engine (empyrean) refused: its own coverage only.
+    EmpyreanRefused,
+    /// Rows JPL Horizons has no ephemeris for: run by no tool.
+    NoJplReference,
 }
 
 /// One known exception.
@@ -279,6 +269,15 @@ pub struct RunFacts<'a> {
     pub dt_values: &'a [i64],
     pub epoch_mjd_tdb: f64,
     pub run_date: &'a str,
+    /// The date of a correction to the published report, `None` for a first render.
+    pub correction_date: Option<&'a str>,
+    /// The errata text a superseding page carries, `None` for any other render.
+    pub errata: Option<&'a str>,
+    /// Rows no tool ran because JPL Horizons has no ephemeris there (named in Known exceptions).
+    pub no_reference: &'a [crate::schema::NoReferenceRow],
+    /// Rows the reference engine refused: empyrean's own failures, named in Known exceptions and
+    /// counted against empyrean's coverage only.
+    pub engine_refused: &'a [crate::schema::RefusedRow],
 }
 
 /// The registry tools the run carries (JPL excluded): every tool with a row, or
@@ -292,32 +291,6 @@ pub(super) fn tools_in_run(results: &[ValidationResult]) -> BTreeSet<&'static st
         }
     }
     present
-}
-
-/// A strip row from a pair's cells.
-fn range_row(spec_slug: &str, label: &str, axis: GridAxis, stat: Option<GridStat>) -> RangeRow {
-    match stat {
-        Some(s) => RangeRow {
-            slug: spec_slug.to_string(),
-            label: label.to_string(),
-            median: Some(s.p50),
-            upper: Some(s.p90),
-            median_text: Some(grid_fmt(axis, s.p50)),
-            upper_text: Some(grid_fmt(axis, s.p90)),
-            n: s.n,
-            note: None,
-        },
-        None => RangeRow {
-            slug: spec_slug.to_string(),
-            label: label.to_string(),
-            median: None,
-            upper: None,
-            median_text: None,
-            upper_text: None,
-            n: 0,
-            note: None,
-        },
-    }
 }
 
 /// A power of ten as a labelled value on a card's axis: whole numbers with their
@@ -339,7 +312,7 @@ fn pow10_text(decade: i32) -> String {
 /// The axis end label for `10^decade` of a card's unit: position offsets in
 /// metres and kilometres, sky offsets in µas, mas and arcseconds, wall time in
 /// µs, ms and seconds.
-fn axis_text(axis: GridAxis, decade: i32) -> String {
+pub(super) fn axis_text(axis: GridAxis, decade: i32) -> String {
     match axis {
         GridAxis::PropKm if decade < 0 => format!("{} m", pow10_text(decade + 3)),
         GridAxis::PropKm => format!("{} km", pow10_text(decade)),
@@ -350,152 +323,6 @@ fn axis_text(axis: GridAxis, decade: i32) -> String {
         GridAxis::TimingMs if decade < 3 => format!("{} ms", pow10_text(decade)),
         GridAxis::TimingMs => format!("{} s", pow10_text(decade - 3)),
         GridAxis::SepArcsec => format!("{}\u{2033}", pow10_text(decade)),
-    }
-}
-
-/// The shared log scale of a card's strips: the decades from the smallest to the
-/// largest positive number, widened to at least one decade.
-fn log_axis(rows: &[RangeRow], floor: Option<f64>, axis: GridAxis) -> Option<LogAxis> {
-    let mut vals: Vec<f64> = rows
-        .iter()
-        .flat_map(|r| [r.median, r.upper])
-        .flatten()
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .collect();
-    vals.extend(floor.filter(|f| *f > 0.0));
-    let lo = vals.iter().cloned().fold(f64::INFINITY, f64::min);
-    let hi = vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    if !lo.is_finite() || !hi.is_finite() {
-        return None;
-    }
-    let lo_decade = lo.log10().floor() as i32;
-    let mut hi_decade = hi.log10().ceil() as i32;
-    if hi_decade <= lo_decade {
-        hi_decade = lo_decade + 1;
-    }
-    Some(LogAxis {
-        lo_decade,
-        hi_decade,
-        lo_text: axis_text(axis, lo_decade),
-        hi_text: axis_text(axis, hi_decade),
-    })
-}
-
-/// The propagation or ephemeris card: every tool's cells against JPL, the
-/// statistic the 1.1 and 1.2 panels print for that pair.
-fn grid_card(
-    anchor: &str,
-    subtitle: &str,
-    axis: GridAxis,
-    tools: Vec<GridTool>,
-    floor: Option<Floor>,
-) -> RangeCard {
-    let rows: Vec<RangeRow> = tools
-        .iter()
-        .filter(|t| t.present && t.ref_slug == "jpl")
-        .map(|t| range_row(&t.tool_slug, &t.label, axis, grid_stat(&t.vals)))
-        .collect();
-    let axis_scale = log_axis(&rows, floor.as_ref().map(|f| f.value), axis);
-    RangeCard {
-        anchor: anchor.to_string(),
-        subtitle: subtitle.to_string(),
-        upper_label: "p90".to_string(),
-        axis: axis_scale,
-        floor,
-        tools: rows,
-        footnote: None,
-    }
-}
-
-/// A timing strip from a [`TStat`].
-fn timing_row(slug: &str, label: &str, stat: Option<TStat>, note: Option<&str>) -> RangeRow {
-    match stat {
-        Some(s) => RangeRow {
-            slug: slug.to_string(),
-            label: label.to_string(),
-            median: Some(s.p50),
-            upper: Some(s.p95),
-            median_text: Some(fmt_ms(s.p50)),
-            upper_text: Some(fmt_ms(s.p95)),
-            n: s.n,
-            note: note.map(str::to_string),
-        },
-        None => RangeRow {
-            slug: slug.to_string(),
-            label: label.to_string(),
-            median: None,
-            upper: None,
-            median_text: None,
-            upper_text: None,
-            n: 0,
-            note: Some("not timed on propagation".to_string()),
-        },
-    }
-}
-
-/// The timing card: the wall time of one whole propagation call, median and p95,
-/// for every tool the run carries. Each number is the statistic of the Part 2
-/// timing matrix's row for that tool; ASSIST is measured on its integrate-only
-/// boundary and says so.
-fn timing_card(results: &[ValidationResult], present: &BTreeSet<&'static str>) -> RangeCard {
-    let mut rows: Vec<RangeRow> = Vec::new();
-    for spec in crate::tool_registry::TOOLS.iter().filter(|t| !t.truth) {
-        if !present.contains(spec.slug) {
-            continue;
-        }
-        let row = if spec.slug == "empyrean" {
-            let (s, _) = emp_timing(results, "propagation", Some(EMP_SECTION1_ARM));
-            timing_row(spec.slug, spec.label, s, None)
-        } else if spec.slug == "assist" {
-            timing_row(
-                spec.slug,
-                spec.label,
-                assist_timing(results, ASSIST_TIMING_ARM),
-                Some("integrate only"),
-            )
-        } else {
-            let stat = spec
-                .time
-                .and_then(|f| ext_timing(results, "propagation", &|r| (f.get)(r)));
-            timing_row(spec.slug, spec.label, stat, None)
-        };
-        rows.push(row);
-    }
-    let axis = log_axis(&rows, None, GridAxis::TimingMs);
-    let footnote = rows
-        .iter()
-        .any(|r| r.note.as_deref() == Some("integrate only"))
-        .then(|| "integrate only: the integration call, no construction or detection".to_string());
-    RangeCard {
-        anchor: "s-prop-c".to_string(),
-        subtitle: format!("propagation, wall time per call, median and p{TIMING_UPPER_PERCENTILE}"),
-        upper_label: format!("p{TIMING_UPPER_PERCENTILE}"),
-        axis,
-        floor: None,
-        tools: rows,
-        footnote,
-    }
-}
-
-/// The orbit-determination card, from the panels the 1.3 section prints: one row per
-/// tool, counted over every arc the panels list.
-fn od_card(panels: &OdPanelSet<'_>) -> FitCard {
-    let total = panels.panels.first().map(|p| p.counts.total()).unwrap_or(0);
-    FitCard {
-        anchor: "s08b".to_string(),
-        subtitle: format!("arcs fit of {total}, vs JPL SBDB"),
-        tools: panels
-            .panels
-            .iter()
-            .map(|p| FitRow {
-                slug: p.tool_slug.to_string(),
-                label: p.tool_label.to_string(),
-                fit: p.counts.fit,
-                not_converged: p.counts.not_converged,
-                not_attempted: p.counts.not_attempted,
-                total: p.counts.total(),
-            })
-            .collect(),
     }
 }
 
@@ -572,51 +399,53 @@ fn uncertainty_card(
     let observed = c.med.is_finite().then_some(c.med);
     UncertaintyCard {
         anchor: "s12".to_string(),
-        subtitle: format!("σ_eq vs JPL at epoch, {} objects", c.n_finite),
+        subtitle: format!("σ_eq vs JPL at epoch, {} optical-only objects", c.n_finite),
         n_objects: c.n_finite,
         n_radar_excluded: c.n_radar_excl_objs,
-        within_1: frac(c.le1, COV_EXPECTED_LE1, 57.7),
-        within_3: frac(c.le3, COV_EXPECTED_LE3, 100.0),
+        within_1: frac(
+            c.le1,
+            &cov_expected_le1(),
+            100.0 * crate::chi2::expected_fraction_within(1.0, 6),
+        ),
+        within_bound: frac(
+            c.within_bound,
+            &cov_expected_within_bound(),
+            100.0 * crate::chi2::THREE_SIGMA_PROBABILITY,
+        ),
         median: MedianStat {
             observed,
             observed_text: format!("{:.2}", c.med),
-            expected_text: COV_EXPECTED_MEDIAN.to_string(),
+            expected_text: cov_expected_median(),
         },
     }
 }
 
-/// The objects a panel did not attempt: an object whose optical arc, or its radar
-/// arc, has no fit state. Also the count of objects the panel lists.
-fn objects_not_attempted<'a>(
-    set: &OdPanelSet<'a>,
-    panel: &OdPanel<'a>,
-) -> (BTreeSet<&'a str>, usize) {
+/// The objects whose optical arc a panel's tool was never handed: the objects the
+/// orbit-determination card's post-fit RMS and timing rows count against. An
+/// object's radar arc is a second arc of the same object and is counted in the
+/// card's arcs-fit rows, never as another object.
+fn optical_objects_not_attempted(set: &OdPanelSet<'_>, panel: &OdPanel<'_>) -> BTreeSet<String> {
     let mut not_attempted = BTreeSet::new();
-    let mut of = 0;
     for (_, objs) in &set.block_order {
         for &o in objs {
-            of += 1;
-            let optical_na = panel.optical.get(o).and_then(|c| c.converged).is_none();
-            let radar_na = set.radar_objs.contains(o)
-                && panel.radar.get(o).and_then(|c| c.converged).is_none();
-            if optical_na || radar_na {
-                not_attempted.insert(o);
+            if panel.optical.get(o).and_then(|c| c.converged).is_none() {
+                not_attempted.insert(o.to_string());
             }
         }
     }
-    (not_attempted, of)
+    not_attempted
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// The phrase naming the fit a floor exception covers.
+/// The phrase naming the arc a floor exception covers.
 fn exception_fit_phrase(test_type: &str) -> String {
     if test_type == crate::schema::test_types::ORBIT_DETERMINATION_RADAR {
-        "optical+radar fit".to_string()
+        "optical+radar arc".to_string()
     } else {
-        format!("{} fit", test_type.replace('_', " "))
+        format!("{} arc", test_type.replace('_', " "))
     }
 }
 
@@ -626,21 +455,22 @@ fn exception_fit_phrase(test_type: &str) -> String {
 fn known_exceptions(
     results: &[ValidationResult],
     od: &OdPanelSet<'_>,
-    n_objects: usize,
+    cards: &Cards,
+    facts: &RunFacts<'_>,
 ) -> Vec<ExceptionChip> {
+    let n_objects = facts.n_objects;
     let mut chips: Vec<ExceptionChip> = Vec::new();
 
     // The fits ci-check excuses by name, and what it decided on each.
     for (e, verdict) in floor_exception_verdicts(results) {
         let what = format!("{} {}", e.object, exception_fit_phrase(e.test_type));
         let (kind, text) = match verdict {
-            FloorExceptionVerdict::Excused => (
-                ExceptionKind::FloorExcused,
-                format!("{what} excused on {EMPYREAN_VERSION}"),
-            ),
+            FloorExceptionVerdict::Excused => {
+                (ExceptionKind::FloorExcused, format!("{what} not fit"))
+            }
             FloorExceptionVerdict::Unused => (
                 ExceptionKind::FloorUnused,
-                format!("{what} converged, so its floor exception went unused"),
+                format!("{what} fit, so its floor exception went unused"),
             ),
             FloorExceptionVerdict::WrongEngine { .. } => (
                 ExceptionKind::FloorWrongEngine,
@@ -683,32 +513,28 @@ fn known_exceptions(
     // radar included) and where a tool named objects unsupported on propagation or
     // ephemeris. One chip per distinct breakdown; tools with the same breakdown
     // share it.
-    type Axes<'x> = Vec<(&'static str, &'static str, BTreeSet<&'x str>)>;
-    let mut by_tool: Vec<(&'static str, &'static str, Axes<'_>)> = Vec::new();
+    type Axes = Vec<(&'static str, &'static str, BTreeSet<String>)>;
+    let mut by_tool: Vec<(&'static str, &'static str, Axes)> = Vec::new();
     let od_axis = "orbit determination";
     for spec in crate::tool_registry::externals() {
-        let mut axes: Axes<'_> = Vec::new();
+        let mut axes: Axes = Vec::new();
+        // Objects counted the way the cards count them: an object a tool did not
+        // run is one it has no cell for on the card, and, on orbit determination,
+        // one whose optical arc it was never handed (the objects the card's
+        // post-fit RMS and timing rows count against).
         if let Some(panel) = od.panels.iter().find(|p| p.tool_slug == spec.slug) {
-            let (objs, _) = objects_not_attempted(od, panel);
+            let objs = optical_objects_not_attempted(od, panel);
             if !objs.is_empty() {
                 axes.push((od_axis, "s08b", objs));
             }
         }
-        for (test_type, axis_name, anchor) in [
-            ("propagation", "propagation", "s02"),
-            ("ephemeris", "ephemeris", "s06"),
+        for (axis_name, anchor, card) in [
+            ("propagation", "s02", &cards.propagation),
+            ("ephemeris", "s06", &cards.ephemeris),
         ] {
-            let cells = unsupported_cells(results, test_type);
-            if let Some(by_cell) = cells.get(spec.slug) {
-                let objs: BTreeSet<&str> = results
-                    .iter()
-                    .filter(|r| r.test_type == test_type)
-                    .filter(|r| by_cell.contains_key(&(r.object.clone(), r.dt_days as i64)))
-                    .map(|r| r.object.as_str())
-                    .collect();
-                if !objs.is_empty() {
-                    axes.push((axis_name, anchor, objs));
-                }
+            let objs = super::cards::objects_not_run(card, spec.slug);
+            if !objs.is_empty() {
+                axes.push((axis_name, anchor, objs));
             }
         }
         if !axes.is_empty() {
@@ -719,7 +545,7 @@ fn known_exceptions(
     for (_slug, label, axes) in &by_tool {
         let union: BTreeSet<&str> = axes
             .iter()
-            .flat_map(|(_, _, o)| o.iter().copied())
+            .flat_map(|(_, _, o)| o.iter().map(String::as_str))
             .collect();
         let breakdown = if axes.len() == 1 {
             format!(
@@ -792,6 +618,50 @@ fn known_exceptions(
         }
     }
 
+    // Fits that used fewer than three observations determine no orbit: the answer depends on
+    // the run. Read off the observations each fit recorded, for every tool, never off a name.
+    {
+        let mut by_object: BTreeMap<&str, BTreeMap<u32, BTreeSet<&str>>> = BTreeMap::new();
+        for panel in od.panels.iter() {
+            for (obj, c) in panel.optical.iter().chain(panel.radar.iter()) {
+                if let Some(n) = c.n_obs.filter(|n| *n < MIN_OBS_FOR_A_REPEATABLE_FIT)
+                    && c.has_fit_row()
+                {
+                    by_object
+                        .entry(obj)
+                        .or_default()
+                        .entry(n)
+                        .or_default()
+                        .insert(panel.tool_label);
+                }
+            }
+        }
+        if !by_object.is_empty() {
+            let counts: BTreeSet<u32> =
+                by_object.values().flat_map(|m| m.keys().copied()).collect();
+            let what = match counts.iter().collect::<Vec<_>>().as_slice() {
+                [n] => format!("{n}-observation fits"),
+                _ => format!("fits of fewer than {MIN_OBS_FOR_A_REPEATABLE_FIT} observations"),
+            };
+            let objects: Vec<&str> = by_object.keys().copied().collect();
+            chips.push(ExceptionChip {
+                kind: ExceptionKind::FewObservationFit,
+                tool: None,
+                object: None,
+                count: Some(objects.len()),
+                text: format!("{what} vary run to run ({})", objects.join(", ")),
+                detail: by_object
+                    .iter()
+                    .map(|(o, m)| {
+                        let tools: Vec<&str> = m.values().flatten().copied().collect();
+                        format!("{o}: {}", tools.join(", "))
+                    })
+                    .collect(),
+                anchor: "s08b".to_string(),
+            });
+        }
+    }
+
     // layup fits that did not converge, named by layup's own flag.
     for panel in od.panels.iter().filter(|p| p.tool_slug == "layup") {
         let failed: Vec<&OdArcCell> = panel
@@ -803,10 +673,17 @@ fn known_exceptions(
         if failed.is_empty() {
             continue;
         }
+        // Named by layup's own flag; an arc with no flag is named by the reason layup gave
+        // (its error), whole.
         let mut by_flag: BTreeMap<&str, usize> = BTreeMap::new();
         for c in &failed {
             *by_flag
-                .entry(c.flag.as_deref().unwrap_or("no flag recorded"))
+                .entry(
+                    c.flag
+                        .as_deref()
+                        .or(c.reason.as_deref())
+                        .unwrap_or("no flag or error recorded"),
+                )
                 .or_default() += 1;
         }
         chips.push(ExceptionChip {
@@ -840,22 +717,174 @@ fn known_exceptions(
                 tool: Some(panel.tool_label.to_string()),
                 object: Some(o.to_string()),
                 count: None,
-                text: format!(
-                    "{}: {o} optical+radar fit did not converge",
-                    panel.tool_label
-                ),
+                // "no fit", not "did not converge": the arc may have crashed or raised; the
+                // OD card's reason list names which (owner, 2026-12-20).
+                text: format!("{}: {o} optical+radar arc, no fit", panel.tool_label),
                 detail: Vec::new(),
                 anchor: "s08b".to_string(),
             });
         }
     }
+    chips.extend(not_compared_chip(cards));
+    chips.extend(no_reference_chip(facts.no_reference));
+    chips.extend(engine_refused_chip(facts.engine_refused));
     chips
 }
+
+/// Tools that ran but are left out of a card's comparison, one line per tool and reason, the
+/// cards it covers named on the line. The cards themselves print nothing of it.
+fn not_compared_chip(cards: &Cards) -> Option<ExceptionChip> {
+    let list: [(&str, &super::cards::LflCard); 6] = [
+        ("propagation", &cards.propagation),
+        ("ephemeris", &cards.ephemeris),
+        ("orbit determination", &cards.orbit_determination.accuracy),
+        ("propagation timing", &cards.propagation_timing),
+        ("ephemeris timing", &cards.ephemeris_timing),
+        (
+            "orbit determination timing",
+            &cards.orbit_determination_timing,
+        ),
+    ];
+    // (tool, why) -> the cards, in card order; the anchor of the first.
+    let mut lines: Vec<(String, String, Vec<&str>)> = Vec::new();
+    let mut tools: BTreeSet<&str> = BTreeSet::new();
+    let mut anchor: Option<&str> = None;
+    for (name, card) in list {
+        for (tool, why) in &card.not_compared {
+            tools.insert(tool);
+            anchor.get_or_insert(card.anchor.as_str());
+            match lines.iter_mut().find(|(t, w, _)| t == tool && w == why) {
+                Some((_, _, names)) => names.push(name),
+                None => lines.push((tool.clone(), why.clone(), vec![name])),
+            }
+        }
+    }
+    let anchor = anchor?;
+    Some(ExceptionChip {
+        kind: ExceptionKind::NotCompared,
+        tool: None,
+        object: None,
+        count: Some(tools.len()),
+        text: format!(
+            "{} not compared on a card",
+            plural(tools.len(), "tool", "tools")
+        ),
+        detail: lines
+            .iter()
+            .map(|(tool, why, names)| {
+                let (last, rest) = names.split_last().expect("a line names a card");
+                let cards = if rest.is_empty() {
+                    (*last).to_string()
+                } else {
+                    format!("{} and {last}", rest.join(", "))
+                };
+                format!("{tool}, {cards}: {why}")
+            })
+            .collect(),
+        anchor: anchor.to_string(),
+    })
+}
+
+/// The rows JPL Horizons has no ephemeris for, counted once over the run: run by no tool.
+fn no_reference_chip(rows: &[crate::schema::NoReferenceRow]) -> Option<ExceptionChip> {
+    let by_object = super::cards::no_reference_by_object(rows);
+    if by_object.is_empty() {
+        return None;
+    }
+    let n: usize = by_object.iter().map(|(_, n, _)| n).sum();
+    let line = |object: &str, n: usize, dates: &[String]| {
+        format!(
+            "{object}: {} no JPL reference (before {})",
+            if n == 1 {
+                "1 row has".to_string()
+            } else {
+                format!("{n} rows have")
+            },
+            dates.join(", ")
+        )
+    };
+    let (text, detail) = match by_object.as_slice() {
+        [(o, n, dates)] => (
+            format!("{}, run by no tool", line(o, *n, dates)),
+            Vec::new(),
+        ),
+        _ => (
+            format!(
+                "{n} rows on {} have no JPL reference, run by no tool",
+                plural(by_object.len(), "object", "objects")
+            ),
+            by_object
+                .iter()
+                .map(|(o, n, dates)| line(o, *n, dates))
+                .collect(),
+        ),
+    };
+    Some(ExceptionChip {
+        kind: ExceptionKind::NoJplReference,
+        tool: None,
+        object: None,
+        count: Some(n),
+        text,
+        detail,
+        anchor: "s06".to_string(),
+    })
+}
+
+/// The rows empyrean's engine refused, over the run, every test type and method. One line per
+/// object; the chip links to the one Details block of the engine's own messages.
+fn engine_refused_chip(rows: &[crate::schema::RefusedRow]) -> Option<ExceptionChip> {
+    if rows.is_empty() {
+        return None;
+    }
+    Some(ExceptionChip {
+        kind: ExceptionKind::EmpyreanRefused,
+        tool: Some("empyrean".to_string()),
+        object: None,
+        count: Some(rows.len()),
+        text: {
+            // "1210 ephemeris rows refused" when every refused row is an ephemeris row.
+            let kind = rows
+                .iter()
+                .map(|r| r.test_type.as_str())
+                .collect::<BTreeSet<_>>();
+            let what = match kind.iter().collect::<Vec<_>>().as_slice() {
+                [t] => format!("{} ", t.replace('_', " ")),
+                _ => String::new(),
+            };
+            format!(
+                "{} {what}{} refused",
+                rows.len(),
+                if rows.len() == 1 { "row" } else { "rows" }
+            )
+        },
+        detail: super::cards::engine_refused_by_object(rows)
+            .into_iter()
+            .map(|(object, by_type)| {
+                let parts: Vec<String> = by_type
+                    .iter()
+                    .map(|(t, n)| {
+                        format!(
+                            "{n} {} {}",
+                            t.replace('_', " "),
+                            if *n == 1 { "row" } else { "rows" }
+                        )
+                    })
+                    .collect();
+                format!("{object}: {}", parts.join(", "))
+            })
+            .collect(),
+        anchor: super::cards::REFUSED_ANCHOR.to_string(),
+    })
+}
+
+/// A fit that used fewer observations than this does not determine the orbit (six elements
+/// from fewer than three observations): the answer is not repeatable from run to run.
+pub const MIN_OBS_FOR_A_REPEATABLE_FIT: u32 = 3;
 
 /// A tool's recorded version, as the cite block states it: the version string a
 /// runner recorded, less the tool's own name where the runner prefixed it
 /// (`find_orb 1de55cc`) and less a trailing parenthetical (`4.5.7 (DE440+...)`),
-/// which the Configurations appendix keeps whole.
+/// which the tool's section keeps on hover.
 fn cite_version(spec: &crate::tool_registry::ToolSpec, recorded: &str) -> String {
     let mut v = recorded.trim();
     if let Some(i) = v.find(" (") {
@@ -937,30 +966,15 @@ pub fn build_summary(
     archive_timestamp: Option<&str>,
     facts: &RunFacts<'_>,
 ) -> SummaryData {
-    let present = tools_in_run(results);
     let od = od_panel_set(results, orbit_comparisons);
-    let eph_floor = Floor {
-        value: GAIA_FLOOR_MAS,
-        label: "Gaia".to_string(),
-        text: "Gaia single-frame floor, 1 mas".to_string(),
-    };
+    let tool_cards = super::cards::build_cards(results, &od);
     let cards = Cards {
-        propagation: grid_card(
-            "s02",
-            "position offset vs JPL Horizons",
-            GridAxis::PropKm,
-            prop_grid_tools(results),
-            None,
-        ),
-        ephemeris: grid_card(
-            "s06",
-            "sky offset vs JPL Horizons",
-            GridAxis::EphMas,
-            eph_grid_tools(results),
-            Some(eph_floor),
-        ),
-        orbit_determination: od_card(&od),
-        timing: timing_card(results, &present),
+        propagation: tool_cards.propagation,
+        ephemeris: tool_cards.ephemeris,
+        orbit_determination: tool_cards.orbit_determination,
+        propagation_timing: tool_cards.propagation_timing,
+        ephemeris_timing: tool_cards.ephemeris_timing,
+        orbit_determination_timing: tool_cards.orbit_determination_timing,
         channel_fidelity: fidelity_card(results),
         uncertainty: uncertainty_card(results, orbit_comparisons),
     };
@@ -973,9 +987,12 @@ pub fn build_summary(
     } else {
         (dt_min, dt_max)
     };
+    let exceptions = known_exceptions(results, &od, &cards, facts);
     SummaryData {
         schema: SUMMARY_SCHEMA,
         run: RunInfo {
+            correction_date: facts.correction_date.map(str::to_string),
+            errata: facts.errata.map(str::to_string),
             product: "empyrean validation report".to_string(),
             empyrean_version: EMPYREAN_VERSION.to_string(),
             run_id: archive_timestamp.map(str::to_string),
@@ -986,9 +1003,10 @@ pub fn build_summary(
             n_horizons: facts.dt_values.len(),
             horizon_min_years: dt_min as f64 / 365.25,
             horizon_max_years: dt_max as f64 / 365.25,
+            catalog: catalog_checks(results),
         },
         cards,
-        exceptions: known_exceptions(results, &od, facts.n_objects),
+        exceptions,
         cite: cite_block(results, archive_timestamp),
     }
 }
@@ -1109,162 +1127,11 @@ fn esc(s: &str) -> String {
     attr_escape(s)
 }
 
-/// The position of `v` on a card's log axis, as a percentage.
-fn log_pos(axis: &LogAxis, v: f64) -> f64 {
-    let span = f64::from(axis.hi_decade - axis.lo_decade).max(1.0);
-    let x = if v > 0.0 {
-        (v.log10() - f64::from(axis.lo_decade)) / span
-    } else {
-        0.0
-    };
-    100.0 * x.clamp(0.0, 1.0)
-}
-
-/// One range card's HTML.
-fn range_card_html(title: &str, card: &RangeCard, link_text: &str) -> String {
-    let mut h = String::new();
-    h.push_str(&format!(
-        "<article class=\"vr-card\" data-card=\"{}\"><header><h3>{}</h3><span class=\"vr-q\">{}</span></header><div class=\"vr-strip\">",
-        esc(&card.anchor),
-        esc(title),
-        esc(&card.subtitle)
-    ));
-    for t in &card.tools {
-        let me = if t.slug == "empyrean" { " me" } else { "" };
-        let star = if t.note.as_deref() == Some("integrate only") {
-            "*"
-        } else {
-            ""
-        };
-        let title_attr = t
-            .note
-            .as_deref()
-            .map(|n| format!(" title=\"{}\"", esc(n)))
-            .unwrap_or_default();
-        h.push_str(&format!(
-            "<div class=\"vr-row\"><span class=\"vr-t{me}\"{title_attr}>{}{star}</span>",
-            esc(&t.label)
-        ));
-        match (&card.axis, t.median, t.upper) {
-            (Some(axis), Some(m), Some(u)) => {
-                let (pm, pu) = (log_pos(axis, m), log_pos(axis, u));
-                let (lo, hi) = (pm.min(pu), pm.max(pu));
-                let floor = card
-                    .floor
-                    .as_ref()
-                    .map(|f| {
-                        format!(
-                            "<span class=\"flr\" style=\"left:{:.2}%\"></span>",
-                            log_pos(axis, f.value)
-                        )
-                    })
-                    .unwrap_or_default();
-                h.push_str(&format!(
-                    "<span class=\"vr-track{me}\">{floor}<span class=\"rng\" style=\"left:{lo:.2}%;width:{:.2}%\"></span><span class=\"dot\" style=\"left:{pm:.2}%\"></span><span class=\"tick\" style=\"left:{pu:.2}%\"></span></span>",
-                    hi - lo
-                ));
-                h.push_str(&format!(
-                    "<span class=\"vr-v\"><b>{}</b> · {}</span>",
-                    esc(t.median_text.as_deref().unwrap_or("")),
-                    esc(t.upper_text.as_deref().unwrap_or(""))
-                ));
-            }
-            _ => {
-                h.push_str("<span class=\"vr-track\"></span>");
-                h.push_str(&format!(
-                    "<span class=\"vr-v na\">{}</span>",
-                    esc(t.note.as_deref().unwrap_or("not run"))
-                ));
-            }
-        }
-        h.push_str("</div>");
-    }
-    if let Some(axis) = &card.axis {
-        let floor = card
-            .floor
-            .as_ref()
-            .map(|f| {
-                format!(
-                    "<span class=\"fl\" style=\"left:{:.2}%\" title=\"{}\">{}</span>",
-                    log_pos(axis, f.value),
-                    esc(&f.text),
-                    esc(&f.label)
-                )
-            })
-            .unwrap_or_default();
-        h.push_str(&format!(
-            "<span class=\"vr-axis{}\"><span class=\"lo\">{}</span>{floor}<span class=\"hi\">{}</span></span><span class=\"vr-scale\">log scale, {} to {}</span>",
-            if card.floor.is_some() { " fl2" } else { "" },
-            esc(&axis.lo_text),
-            esc(&axis.hi_text),
-            esc(&axis.lo_text),
-            esc(&axis.hi_text)
-        ));
-    }
-    h.push_str("</div>");
-    if let Some(note) = &card.footnote {
-        h.push_str(&format!(
-            "<div class=\"vr-q\" style=\"text-align:left;margin-top:6px\">* {}</div>",
-            esc(note)
-        ));
-    }
-    let upper = esc(&card.upper_label);
-    let floor_key = card
-        .floor
-        .as_ref()
-        .map(|f| format!("<span><i class=\"kf\"></i>{}</span>", esc(&f.text)))
-        .unwrap_or_default();
-    h.push_str(&format!(
-        "<footer><span class=\"vr-key\"><span><i class=\"kd\"></i>median</span><span><i class=\"kt\"></i>{upper}</span>{floor_key}</span><a href=\"#{}\">{}</a></footer></article>",
-        esc(&card.anchor),
-        esc(link_text)
-    ));
-    h
-}
-
-/// The orbit-determination card's HTML.
-fn fit_card_html(card: &FitCard) -> String {
-    let mut h = format!(
-        "<article class=\"vr-card\" data-card=\"{}\"><header><h3>Orbit determination</h3><span class=\"vr-q\">{}</span></header><div class=\"vr-strip\">",
-        esc(&card.anchor),
-        esc(&card.subtitle)
-    );
-    for t in &card.tools {
-        let me = if t.slug == "empyrean" { " me" } else { "" };
-        let w = |n: usize| {
-            if t.total == 0 {
-                0.0
-            } else {
-                100.0 * n as f64 / t.total as f64
-            }
-        };
-        h.push_str(&format!(
-            "<div class=\"vr-row\"><span class=\"vr-t{me}\">{}</span><span class=\"vr-bar{me}\" role=\"img\" aria-label=\"{} fit, {} did not converge, {} not attempted\"><i class=\"fit\" style=\"width:{:.2}%\"></i><i class=\"nc\" style=\"width:{:.2}%\"></i><i class=\"na\" style=\"width:{:.2}%\"></i></span><span class=\"vr-v\"><b>{}</b> · {} · {}</span></div>",
-            esc(&t.label),
-            t.fit,
-            t.not_converged,
-            t.not_attempted,
-            w(t.fit),
-            w(t.not_converged),
-            w(t.not_attempted),
-            t.fit,
-            t.not_converged,
-            t.not_attempted
-        ));
-    }
-    h.push_str(&format!(
-        "</div><footer><span class=\"vr-key\"><span><i class=\"kb\"></i>fit</span><span><i class=\"kn\"></i>did not converge</span><span><i class=\"kh\"></i>not attempted</span></span><a href=\"#{}\">Details</a></footer></article>",
-        esc(&card.anchor)
-    ));
-    h
-}
-
 /// The channel-fidelity card's HTML.
 fn fidelity_card_html(card: &FidelityCard) -> String {
     let mut h = format!(
-        "<article class=\"vr-card\" data-card=\"{}\"><header><h3>Channel fidelity</h3><span class=\"vr-q\">{}</span></header><table class=\"vr-fid\"><thead><tr><th></th>",
+        "<article class=\"vr-card\" data-card=\"{}\"><header><h3>Channel fidelity</h3></header><table class=\"vr-fid\"><thead><tr><th></th>",
         esc(&card.anchor),
-        esc(&card.subtitle)
     );
     for a in &card.axes {
         h.push_str(&format!("<th>{}</th>", esc(a)));
@@ -1298,13 +1165,8 @@ fn fidelity_card_html(card: &FidelityCard) -> String {
         h.push_str("</tr>");
     }
     h.push_str("</tbody></table>");
-    let max = card
-        .max_text
-        .as_deref()
-        .map(|t| format!("max difference per cell, widest {}", esc(t)))
-        .unwrap_or_else(|| "max difference per cell".to_string());
     h.push_str(&format!(
-        "<footer><span class=\"vr-key\">{max}</span><a href=\"#{}\">Details</a></footer></article>",
+        "<footer><a href=\"#{}\">Details</a></footer></article>",
         esc(&card.anchor)
     ));
     h
@@ -1313,11 +1175,20 @@ fn fidelity_card_html(card: &FidelityCard) -> String {
 /// The uncertainty card's HTML.
 fn uncertainty_card_html(card: &UncertaintyCard) -> String {
     let mut h = format!(
-        "<article class=\"vr-card\" data-card=\"{}\"><header><h3>Uncertainty</h3><span class=\"vr-q\">{}</span></header><div class=\"vr-strip\">",
+        "<article class=\"vr-card\" data-card=\"{}\"><header><h3>Uncertainty</h3></header><div class=\"vr-strip\">",
         esc(&card.anchor),
-        esc(&card.subtitle)
     );
-    for (label, f) in [("within 1σ", &card.within_1), ("within 3σ", &card.within_3)] {
+    if card.n_objects == 0 {
+        // No catalog-epoch comparison was computed: say so, never print 0% bars.
+        h.push_str("<p class=\"vq-null\">not run</p></div><footer><a href=\"#");
+        h.push_str(&esc(&card.anchor));
+        h.push_str("\">Details</a></footer></article>");
+        return h;
+    }
+    for (label, f) in [
+        ("within 1σ", &card.within_1),
+        ("within 99.73%", &card.within_bound),
+    ] {
         let obs = f.percent.unwrap_or(0.0);
         h.push_str(&format!(
             "<div class=\"vr-row\"><span class=\"vr-t me\">{label}</span><span class=\"vr-barwrap\"><span class=\"vr-bar me\"><i class=\"fit\" style=\"width:{obs:.2}%\"></i></span><span class=\"vr-exp\" style=\"left:{:.2}%\"></span></span><span class=\"vr-v\"><b>{}</b> · {}</span></div>",
@@ -1332,7 +1203,8 @@ fn uncertainty_card_html(card: &UncertaintyCard) -> String {
         esc(&card.median.expected_text)
     ));
     h.push_str(&format!(
-        "</div><footer><span class=\"vr-key\"><span><i class=\"kb\"></i>observed</span><span><i class=\"ke\"></i>expected, χ(6)/√6</span></span><a href=\"#{}\">Details</a></footer></article>",
+        "</div><footer><span class=\"vr-key\"><span><i class=\"kb\"></i>observed</span><span><i class=\"ke\"></i>expected</span><span>n = {}</span></span><a href=\"#{}\">Details</a></footer></article>",
+        card.n_objects,
         esc(&card.anchor)
     ));
     h
@@ -1359,7 +1231,7 @@ pub fn masthead_html(data: &SummaryData, dataset_href: &str) -> String {
         "<div class=\"masthead\"><div class=\"vr-wrap vr-mast\">\
 <h1>empyrean <span>validation report</span></h1>\
 <span class=\"vr-ver\">{} · {run}</span>\
-<nav><a href=\"#vr-cite\">Cite this run</a><a href=\"{}\" download>Dataset</a><a href=\"#s05c\">Configurations</a>\
+<nav><a href=\"#vr-cite\">Cite this run</a><a href=\"{}\" download>Dataset</a><a href=\"#appendix\">Runners</a>\
 <button id=\"theme-toggle\" class=\"vr-btn\" title=\"Toggle light or dark theme\" aria-label=\"Toggle light or dark theme\">Theme</button></nav>\
 </div></div>",
         esc(&data.run.empyrean_version),
@@ -1367,69 +1239,151 @@ pub fn masthead_html(data: &SummaryData, dataset_href: &str) -> String {
     )
 }
 
+/// What a correction changed, a phrase each, behind the correction's disclosure.
+const CORRECTION_CHANGES: [&str; 6] = [
+    "one starting state and force model per object for every tool",
+    "every comparison on the objects and horizons both tools ran",
+    "kete's and jorbit's accuracy added",
+    "fitted orbits compared at JPL's covariance epoch",
+    "one adam-core, the Rust API",
+    "three significant figures, with units",
+];
+
+/// The correction line of a corrected report, in the report's voice, with what
+/// changed behind one disclosure.
+fn correction_html(date: &str, errata: Option<&str>) -> String {
+    let items: String = CORRECTION_CHANGES
+        .iter()
+        .map(|c| format!("<li>{}</li>", esc(c)))
+        .collect();
+    // The owner's errata, as typed: one paragraph per line, escaped.
+    let errata_html: String = errata
+        .map(|t| {
+            let paras: String = t
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| format!("<p>{}</p>", esc(l)))
+                .collect();
+            format!("<div class=\"vr-errata\"><b>Errata</b>{paras}</div>")
+        })
+        .unwrap_or_default();
+    format!(
+        "{errata_html}<details class=\"vr-correction\"><summary>Corrected {}<i class=\"pm\"></i></summary><ul>{items}</ul></details>",
+        esc(date)
+    )
+}
+
+/// The per-object catalog epoch and zero-propagation check, behind one disclosure in empyrean's
+/// section at the end of the report.
+pub fn catalog_html(catalog: &[CatalogCheck]) -> String {
+    if catalog.is_empty() {
+        return String::new();
+    }
+    let rows: String = catalog
+        .iter()
+        .map(|c| {
+            format!(
+                "<tr><td>{}</td><td>{:.1}</td><td>{}</td><td>{}</td></tr>",
+                esc(&c.object),
+                c.epoch_mjd_tdb,
+                Unit::Km.fmt(c.offset_km),
+                Unit::Ms.fmt(c.offset_seconds * 1000.0)
+            )
+        })
+        .collect();
+    format!(
+        "<details class=\"vr-catalog\"><summary>epoch per object<i class=\"pm\"></i></summary><table class=\"agrid list\" data-grid=\"list\"><thead><tr><th>object</th><th>epoch (MJD TDB)</th><th title=\"catalog state against Horizons at the epoch\">offset from Horizons</th><th title=\"the offset as time along the orbit\">as time</th></tr></thead><tbody>{rows}</tbody></table></details>"
+    )
+}
+
+/// The exception kinds the summary names: empyrean's own gaps, which no card mark shows. A fit
+/// that ran although it was excused is no gap: `ci-check` and the summary's data name it.
+const STRIP_KINDS: [ExceptionKind; 3] = [
+    ExceptionKind::FloorExcused,
+    ExceptionKind::FloorWrongEngine,
+    ExceptionKind::EmpyreanRefused,
+];
+
 /// The summary layer's body: the lede, the six cards, the exceptions strip and the
 /// cite block, then the data the cards were rendered from.
-pub fn layer_html(data: &SummaryData) -> String {
+pub fn layer_html(data: &SummaryData, fit: Option<&super::fit_page::FitPage>) -> String {
     let run = &data.run;
     let mut h = String::new();
     h.push_str("<section class=\"vr-layer\" id=\"vr-summary\"><div class=\"vr-wrap\">");
+    if let Some(date) = &run.correction_date {
+        h.push_str(&correction_html(date, run.errata.as_deref()));
+    }
     h.push_str(&format!(
-        "<div class=\"vr-lede\"><h2>How empyrean compares</h2><span class=\"vr-scope\"><b>{}</b> objects · <b>{}</b> populations · <b>{}</b> horizons, {} to {} · epoch MJD <b>{:.1}</b> TDB</span></div>",
+        "<div class=\"vr-lede\"><h2>How empyrean compares</h2><span class=\"vr-scope\"><b>{}</b> objects · <b>{}</b> populations · <b>{}</b> horizons, {} to {}</span></div>",
         run.n_objects,
         run.n_populations,
         run.n_horizons,
         years_label(run.horizon_min_years),
-        years_label(run.horizon_max_years),
-        run.epoch_mjd_tdb
+        years_label(run.horizon_max_years)
     ));
-    h.push_str("<div class=\"vr-cards\">");
-    h.push_str(&range_card_html(
-        "Propagation",
-        &data.cards.propagation,
-        "Details",
-    ));
-    h.push_str(&range_card_html(
-        "Ephemeris",
-        &data.cards.ephemeris,
-        "Details",
-    ));
-    h.push_str(&fit_card_html(&data.cards.orbit_determination));
-    h.push_str(&range_card_html("Timing", &data.cards.timing, "Details"));
-    h.push_str(&fidelity_card_html(&data.cards.channel_fidelity));
-    h.push_str(&uncertainty_card_html(&data.cards.uncertainty));
-    h.push_str("</div>");
+    let c = &data.cards;
+    match fit {
+        // Three rows of three: propagation, ephemeris, channel fidelity; the RMS residual on the
+        // fit data and on the unseen data, and the stated uncertainty; the three timings. The
+        // orbit-determination card is not here: its tables are in section 1.3.
+        Some(fp) => {
+            h.push_str(&super::cards::shared_key_html_with(
+                &super::fit_page::key_bar_html(),
+            ));
+            h.push_str("<div class=\"vr-cards g9\">");
+            h.push_str(&super::cards::lfl_card_html(&c.propagation));
+            h.push_str(&super::cards::lfl_card_html(&c.ephemeris));
+            h.push_str(&fidelity_card_html(&c.channel_fidelity));
+            h.push_str(&fp.rms_cards[0]);
+            h.push_str(&fp.rms_cards[1]);
+            match &fp.coverage_card {
+                Some(card) => h.push_str(card),
+                None => h.push_str(&uncertainty_card_html(&c.uncertainty)),
+            }
+            h.push_str(&super::cards::lfl_card_html(&c.propagation_timing));
+            h.push_str(&super::cards::lfl_card_html(&c.ephemeris_timing));
+            h.push_str(&super::cards::lfl_card_html(&c.orbit_determination_timing));
+            h.push_str("</div>");
+        }
+        None => {
+            h.push_str(&super::cards::shared_key_html());
+            h.push_str("<div class=\"vr-cards g6\">");
+            h.push_str(&super::cards::lfl_card_html(&c.propagation));
+            h.push_str(&super::cards::lfl_card_html(&c.ephemeris));
+            h.push_str(&super::cards::od_card_html(&c.orbit_determination));
+            h.push_str(&super::cards::lfl_card_html(&c.propagation_timing));
+            h.push_str(&super::cards::lfl_card_html(&c.ephemeris_timing));
+            h.push_str(&super::cards::lfl_card_html(&c.orbit_determination_timing));
+            h.push_str("</div><div class=\"vr-cards g2\">");
+            h.push_str(&fidelity_card_html(&c.channel_fidelity).replacen(
+                "<article class=\"vr-card\"",
+                "<article class=\"vr-card w2\"",
+                1,
+            ));
+            h.push_str(&uncertainty_card_html(&c.uncertainty));
+            h.push_str("</div>");
+        }
+    }
 
-    if !data.exceptions.is_empty() {
-        h.push_str("<div class=\"vr-exc\" id=\"vr-exceptions\"><span class=\"lab\">Known exceptions</span>");
-        for c in &data.exceptions {
+    // The strip names only empyrean's own gaps no card mark shows; every other chip's fact is
+    // on a card row or in the section below (CONTRACT.md rule 5), and stays in the data.
+    let strip: Vec<&ExceptionChip> = data
+        .exceptions
+        .iter()
+        .filter(|c| STRIP_KINDS.contains(&c.kind))
+        .collect();
+    if !strip.is_empty() {
+        h.push_str("<div class=\"vr-exc\" id=\"vr-exceptions\"><span class=\"lab\">Known exceptions</span><span class=\"vr-xl\"><b>empyrean</b></span>");
+        for c in strip {
             let kind = serde_json::to_value(c.kind)
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_string))
                 .unwrap_or_default();
-            if c.detail.is_empty() {
-                h.push_str(&format!(
-                    "<span class=\"vr-chip\" data-kind=\"{kind}\"><a href=\"#{}\">{}</a></span>",
-                    esc(&c.anchor),
-                    esc(&c.text)
-                ));
-            } else {
-                // Folded: a <details> chip, closed by default, keyboard reachable.
-                let lines: String = c
-                    .detail
-                    .iter()
-                    .map(|l| {
-                        format!(
-                            "<a class=\"vr-line\" href=\"#{}\">{}</a>",
-                            esc(&c.anchor),
-                            esc(l)
-                        )
-                    })
-                    .collect();
-                h.push_str(&format!(
-                    "<details class=\"vr-chip vr-fold\" data-kind=\"{kind}\"><summary>{}</summary><div class=\"vr-detail\">{lines}</div></details>",
-                    esc(&c.text)
-                ));
-            }
+            h.push_str(&format!(
+                "<span class=\"vr-xl\" data-kind=\"{kind}\"><a href=\"#{}\">{}</a></span>",
+                esc(&c.anchor),
+                esc(&c.text)
+            ));
         }
         h.push_str("</div>");
     }
@@ -1455,13 +1409,13 @@ pub fn cite_html(data: &SummaryData) -> String {
     h.push_str("<div class=\"vr-cite\" id=\"vr-cite\"><h3>Cite this run</h3>");
     match &data.cite.archive_url {
         Some(u) => h.push_str(&format!(
-            "<pre id=\"vr-cite-text\">{}</pre><p class=\"vr-q\" style=\"text-align:left;margin:0 0 10px\">Permanent link: <a href=\"{}\">{}</a></p>",
+            "<pre id=\"vr-cite-text\">{}</pre><p class=\"vr-q\" style=\"text-align:left;margin:0 0 10px\"><a href=\"{}\">{}</a></p>",
             esc(&data.cite.text),
             esc(u),
             esc(u)
         )),
         None => h.push_str(&format!(
-            "<pre id=\"vr-cite-text\">{}</pre><p class=\"vr-q\" style=\"text-align:left;margin:0 0 10px\">This is an unpublished render: it has no permanent archive link.</p>",
+            "<pre id=\"vr-cite-text\">{}</pre>",
             esc(&data.cite.text)
         )),
     }
@@ -1541,13 +1495,20 @@ mod tests {
                 // Propagation: the rust rows the section reads, the core rows the
                 // externals fold onto, the ASSIST arm rows, a TOL python row.
                 let mut rust = base(obj, pop, "rust", "propagation", dt);
-                rust.propagation_uncertainty = Some(EMP_SECTION1_ARM.to_string());
+                rust.propagation_uncertainty = Some(EMP_ACCURACY_ARM.to_string());
                 rust.emp_pos_au = Some([1.0, 0.0, 0.0]);
                 rust.emp_vs_horizons_km = Some(cell(oi, di, 0.004));
                 rust.emp_time_ms = Some(cell(oi, di, 1.5));
+                // The timing arm of the same flight: detection off, what the timing card reads
+                // for empyrean. 2/3 of the production row's wall time; no accuracy of its own.
+                let mut off = rust.clone();
+                off.propagation_uncertainty = Some(super::cards::EMP_TIMING_ARM.to_string());
+                off.emp_vs_horizons_km = None;
+                off.emp_time_ms = Some(cell(oi, di, 1.0));
                 rows.push(rust);
+                rows.push(off);
                 let mut core = base(obj, pop, "core", "propagation", dt);
-                core.propagation_uncertainty = Some(EMP_SECTION1_ARM.to_string());
+                core.propagation_uncertainty = Some(EMP_ACCURACY_ARM.to_string());
                 core.emp_pos_au = Some([1.0, 0.0, 0.0]);
                 core.emp_vs_horizons_km = Some(cell(oi, di, 0.004));
                 core.assist_vs_horizons_km = Some(cell(oi, di, 0.003));
@@ -1555,19 +1516,25 @@ mod tests {
                 core.grss_vs_horizons_km = Some(cell(oi, di, 0.02));
                 core.kete_time_ms = Some(cell(oi, di, 0.4));
                 core.grss_time_ms = Some(cell(oi, di, 3.0));
+                core.assist_time_ms = Some(cell(oi, di, 0.2));
+                // kete runs every object but Vesta (a self-perturber its model
+                // cannot leave out), so its coverage is 3 of 4.
+                if *obj != "Vesta" {
+                    core.kete_vs_horizons_km = Some(cell(oi, di, 0.05));
+                }
                 rows.push(core);
                 let mut py = base(obj, pop, "python", "propagation", dt);
-                py.propagation_uncertainty = Some(EMP_SECTION1_ARM.to_string());
+                py.propagation_uncertainty = Some(EMP_ACCURACY_ARM.to_string());
                 py.emp_pos_au = Some([1.0 + 1e-9, 0.0, 0.0]);
                 rows.push(py);
                 let mut assist = base(obj, pop, "assist", "propagation", dt);
-                assist.propagation_uncertainty = Some(ASSIST_TIMING_ARM.to_string());
+                assist.propagation_uncertainty = Some("assist_default_variational_on".to_string());
                 assist.assist_time_ms = Some(cell(oi, di, 0.2));
                 rows.push(assist);
 
                 // Ephemeris: one observer.
                 let mut er = base(obj, pop, "rust", "ephemeris", dt);
-                er.propagation_uncertainty = Some(EMP_SECTION1_ARM.to_string());
+                er.propagation_uncertainty = Some(EMP_ACCURACY_ARM.to_string());
                 er.observer = Some("F51".to_string());
                 er.separation_arcsec = Some(cell(oi, di, 2e-5));
                 er.d_ra_arcsec = Some(cell(oi, di, 1e-5));
@@ -1575,15 +1542,22 @@ mod tests {
                 er.emp_time_ms = Some(cell(oi, di, 1.0));
                 rows.push(er);
                 let mut ec = base(obj, pop, "core", "ephemeris", dt);
-                ec.propagation_uncertainty = Some(EMP_SECTION1_ARM.to_string());
+                ec.propagation_uncertainty = Some(EMP_ACCURACY_ARM.to_string());
                 ec.observer = Some("F51".to_string());
                 ec.d_ra_arcsec = Some(cell(oi, di, 1e-5));
                 ec.d_dec_arcsec = Some(cell(oi, di, 1e-5));
                 ec.grss_separation_arcsec = Some(cell(oi, di, 7e-4));
+                ec.grss_time_ms = Some(cell(oi, di, 2.0));
+                ec.kete_time_ms = Some(cell(oi, di, 0.5));
+                if *obj != "Vesta" {
+                    ec.kete_separation_arcsec = Some(cell(oi, di, 4e-4));
+                    ec.kete_d_ra_arcsec = Some(cell(oi, di, 2e-4));
+                    ec.kete_d_dec_arcsec = Some(cell(oi, di, 2e-4));
+                }
                 ec.findorb_separation_arcsec = Some(cell(oi, di, 3e-2));
                 rows.push(ec);
                 let mut ep = base(obj, pop, "python", "ephemeris", dt);
-                ep.propagation_uncertainty = Some(EMP_SECTION1_ARM.to_string());
+                ep.propagation_uncertainty = Some(EMP_ACCURACY_ARM.to_string());
                 ep.observer = Some("F51".to_string());
                 ep.d_ra_arcsec = Some(cell(oi, di, 1e-5));
                 ep.d_dec_arcsec = Some(cell(oi, di, 1e-5));
@@ -1595,6 +1569,8 @@ mod tests {
             od.n_obs_used = Some(100);
             od.od_reduced_chi2 = Some(0.8);
             od.emp_pos_au = Some([1.0, 0.0, 0.0]);
+            od.emp_time_ms = Some(cell(oi, 0, 1000.0));
+            od.od_rms_combined_arcsec = Some(cell(oi, 0, 0.2));
             rows.push(od);
             let mut oc = base(obj, pop, "core", "orbit_determination", 0.0);
             oc.od_converged = Some(true);
@@ -1607,6 +1583,7 @@ mod tests {
                     oc.findorb_rms_residual = Some(0.4);
                     oc.findorb_n_obs_used = Some(100);
                     oc.findorb_n_obs_rejected = Some(2);
+                    oc.findorb_time_ms = Some(cell(oi, 0, 3000.0));
                 }
                 "Bennu" => {
                     oc.findorb_rms_residual = Some(0.4);
@@ -1634,6 +1611,34 @@ mod tests {
                 _ => {}
             }
             oc.ref_od_data_arc_days = Some(9000);
+            // Every tool's fitted orbit scored against JPL: empyrean on every
+            // object, find_orb on the three it fit, kete (position only) on all but
+            // Vesta.
+            let fv = |sigma: f64, combined: Option<f64>, k: u8| crate::schema::FitVsJpl {
+                epoch_mjd_tdb: 60000.0,
+                fit_epoch_mjd_tdb: 59000.0,
+                offset_km: Some(sigma * 1000.0),
+                treatment: "gravity only".to_string(),
+                jpl_nongrav: false,
+                empyrean_offset_km: (k == 3).then_some(sigma * 900.0),
+                k,
+                sigma_jpl: Some(sigma),
+                sigma_combined: combined,
+                position_only: k == 3,
+                note: None,
+            };
+            let mut scores = std::collections::BTreeMap::new();
+            scores.insert(
+                "empyrean".to_string(),
+                fv(1.0 + 0.5 * oi as f64, Some(1.0), 6),
+            );
+            if matches!(*obj, "Apophis" | "Eros" | "Bennu") {
+                scores.insert("findorb".to_string(), fv(5.0 + oi as f64, Some(2.0), 6));
+            }
+            if *obj != "Vesta" {
+                scores.insert("kete".to_string(), fv(3.0 + oi as f64, None, 3));
+            }
+            oc.fit_vs_jpl = Some(scores);
             if *obj == "Apophis" {
                 oc.ref_od_n_del_obs_used = Some(10);
             }
@@ -1721,6 +1726,10 @@ mod tests {
             dt_values: dts,
             epoch_mjd_tdb: 61200.0,
             run_date: "2026-11-21",
+            correction_date: None,
+            errata: None,
+            no_reference: &[],
+            engine_refused: &[],
         }
     }
 
@@ -1736,18 +1745,12 @@ mod tests {
         &html[a..b]
     }
 
-    fn tool_row<'a>(card: &'a RangeCard, slug: &str) -> &'a RangeRow {
-        card.tools
-            .iter()
-            .find(|t| t.slug == slug)
-            .unwrap_or_else(|| panic!("{slug} is not on the card"))
-    }
-
     // ───────── every card number equals the panel statistic it summarises ─────
 
-    /// The propagation and ephemeris cards' median, p90 and count equal the
-    /// "p90 X · median Y · N cells" line of the panel for the same pair, for every
-    /// tool on the card.
+    /// The propagation and ephemeris cards' median, p90 and cell count equal the
+    /// "p90 X · median Y · N cells" statistic of the panel for the same pair, for every
+    /// row on the card. A tool's panel is over the tool's own cells, which are the
+    /// cells it shares with empyrean because empyrean ran every cell.
     #[test]
     fn propagation_and_ephemeris_cards_equal_the_panel_stat_lines() {
         let (rows, cmps) = fixture();
@@ -1757,23 +1760,19 @@ mod tests {
             (&d.cards.propagation, "h1-prop"),
             (&d.cards.ephemeris, "h2-eph"),
         ] {
-            assert!(card.tools.len() >= 3, "{panel}: too few tools on the card");
-            for t in &card.tools {
-                let id = if t.slug == "empyrean" {
-                    format!("id=\"{panel}-summary\"")
-                } else {
-                    format!("id=\"{panel}-{}-jpl-summary\"", t.slug)
-                };
-                let line = between(&html, &id, "</div>");
-                let line = &line[line.find('>').unwrap() + 1..];
+            assert!(card.tools.len() >= 2, "{panel}: too few tools on the card");
+            for t in std::iter::once(&card.empyrean).chain(&card.tools) {
+                let group = &html[html.find(&format!("data-section=\"{panel}\"")).unwrap()..];
+                let open = format!("data-tool=\"{}\" data-ref=\"jpl\"", t.slug);
+                let panel_html = &group[group.find(&open).unwrap()..];
+                let line = between(panel_html, "<data class=\"stat\" value=\"", "\"");
+                let s = t.stat.as_ref().unwrap();
                 let want = format!(
                     "p90 {} · median {} · {} cells",
-                    t.upper_text.as_deref().unwrap(),
-                    t.median_text.as_deref().unwrap(),
-                    t.n
+                    s.p90_text, s.median_text, t.cells
                 );
                 assert!(
-                    line.starts_with(&want),
+                    line == want,
                     "{panel} {}: the card says `{want}`, the panel says `{line}`",
                     t.slug
                 );
@@ -1786,6 +1785,7 @@ mod tests {
         let (rows, cmps) = fixture();
         let facts = facts_for(&rows);
         let ts = html.contains(FAKE_TS).then_some(FAKE_TS);
+        let cmps = unify_sigma_eq(&rows, &cmps);
         let fresh = build_summary(&rows, &cmps, ts, &facts);
         let open = "<script id=\"summary-data\" type=\"application/json\">";
         let raw = between(html, open, "</script>").replace("<\\/", "</");
@@ -1805,15 +1805,27 @@ mod tests {
         let html = render(&rows, &cmps, None);
         let d = summary_of_plain(&html);
         let group = between(&html, "data-section=\"h3-od\"", "pair-notcompared generic");
-        assert!(d.cards.orbit_determination.tools.len() >= 4);
-        for t in &d.cards.orbit_determination.tools {
+        assert!(d.cards.orbit_determination.fits.len() >= 4);
+        for t in &d.cards.orbit_determination.fits {
             let marker = format!("<div class=\"pair-panel\" data-tool=\"{}\"", t.slug);
             let panel = &group[group.find(&marker).unwrap_or_else(|| panic!("{marker}"))..];
             let head = between(panel, "<div class=\"grid-summary\"", "</div>");
-            let head = &head[head.find('>').unwrap() + 1..];
+            // The counts in words are the line's hover; the line itself is the short form.
+            let shown = &head[head.find('>').unwrap() + 1..];
+            assert!(
+                shown.starts_with(&format!("{}/{} fit", t.fit, t.total)),
+                "{shown}"
+            );
+            let head = between(head, "title=\"", "\"");
+            // The headline may name the no-fit arcs in parentheses (a flag tally, an excused fit).
+            let head = match (head.find(" ("), head.find(')')) {
+                (Some(a), Some(b)) if a < b => format!("{}{}", &head[..a], &head[b + 1..]),
+                _ => head.to_string(),
+            };
+            let head = head.as_str();
             let mut want = format!("{} of {} arcs fit", t.fit, t.total);
             if t.not_converged > 0 {
-                want.push_str(&format!(" · {} did not converge", t.not_converged));
+                want.push_str(&format!(" · {} no fit", t.not_converged));
             }
             if t.not_attempted > 0 {
                 want.push_str(&format!(" · {} not attempted", t.not_attempted));
@@ -1836,57 +1848,70 @@ mod tests {
         let card_slugs: Vec<&str> = d
             .cards
             .orbit_determination
-            .tools
+            .fits
             .iter()
             .map(|t| t.slug.as_str())
             .collect();
         assert_eq!(card_slugs, panel_slugs);
     }
 
-    /// The timing card's median, p95 and count equal the Part 2 timing matrix row
-    /// of the same tool, for every tool that matrix lists on propagation.
+    /// The propagation timing card's median, p90 and cell count equal the Part 2
+    /// timing matrix row of the same tool (p5 · p50 · p90 · n), for the tools whose
+    /// matrix row is over the same cells.
     #[test]
     fn timing_card_equals_the_part2_matrix_rows() {
         let (rows, cmps) = fixture();
         let html = render(&rows, &cmps, None);
         let d = summary_of_plain(&html);
-        let matrix = between(&html, "id=\"t1-speed-matrix\"", "</table>");
-        let matrix_row = |label: &str| -> Vec<String> {
-            let open = format!("<td class=\"gtool\">{label}</td>");
-            let i = matrix
-                .find(&open)
-                .unwrap_or_else(|| panic!("no matrix row `{label}`"));
-            let tr = &matrix[i..i + matrix[i..].find("</tr>").unwrap()];
-            let mut cells: Vec<String> = tr
-                .split("title=\"")
-                .skip(1)
-                .map(|c| c[..c.find('"').unwrap()].to_string())
-                .collect();
-            let n = between(tr, "<td class=\"cn-n\">", "</td>");
-            cells.push(n.split_whitespace().next().unwrap().to_string());
-            cells
-        };
-        for (slug, label) in [
-            ("empyrean", "empyrean · first order"),
-            ("assist", "ASSIST default (first order)"),
-            ("kete", "kete"),
-            ("grss", "GRSS"),
+        for (id, card) in [
+            ("t2-prop-time", &d.cards.propagation_timing),
+            ("t2-eph-time", &d.cards.ephemeris_timing),
+            ("t2-od-time", &d.cards.orbit_determination_timing),
+            ("p2-prop-pop", &d.cards.propagation),
+            ("p2-eph-pop", &d.cards.ephemeris),
+            ("p2-od-pop", &d.cards.orbit_determination.accuracy),
         ] {
-            let t = tool_row(&d.cards.timing, slug);
-            let m = matrix_row(label);
-            // p5, p50, p95 titles, then n.
-            assert_eq!(
-                t.median_text.as_deref(),
-                Some(m[1].as_str()),
-                "{slug} median"
-            );
-            assert_eq!(t.upper_text.as_deref(), Some(m[2].as_str()), "{slug} p95");
-            assert_eq!(t.n.to_string(), m[3], "{slug} n");
+            let table = between(&html, &format!("id=\"{id}\""), "</table>");
+            // Every tool of the card has a column, empyrean first, and no other tool has.
+            let labels: Vec<&str> = table
+                .split("<th>")
+                .skip(1)
+                .map(|t| &t[..t.find("</th>").unwrap()])
+                .collect();
+            let want: Vec<&str> = std::iter::once(&card.empyrean)
+                .chain(&card.tools)
+                .map(|t| t.label.as_str())
+                .chain(card.not_compared.iter().map(|(l, _)| l.as_str()))
+                .collect();
+            assert_eq!(labels, want, "{id}");
+            // The first row is each tool's median and object count on the card.
+            let all = between(table, "<td class=\"gtool\">all</td>", "</tr>");
+            let cells: Vec<&str> = all.split("<td").skip(1).collect();
+            for (t, cell) in std::iter::once(&card.empyrean)
+                .chain(&card.tools)
+                .zip(&cells)
+            {
+                let title = between(cell, "title=\"", "\"");
+                let (number, unit) = title.split_once(' ').unwrap();
+                let scale = match unit {
+                    "s" => 1e3,
+                    "m" | "µas" => 1e-3,
+                    _ => 1.0,
+                };
+                let shown = number.replace(',', "").parse::<f64>().unwrap() * scale;
+                let median = t.stat.as_ref().unwrap().median;
+                assert!(
+                    (shown - median).abs() <= 0.006 * median.abs(),
+                    "{id} {}: {title} against {median}",
+                    t.slug
+                );
+                assert!(
+                    cell.contains(&format!(">n {}<", t.objects)),
+                    "{id} {}: {cell}",
+                    t.slug
+                );
+            }
         }
-        // A tool with no propagation timing is on the card and says so.
-        let find = tool_row(&d.cards.timing, "findorb");
-        assert!(find.median.is_none());
-        assert_eq!(find.note.as_deref(), Some("not timed on propagation"));
     }
 
     /// The channel-fidelity card's 4 x 3 cells equal the matrix's cells.
@@ -1943,6 +1968,16 @@ mod tests {
     }
 
     /// The uncertainty card's observed and expected values equal the 4.1 table's.
+    /// With no catalog-epoch comparison the Uncertainty card says none was computed
+    /// instead of drawing 0% bars. Mutation: drop the early return and the text goes.
+    #[test]
+    fn uncertainty_card_says_plainly_when_no_comparison_was_computed() {
+        let (rows, _) = fixture();
+        let html = uncertainty_card_html(&uncertainty_card(&rows, &[]));
+        assert!(html.contains("<p class=\"vq-null\">not run</p>"), "{html}");
+        assert!(!html.contains("within 1σ"), "{html}");
+    }
+
     #[test]
     fn uncertainty_card_equals_the_covariance_table() {
         let (rows, cmps) = fixture();
@@ -1951,7 +1986,7 @@ mod tests {
         let u = &d.cards.uncertainty;
         let table = between(&html, "<table class=\"agrid covtab\">", "</table>");
         let cells = |label: &str| -> (String, String) {
-            let open = format!("<td class=\"gtool\">{label}</td><td class=\"r1c\">");
+            let open = format!(">{label}</td><td class=\"r1c\">");
             let i = table.find(&open).unwrap() + open.len();
             let exp = table[i..i + table[i..].find('<').unwrap()].to_string();
             let j = table[i..].find("<td class=\"r1c\">").unwrap() + i + "<td class=\"r1c\">".len();
@@ -1966,7 +2001,7 @@ mod tests {
             ),
             (exp.as_str(), obs.as_str())
         );
-        let (exp, obs) = cells("fraction ≤ 1σ");
+        let (exp, obs) = cells("within 1σ");
         assert_eq!(
             obs,
             format!(
@@ -1975,15 +2010,15 @@ mod tests {
             )
         );
         assert_eq!(exp, u.within_1.expected_text);
-        let (exp, obs) = cells("fraction ≤ 3σ");
+        let (exp, obs) = cells("within 99.73%");
         assert_eq!(
             obs,
             format!(
                 "{} ({}/{})",
-                u.within_3.percent_text, u.within_3.count, u.within_3.of
+                u.within_bound.percent_text, u.within_bound.count, u.within_bound.of
             )
         );
-        assert_eq!(exp, u.within_3.expected_text);
+        assert_eq!(exp, u.within_bound.expected_text);
         // The fixture: Apophis is radar-informed and out; 0.5 is excluded with it.
         assert_eq!(u.n_radar_excluded, 1);
         assert_eq!(u.n_objects, 3);
@@ -2008,7 +2043,7 @@ mod tests {
         let d = summary_of_plain(&html);
         // Every number a card prints is in the data.
         for t in &d.cards.propagation.tools {
-            assert!(html.contains(&esc(t.median_text.as_deref().unwrap())));
+            assert!(html.contains(&esc(&t.stat.as_ref().unwrap().median_text)));
         }
         assert!(raw.contains("\"propagation\"") && raw.contains("\"orbit_determination\""));
     }
@@ -2020,7 +2055,54 @@ mod tests {
     }
 
     fn summary_for(rows: &[ValidationResult], cmps: &[OrbitComparison]) -> SummaryData {
-        build_summary(rows, cmps, None, &facts_for(rows))
+        build_summary(rows, &unify_sigma_eq(rows, cmps), None, &facts_for(rows))
+    }
+
+    /// The few-observation disclosure is built from the observations each fit recorded: it
+    /// names whatever objects used fewer than three, for whichever tool, and no object by
+    /// name. Mutation: a hard-coded object list, or a threshold other than 3, fails here.
+    #[test]
+    fn the_few_observation_line_follows_the_recorded_observations() {
+        let (rows, cmps) = fixture();
+        let chip = |rows: &[ValidationResult]| {
+            summary_for(rows, &cmps)
+                .exceptions
+                .into_iter()
+                .find(|c| c.kind == ExceptionKind::FewObservationFit)
+        };
+        assert!(
+            chip(&rows).is_none(),
+            "no fit used fewer than 3 observations"
+        );
+        for pair in [("Apophis", "Bennu"), ("Bennu", "Eros")] {
+            let mut r = rows.clone();
+            for x in r.iter_mut().filter(|x| {
+                x.channel == "core"
+                    && x.test_type == "orbit_determination"
+                    && (x.object == pair.0 || x.object == pair.1)
+            }) {
+                x.findorb_n_obs_used = Some(2);
+                x.findorb_n_obs_rejected = Some(0);
+            }
+            let c = chip(&r).expect("a 2-observation fit gives the line");
+            assert_eq!(
+                c.text,
+                format!(
+                    "2-observation fits vary run to run ({}, {})",
+                    pair.0, pair.1
+                )
+            );
+            assert_eq!(c.count, Some(2));
+        }
+        // Exactly three observations is a determined orbit: no line.
+        let mut r = rows.clone();
+        for x in r
+            .iter_mut()
+            .filter(|x| x.channel == "core" && x.test_type == "orbit_determination")
+        {
+            x.findorb_n_obs_used = Some(3);
+        }
+        assert!(chip(&r).is_none());
     }
 
     /// The chips come from the rows by the code `ci-check` uses: change the rows
@@ -2046,7 +2128,7 @@ mod tests {
         // The excused fit names the object and what it is.
         let excused = chip(&d, ExceptionKind::FloorExcused).unwrap();
         assert_eq!(excused.object.as_deref(), Some("Apophis"));
-        assert!(excused.text.contains("optical+radar fit excused"));
+        assert_eq!(excused.text, "Apophis optical+radar arc not fit");
         // The declined count is `ci-check`'s: both core radar rows.
         assert_eq!(
             chip(&d, ExceptionKind::ReferenceDeclined).unwrap().count,
@@ -2085,7 +2167,7 @@ mod tests {
                 "`{want}` not in the folded detail: {lines}"
             );
         }
-        // GRSS did not converge on Bennu's radar arc.
+        // GRSS has no fit on Bennu's radar arc.
         let grss = chip(&d, ExceptionKind::ExternalRadarNotConverged).unwrap();
         assert_eq!(grss.object.as_deref(), Some("Bennu"));
 
@@ -2132,39 +2214,284 @@ mod tests {
         assert!(!k4.contains(&ExceptionKind::FindorbCoverageFloor));
     }
 
-    /// The strip stays short: at most six top-level chips, the per-tool lines
-    /// folded inside one closed <details> chip, every exception one click away.
+    fn refused_row(
+        object: &str,
+        test_type: &str,
+        dt: f64,
+        reason: &str,
+    ) -> crate::schema::RefusedRow {
+        crate::schema::RefusedRow {
+            object: object.into(),
+            test_type: test_type.into(),
+            propagation_uncertainty: "monte_carlo".into(),
+            dt_days: dt,
+            observer: None,
+            force_model: "default".into(),
+            reason: reason.into(),
+        }
+    }
+
+    fn no_ref_row(object: &str, test_type: &str, dt: f64) -> crate::schema::NoReferenceRow {
+        crate::schema::NoReferenceRow {
+            object: object.into(),
+            test_type: test_type.into(),
+            dt_days: dt,
+            observer: None,
+            reason: format!(
+                "no JPL reference: Horizons has no ephemeris for {object} before 2014-12-31 23:59:07 TDB"
+            ),
+        }
+    }
+
+    const SKY_DIFFERS: &str = "sky convention differs from Horizons astrometric: includes solar light \
+                               deflection; Horizons astrometric does not";
+
+    /// OpenOrb ran every ephemeris row and none is compared, as in a real run.
+    fn oorb_sky_not_compared(rows: &mut [ValidationResult]) {
+        for r in rows
+            .iter_mut()
+            .filter(|r| r.channel == "core" && r.test_type == "ephemeris")
+        {
+            r.oorb_time_ms = Some(5.0);
+            r.tool_unsupported
+                .get_or_insert_with(Default::default)
+                .insert("oorb".into(), SKY_DIFFERS.into());
+        }
+    }
+
+    /// The three chips that replace the cards' footnotes: their text and counts, the partition
+    /// (every refused row once, every no-reference row once, every not-compared tool and card
+    /// pair on a line), and the cards printing none of it. Mutations: count one test type only
+    /// and the refused total drops; skip a card in `not_compared_chip` and its pair is lost.
     #[test]
-    fn the_exceptions_strip_has_at_most_six_chips_with_the_detail_folded() {
+    fn the_footnotes_are_known_exceptions_chips_and_the_cards_print_none() {
+        let (mut rows, cmps) = fixture();
+        oorb_sky_not_compared(&mut rows);
+        let refused = vec![
+            refused_row("Bennu", "ephemeris", 1.0, "empyrean FAIL (step 1 failed)"),
+            refused_row("Bennu", "ephemeris", 2.0, "empyrean FAIL (step 2 failed)"),
+            refused_row("Bennu", "propagation", 2.0, "empyrean FAIL (step 2 failed)"),
+            refused_row(
+                "Eros",
+                "orbit_determination",
+                0.0,
+                "second order has no implementation",
+            ),
+        ];
+        let one_ref = vec![
+            no_ref_row("2020 CD3", "propagation", -5475.0),
+            no_ref_row("2020 CD3", "ephemeris", -5475.0),
+        ];
+        let facts = RunFacts {
+            no_reference: &one_ref,
+            engine_refused: &refused,
+            ..facts_for(&rows)
+        };
+        let d = build_summary(&rows, &cmps, None, &facts);
+        let chip = |kind: ExceptionKind| d.exceptions.iter().find(|c| c.kind == kind).unwrap();
+
+        // empyrean refused: every row of the run, every test type, once.
+        let r = chip(ExceptionKind::EmpyreanRefused);
+        assert_eq!(r.text, "4 rows refused");
+        assert_eq!(r.count, Some(refused.len()));
+        assert_eq!(r.anchor, "refused-messages");
+        assert_eq!(
+            r.detail,
+            [
+                "Bennu: 2 ephemeris rows, 1 propagation row",
+                "Eros: 1 orbit determination row"
+            ]
+        );
+        let per_object: usize = r
+            .detail
+            .iter()
+            .map(|l| {
+                l.split(": ")
+                    .nth(1)
+                    .unwrap()
+                    .split(", ")
+                    .map(|p| p.split(' ').next().unwrap().parse::<usize>().unwrap())
+                    .sum::<usize>()
+            })
+            .sum();
+        assert_eq!(
+            per_object,
+            refused.len(),
+            "partition: each refused row is in one line"
+        );
+
+        // No JPL reference: one object, so one line, no detail.
+        let n = chip(ExceptionKind::NoJplReference);
+        assert_eq!(
+            n.text,
+            "2020 CD3: 2 rows have no JPL reference (before 2014-12-31), run by no tool"
+        );
+        assert_eq!(n.count, Some(2));
+        assert!(n.detail.is_empty());
+        // Several objects: a count and a line per object.
+        let several = vec![
+            no_ref_row("A", "propagation", -1.0),
+            no_ref_row("B", "propagation", -1.0),
+            no_ref_row("B", "ephemeris", -1.0),
+        ];
+        let d2 = build_summary(
+            &rows,
+            &cmps,
+            None,
+            &RunFacts {
+                no_reference: &several,
+                ..facts_for(&rows)
+            },
+        );
+        let n2 = d2
+            .exceptions
+            .iter()
+            .find(|c| c.kind == ExceptionKind::NoJplReference)
+            .unwrap();
+        assert_eq!(
+            n2.text,
+            "3 rows on 2 objects have no JPL reference, run by no tool"
+        );
+        assert_eq!(n2.detail.len(), 2);
+        assert!(
+            n2.detail[1].starts_with("B: 2 rows have no JPL reference"),
+            "{:?}",
+            n2.detail
+        );
+
+        // Not compared: OpenOrb's sky positions, one line, one tool.
+        let nc = chip(ExceptionKind::NotCompared);
+        assert_eq!(nc.text, "1 tool not compared on a card");
+        assert_eq!(
+            nc.detail,
+            [format!(
+                "OpenOrb, ephemeris and ephemeris timing: {SKY_DIFFERS}"
+            )]
+        );
+        // Partition: every (tool, card) pair of the cards is on a line.
+        let pairs: usize = [
+            &d.cards.propagation,
+            &d.cards.ephemeris,
+            &d.cards.orbit_determination.accuracy,
+            &d.cards.propagation_timing,
+            &d.cards.ephemeris_timing,
+            &d.cards.orbit_determination_timing,
+        ]
+        .iter()
+        .map(|c| c.not_compared.len())
+        .sum();
+        assert_eq!(pairs, 2);
+
+        // Nothing is on a card: no footnote line, in any card of the layer.
+        let layer = layer_html(&d, None);
+        let cards = between(
+            &layer,
+            "<div class=\"vr-cards g6\">",
+            "<div class=\"vr-cards g2\">",
+        );
+        assert!(!cards.contains("vq-null"), "a footnote on a card");
+        for words in [
+            "not compared",
+            "no JPL reference",
+            "refused by empyrean",
+            "counted against",
+        ] {
+            assert!(!cards.contains(words), "`{words}` on a card");
+        }
+        // The chips are folded, closed, and carry no em dash.
+        let strip = between(&layer, "id=\"vr-exceptions\"", "</section>");
+        assert!(strip.contains("4 rows refused"));
+        assert!(!strip.contains('\u{2014}'));
+    }
+
+    /// The tools that report a reduced chi-square and no post-fit RMS are named in the OD
+    /// Details, read off the registry for the tools the run carries.
+    #[test]
+    fn the_od_details_name_the_chi_square_only_tools() {
+        let (rows, cmps) = fixture();
+        let d = summary_for(&rows, &cmps);
+        assert!(
+            d.cards
+                .orbit_determination
+                .chi2_only
+                .contains(&"layup".to_string()),
+            "{:?}",
+            d.cards.orbit_determination.chi2_only
+        );
+        let html = super::super::cards::od_details_html(&d.cards.orbit_determination, &[], false);
+        assert!(
+            html.contains("title=\"reports a reduced chi-square, no RMS\""),
+            "{html}"
+        );
+        assert!(
+            !super::super::cards::od_card_html(&d.cards.orbit_determination)
+                .contains("chi-square only")
+        );
+    }
+
+    /// The strip names only empyrean's own gaps, as plain text links: no pill, no fold, no tool
+    /// that is not empyrean. Mutation: render every chip kind (drop the `STRIP_KINDS` filter) and
+    /// the pills and folds come back.
+    #[test]
+    fn the_exceptions_strip_is_empyreans_two_gaps_as_plain_links() {
         let (rows, cmps) = fixture();
         let html = render(&rows, &cmps, None);
         let strip = between(&html, "id=\"vr-exceptions\"", "</section>");
-        let strip = &strip[..strip
-            .find("</div></div>")
-            .map(|i| i + 12)
-            .unwrap_or(strip.len())];
-        let top = strip.matches("class=\"vr-chip").count();
-        assert!(top <= 6, "{top} top-level chips in the strip");
-        assert!(top >= 5, "the strip lost chips: {top}");
-        let folds = strip.matches("<details class=\"vr-chip vr-fold\"").count();
-        assert!(folds >= 2, "the not-attempted and layup chips are folded");
+        let strip = &strip[..strip.find("</div>").unwrap()];
         assert!(
-            !strip.contains("<details class=\"vr-chip vr-fold\" open"),
-            "folds start closed"
+            !strip.contains("vr-chip") && !strip.contains("<details"),
+            "{strip}"
         );
-        // Every per-tool line is still on the page, inside its fold.
-        assert!(strip.contains("GRSS: 4 of 4 objects not attempted in orbit determination"));
-        assert!(strip.contains("FLAG_NO_ROOT_CONVERGED 1"));
-        assert!(strip.contains("Not every tool ran every object ("));
-        // No chip text runs past about eight words.
-        for part in strip.split("<a href=\"#").skip(1) {
-            let t = &part[part.find('>').unwrap() + 1..part.find("</a>").unwrap()];
-            assert!(t.split_whitespace().count() <= 9, "chip too long: {t}");
+        assert!(strip.contains("<span class=\"lab\">Known exceptions</span>"));
+        assert!(strip.contains("<b>empyrean</b>"));
+        // Exactly the exceptions of empyrean's own that no card mark shows.
+        let links: Vec<&str> = strip
+            .split("<a href=\"#")
+            .skip(1)
+            .map(|p| &p[p.find('>').unwrap() + 1..p.find("</a>").unwrap()])
+            .collect();
+        assert_eq!(links, ["Apophis optical+radar arc not fit"], "{strip}");
+        // Nothing about another tool, a count of tools, or a pill's words.
+        for gone in [
+            "Not every tool",
+            "coverage floor",
+            "did not converge",
+            "declined",
+            "not compared on a card",
+            "vary run to run",
+            "no JPL reference",
+        ] {
+            assert!(!strip.contains(gone), "`{gone}` in the strip: {strip}");
         }
-        for part in strip.split("<summary>").skip(1) {
-            let t = &part[..part.find("</summary>").unwrap()];
-            assert!(t.split_whitespace().count() <= 9, "chip too long: {t}");
-        }
+        // With refused rows the second link appears, to the refused-messages block.
+        let refused = vec![crate::schema::RefusedRow {
+            object: "Bennu".to_string(),
+            test_type: "ephemeris".to_string(),
+            propagation_uncertainty: "none_detection_on".to_string(),
+            dt_days: 30.0,
+            observer: Some("500".to_string()),
+            force_model: "full".to_string(),
+            reason: "engine refused".to_string(),
+        }];
+        let d = build_summary(
+            &rows,
+            &unify_sigma_eq(&rows, &cmps),
+            None,
+            &RunFacts {
+                engine_refused: &refused,
+                ..facts_for(&rows)
+            },
+        );
+        let layer = layer_html(&d, None);
+        let strip = between(&layer, "id=\"vr-exceptions\"", "</section>");
+        assert!(
+            strip.contains("<a href=\"#refused-messages\">1 ephemeris row refused</a>"),
+            "{strip}"
+        );
+        // No exception, no strip.
+        let mut empty = d.clone();
+        empty.exceptions.clear();
+        assert!(!layer_html(&empty, None).contains("vr-exceptions"));
     }
 
     /// The floor-exception verdict `ci-check` gates on is the one the strip names.
@@ -2254,7 +2581,7 @@ mod tests {
         for link in [
             "#vr-cite\">Cite this run",
             "validation.json\" download>Dataset",
-            "#s05c\">Configurations",
+            "#appendix\">Runners",
         ] {
             assert!(m.contains(link), "masthead lacks `{link}`");
         }
@@ -2279,17 +2606,25 @@ mod tests {
         assert_eq!(
             titles,
             [
-                "Propagation",
-                "Ephemeris",
-                "Orbit determination",
-                "Timing",
+                "Propagation vs JPL",
+                "Ephemeris vs JPL",
+                "Orbit determination vs JPL",
+                "Propagation timing",
+                "Ephemeris timing",
+                "Orbit determination timing",
                 "Channel fidelity",
                 "Uncertainty"
             ]
         );
         let d = summary_of_plain(&html);
         let registry: Vec<&str> = crate::tool_registry::TOOLS.iter().map(|t| t.slug).collect();
-        for card in [&d.cards.propagation, &d.cards.ephemeris, &d.cards.timing] {
+        for card in [
+            &d.cards.propagation,
+            &d.cards.ephemeris,
+            &d.cards.propagation_timing,
+            &d.cards.ephemeris_timing,
+            &d.cards.orbit_determination_timing,
+        ] {
             let idx: Vec<usize> = card
                 .tools
                 .iter()
@@ -2298,24 +2633,34 @@ mod tests {
             let mut sorted = idx.clone();
             sorted.sort();
             assert_eq!(idx, sorted, "tools are in registry order");
-            assert_eq!(card.tools[0].slug, "empyrean");
+            assert_eq!(card.empyrean.slug, "empyrean");
         }
         // Every external the registry says ran propagation is on the card.
         let ran: BTreeSet<&str> = tools_in_run(&rows).into_iter().collect();
-        for t in &d.cards.timing.tools {
+        for t in &d.cards.propagation_timing.tools {
             assert!(ran.contains(t.slug.as_str()));
         }
-        for t in ["assist", "findorb", "grss"] {
+        for t in ["assist", "grss", "kete"] {
             assert!(
                 d.cards.propagation.tools.iter().any(|x| x.slug == t),
                 "{t} on propagation"
             );
         }
+        // find_orb propagates the catalog state like the others (`fo -v`): it is on the card.
+        assert!(
+            d.cards
+                .propagation
+                .tools
+                .iter()
+                .any(|x| x.slug == "findorb")
+        );
         let lower = layer.to_lowercase();
         for word in ["better", "worse", "faster", "slower", "winner", "rank"] {
             assert!(!lower.contains(word), "the layer says `{word}`");
         }
-        for anchor in ["s02", "s06", "s08b", "s-prop-c", "s10", "s12"] {
+        for anchor in [
+            "s02", "s06", "s08b", "s-prop-c", "s-eph-c", "s-od-c", "s10", "s12",
+        ] {
             assert!(
                 layer.contains(&format!("href=\"#{anchor}\"")),
                 "no link to #{anchor}"
@@ -2328,6 +2673,462 @@ mod tests {
         // Copy rules: no em dash, "au" not "AU", the product in lowercase.
         assert!(!layer.contains('\u{2014}'), "an em dash in the layer");
         assert!(!layer.contains(" AU"), "AU in the layer");
+    }
+
+    /// The known-exceptions chip counts objects the way the cards do: an object a
+    /// tool did not run is one with no cell on the card.
+    #[test]
+    fn the_exceptions_chip_counts_objects_the_way_the_cards_do() {
+        let (rows, cmps) = fixture();
+        let d = summary_for(&rows, &cmps);
+        let chip = d
+            .exceptions
+            .iter()
+            .find(|c| c.kind == ExceptionKind::NotAttempted)
+            .expect("kete did not run Vesta");
+        // kete: Vesta has no propagation cell and no ephemeris cell.
+        let kete = d
+            .cards
+            .propagation
+            .tools
+            .iter()
+            .find(|t| t.slug == "kete")
+            .unwrap();
+        let not_run = d.cards.propagation.empyrean.objects - kete.objects;
+        assert_eq!(not_run, 1);
+        let line = chip
+            .detail
+            .iter()
+            .find(|l| l.starts_with("kete"))
+            .unwrap_or_else(|| panic!("no kete line in {:?}", chip.detail));
+        // The chip's propagation and ephemeris counts are the cards' not-run counts.
+        assert!(line.contains(&format!("propagation {not_run}")), "{line}");
+        assert!(line.contains(&format!("ephemeris {not_run}")), "{line}");
+        // The card says the same: the object, by population, in the row's disclosure.
+        assert_eq!(kete.not_run[0].objects, ["Vesta"]);
+    }
+
+    /// The two sigma statistics say what they are: the Orbit determination card's is
+    /// the fit's distance from JPL's solution in JPL's own sigma, at the fit's own
+    /// epoch; the Uncertainty card's is over the optical-only objects.
+    #[test]
+    fn the_two_sigma_statistics_are_labelled_by_what_they_measure() {
+        let (rows, cmps) = fixture();
+        let html = render(&rows, &cmps, None);
+        let layer = between(&html, "<section class=\"vr-layer\"", "</section>");
+        assert!(
+            html.contains("<th title=\"median distance from JPL in JPL's own sigma\">"),
+            "the OD Details column says what its sigma is"
+        );
+        let d = summary_for(&rows, &cmps);
+        // The Uncertainty card's is over the optical-only objects: the data says so, and the key
+        // on the card carries the count.
+        assert!(
+            d.cards
+                .uncertainty
+                .subtitle
+                .contains("optical-only objects"),
+            "the Uncertainty card's is optical-only"
+        );
+        assert!(
+            layer.contains(&format!("n = {}", d.cards.uncertainty.n_objects)),
+            "the card key carries n"
+        );
+        assert!(
+            super::super::cards::od_details_html(&d.cards.orbit_determination, &[], false)
+                .contains(">arcs fit</th><th>no fit</th><th>not attempted</th>"),
+            "the arcs-fit rows say what they count"
+        );
+        assert!(
+            layer.contains("objects run"),
+            "the coverage column says what it counts"
+        );
+    }
+
+    /// The Details sections the cards link to carry the cards' numbers.
+    #[test]
+    fn the_details_sections_carry_the_cards_numbers() {
+        let (rows, cmps) = fixture();
+        let html = render(&rows, &cmps, None);
+        let d = summary_of_plain(&html);
+        for (card, anchor) in [
+            (&d.cards.propagation, "s02"),
+            (&d.cards.ephemeris, "s06"),
+            (&d.cards.propagation_timing, "s-prop-c"),
+            (&d.cards.ephemeris_timing, "s-eph-c"),
+            (&d.cards.orbit_determination_timing, "s-od-c"),
+        ] {
+            let table = between(&html, &format!("data-lfl=\"{anchor}\""), "</table>");
+            for t in std::iter::once(&card.empyrean).chain(&card.tools) {
+                let s = t.stat.as_ref().unwrap();
+                // A tool whose number measures something else says so on the number's hover.
+                let plain = format!(
+                    ">{}</td><td class=\"r1c\">{}</td>",
+                    s.median_text, s.p90_text
+                );
+                let hover = format!(
+                    ">{}</span></td><td class=\"r1c\">{}</td>",
+                    s.median_text, s.p90_text
+                );
+                assert!(
+                    table.contains(&plain) || table.contains(&hover),
+                    "{anchor} {}: the Details table lacks the card's `{} · {}`",
+                    t.slug,
+                    s.median_text,
+                    s.p90_text
+                );
+            }
+        }
+        assert!(html.contains("data-lfl=\"s08b\""));
+        // The propagation Details no longer carries the first-order arm's number.
+        assert!(!html.contains("p90 3.79 km"));
+    }
+
+    /// The orbit-determination card keys "position only", k and the epoch line on the
+    /// fit's own flags, never on which tool it is.
+    #[test]
+    fn the_od_card_keys_position_only_on_the_fit_not_the_tool() {
+        let (mut rows, cmps) = fixture();
+        for r in rows.iter_mut() {
+            if let Some(m) = r.fit_vs_jpl.as_mut() {
+                if let Some(f) = m.get_mut("findorb") {
+                    f.position_only = true;
+                    f.k = 3;
+                    f.empyrean_offset_km = Some(1.0);
+                }
+                if let Some(k) = m.get_mut("kete") {
+                    k.position_only = false;
+                    k.k = 6;
+                    k.empyrean_offset_km = None;
+                }
+            }
+        }
+        let d = summary_for(&rows, &cmps);
+        let acc = &d.cards.orbit_determination.accuracy;
+        let row = |slug: &str| acc.tools.iter().find(|t| t.slug == slug).unwrap();
+        assert_eq!(row("findorb").qualifier.as_deref(), Some("position only"));
+        assert_eq!(row("kete").qualifier, None);
+        assert!(row("findorb").lines.iter().any(|l| l.contains("k = 3")));
+        assert!(row("kete").lines.iter().any(|l| l.contains("k = 6")));
+        assert!(
+            row("findorb")
+                .lines
+                .iter()
+                .any(|l| l.contains("plan epoch"))
+        );
+        assert!(!row("kete").lines.iter().any(|l| l.contains("plan epoch")));
+    }
+
+    /// An object empyrean's own fit was refused on is still one of the run's objects:
+    /// the coverage counts against all of them, and the refusal is named.
+    #[test]
+    fn the_od_coverage_counts_against_every_object_including_those_empyrean_was_refused_on() {
+        let (mut rows, cmps) = fixture();
+        for r in rows.iter_mut().filter(|r| r.object == "Vesta") {
+            if let Some(m) = r.fit_vs_jpl.as_mut()
+                && let Some(e) = m.get_mut("empyrean")
+            {
+                e.offset_km = None;
+                e.sigma_jpl = None;
+                e.note = Some("fitted non-grav terms not recorded in this data".into());
+            }
+        }
+        let d = summary_for(&rows, &cmps);
+        let acc = &d.cards.orbit_determination.accuracy;
+        assert_eq!(acc.total, OBJECTS.len());
+        assert_eq!(acc.empyrean.objects, OBJECTS.len() - 1);
+        assert!(
+            acc.empyrean
+                .not_run_why
+                .iter()
+                .any(|g| g.population.contains("not recorded") && g.objects == ["Vesta"]),
+            "{:?}",
+            acc.empyrean.not_run_why
+        );
+    }
+
+    /// A refused entry (no offset) adds no treatment to the card's count and does not
+    /// set k: the treatment line shows only fits that were scored.
+    #[test]
+    fn a_refused_entry_adds_no_treatment_and_sets_no_k() {
+        let (mut rows, cmps) = fixture();
+        for r in rows.iter_mut() {
+            if let Some(e) = r.fit_vs_jpl.as_mut().and_then(|m| m.get_mut("kete")) {
+                if r.object == "Apophis" {
+                    // The first entry in object order is a refusal with k = 6, the rest
+                    // are k = 3 fits.
+                    e.offset_km = None;
+                    e.treatment = String::new();
+                    e.k = 6;
+                } else {
+                    e.k = 3;
+                }
+            }
+        }
+        let d = summary_for(&rows, &cmps);
+        let kete = d
+            .cards
+            .orbit_determination
+            .accuracy
+            .tools
+            .iter()
+            .find(|t| t.slug == "kete")
+            .unwrap();
+        let treat = kete
+            .lines
+            .iter()
+            .find(|l| l.starts_with("non-gravitational treatment"))
+            .unwrap();
+        assert!(!treat.contains(":  ("), "no empty treatment: {treat}");
+        assert!(!treat.contains("( "), "{treat}");
+        assert!(
+            kete.lines.iter().any(|l| l.contains("k = 3")),
+            "{:?}",
+            kete.lines
+        );
+    }
+
+    /// empyrean's caveats state the independence assumption of sigma_eq and its direction, and the
+    /// 3 sigma row is the chi-square bound with the model's
+    /// expected median beside it, not sigma_eq <= 3. Mutation: restore `<= 3.0` in
+    /// `cov_stats` and the fixture's 1.9 sigma_eq counts inside; drop the note and both fail.
+    #[test]
+    fn the_uncertainty_card_states_the_independence_assumption_and_the_chi_square_bound() {
+        let (rows, cmps) = fixture();
+        let html = render(&rows, &cmps, None);
+        assert!(
+            html.matches(
+                "σ_eq treats the two fits as independent; they share observations, so it reads low."
+            )
+            .count()
+                == 1,
+            "the note is in empyrean's caveats, once"
+        );
+        let d = summary_of_plain(&html);
+        let u = &d.cards.uncertainty;
+        assert_eq!(u.within_bound.expected_text, "99.73%");
+        assert_eq!(u.median.expected_text, "0.944");
+        assert_eq!(u.within_1.expected_text, "57.7%");
+        // The card says "within 99.73%"; the bound and the expectation are stated in s12.
+        assert!(html.contains("that is σ_eq at or below 1.83;"));
+        assert!(html.contains("<th title=\"the χ(6)/√6 model\">"));
+        assert!(!html.contains(">within 3σ<") && !html.contains("fraction ≤ 3σ"));
+    }
+
+    /// Each OD row says where its tool's fits start and how they model non-grav, from the tool's
+    /// contract. Mutation: drop the `start:` line in `od_card` and every assertion fails.
+    #[test]
+    fn each_od_row_shows_its_start_and_model_labels() {
+        let (rows, cmps) = fixture();
+        let d = summary_for(&rows, &cmps);
+        let acc = &d.cards.orbit_determination.accuracy;
+        let line = |r: &super::cards::LflRow| {
+            r.lines
+                .iter()
+                .find(|l| l.starts_with("start: "))
+                .cloned()
+                .unwrap_or_else(|| panic!("{}: {:?}", r.slug, r.lines))
+        };
+        assert_eq!(line(&acc.empyrean), "start: own IOD; model: automatic");
+        let by = |slug: &str| line(acc.tools.iter().find(|t| t.slug == slug).unwrap());
+        assert_eq!(
+            by("findorb"),
+            "start: own IOD; model: gravity-only (cannot estimate non-grav)"
+        );
+        assert_eq!(
+            by("kete"),
+            "start: own IOD; model: gravity-only (its default fit; told no non-grav term)"
+        );
+    }
+
+    /// Each OD row says how many of its scored fits lie within JPL's 3 sigma, and every
+    /// count in the disclosure either is over the headline's object set or names how
+    /// many of its fits are shared with empyrean.
+    #[test]
+    fn each_od_row_counts_fits_within_jpl_3_sigma_and_names_a_differing_set() {
+        let (mut rows, cmps) = fixture();
+        // empyrean refused on Bennu: its set is one object short of find_orb's.
+        for r in rows.iter_mut().filter(|r| r.object == "Bennu") {
+            if let Some(e) = r.fit_vs_jpl.as_mut().and_then(|m| m.get_mut("empyrean")) {
+                e.offset_km = None;
+                e.sigma_jpl = None;
+                e.note = Some("fitted non-grav terms not recorded in this data".into());
+            }
+        }
+        let d = summary_for(&rows, &cmps);
+        let acc = &d.cards.orbit_determination.accuracy;
+        let line = |row: &super::cards::LflRow, start: &str| {
+            row.lines
+                .iter()
+                .find(|l| l.starts_with(start))
+                .cloned()
+                .unwrap_or_else(|| panic!("{start}: {:?}", row.lines))
+        };
+        // empyrean: sigmas 2, 4, 5 on Apophis, Eros and the fourth (Bennu refused): 1 of 3.
+        assert_eq!(
+            line(&acc.empyrean, "within JPL's 99.73% bound"),
+            "within JPL's 99.73% bound: 1 of 3 (3 fits); the bound is the chi-square 99.73% quantile (k = 6: sigma_eq at most 1.83 (d\u{b2} at most 20.06), median 0.94 expected)"
+        );
+        let fo = acc.tools.iter().find(|t| t.slug == "findorb").unwrap();
+        assert_eq!(
+            line(fo, "within JPL's 99.73% bound"),
+            "within JPL's 99.73% bound: 0 of 3 (3 fits; 2 shared with empyrean); the bound is the chi-square 99.73% quantile (k = 6: sigma_eq at most 1.83 (d\u{b2} at most 20.06), median 0.94 expected)"
+        );
+        assert!(
+            line(fo, "in JPL's own sigma").ends_with("over 3 fits; 2 shared with empyrean"),
+            "{:?}",
+            fo.lines
+        );
+        // The count is on the card FACE beside each row's km numbers, not only behind
+        // the click. Mutation: drop `within_bound` from the row markup and both go red.
+        assert_eq!(acc.empyrean.within_bound, Some((1, 3)));
+        assert_eq!(fo.within_bound, Some((0, 3)));
+        let face = super::super::cards::od_card_html(&d.cards.orbit_determination);
+        // The card prints no count, open or closed; the Details table has it as a column, the
+        // differing object set on its hover.
+        assert!(
+            !face.contains("vq-w3") && !face.contains("within JPL 99.73%"),
+            "{face}"
+        );
+        assert!(!face.contains("99.73%"), "{face}");
+        let details =
+            super::super::cards::od_details_html(&d.cards.orbit_determination, &[], false);
+        for want in [
+            "<span title=\"3 fits\">1/3</span>",
+            "<span title=\"3 fits; 2 shared with empyrean\">0/3</span>",
+        ] {
+            assert!(details.contains(want), "{want}: {details}");
+        }
+    }
+
+    /// With the fit scores the layer is three rows of three cards (propagation, ephemeris and
+    /// channel fidelity; the two RMS cards and the coverage card; the three timing cards), the
+    /// orbit determination accuracy card is gone from it, and without a coverage file the
+    /// Uncertainty card stands in the coverage place. Without the scores the old layout stays.
+    #[test]
+    fn the_layer_with_fit_scores_is_three_rows_of_three_cards() {
+        let (rows, cmps) = fixture();
+        let d = summary_for(&rows, &cmps);
+        let page = |coverage: Option<&str>| {
+            super::super::fit_page::FitPage {
+            rms_cards: [
+                "<article class=\"vr-card\" data-card=\"fit-rms-fit\"><header><h3>RMS residual, fit data</h3></header></article>".into(),
+                "<article class=\"vr-card\" data-card=\"fit-rms-unseen\"><header><h3>RMS residual, unseen data</h3></header></article>".into(),
+            ],
+            coverage_section: None,
+            coverage_card: coverage.map(|h| {
+                format!("<article class=\"vr-card\" data-card=\"fit-coverage\"><header><h3>{h}</h3></header></article>")
+            }),
+            table: String::new(),
+            plot: String::new(),
+            sidecar: String::new(),
+            inline: String::new(),
+        }
+        };
+        let titles = |html: &str| -> Vec<String> {
+            html.split("<h3>")
+                .skip(1)
+                .map(|t| t[..t.find("</h3>").unwrap()].to_string())
+                .collect()
+        };
+        let with = layer_html(
+            &d,
+            Some(&page(Some(
+                "empyrean: predictions outside the stated ellipse",
+            ))),
+        );
+        let t = titles(&with);
+        let at = |name: &str| {
+            t.iter()
+                .position(|x| x == name)
+                .unwrap_or_else(|| panic!("{name} missing from {t:?}"))
+        };
+        assert!(
+            at("Propagation vs JPL") < at("Ephemeris vs JPL")
+                && at("Ephemeris vs JPL") < at("Channel fidelity")
+        );
+        assert!(at("Channel fidelity") < at("RMS residual, fit data"));
+        assert!(at("RMS residual, fit data") < at("RMS residual, unseen data"));
+        assert!(
+            at("RMS residual, unseen data")
+                < at("empyrean: predictions outside the stated ellipse")
+        );
+        assert!(at("empyrean: predictions outside the stated ellipse") < at("Propagation timing"));
+        assert!(
+            at("Propagation timing") < at("Ephemeris timing")
+                && at("Ephemeris timing") < at("Orbit determination timing")
+        );
+        assert_eq!(t.len(), 9, "{t:?}");
+        assert!(
+            !t.iter().any(|x| x == "Orbit determination vs JPL"),
+            "{t:?}"
+        );
+        assert!(with.contains("vr-cards g9"));
+        let bare = layer_html(&d, Some(&page(None)));
+        let t = titles(&bare);
+        assert_eq!(t.len(), 9, "{t:?}");
+        assert!(t.iter().any(|x| x.starts_with("Uncertainty")), "{t:?}");
+        let old = layer_html(&d, None);
+        assert!(
+            !old.contains("vr-cards g9")
+                && titles(&old)
+                    .iter()
+                    .any(|x| x == "Orbit determination vs JPL")
+        );
+    }
+
+    /// Each object's catalog epoch and the zero-propagation check come from the
+    /// dt = 0 row's catalog state and Horizons' at that epoch; the lede states the
+    /// span of epochs when they differ, and the disclosure lists every object.
+    #[test]
+    fn the_lede_states_the_catalog_epochs_and_the_zero_propagation_check() {
+        let (mut rows, cmps) = fixture();
+        let mut n = 0;
+        for r in rows
+            .iter_mut()
+            .filter(|r| r.channel == "core" && r.test_type == "propagation" && r.dt_days == 0.0)
+        {
+            n += 1;
+            r.epoch_mjd_tdb = 55562.0 + 1000.0 * n as f64;
+            r.ic_pos_au = Some([1.0, 0.0, 0.0]);
+            r.ref_pos_au = Some([1.0 + 1e-8, 0.0, 0.0]);
+            r.ref_vel_au_d = Some([0.0, 0.01, 0.0]);
+        }
+        assert!(n >= 2, "the fixture has propagation rows at dt = 0");
+        let checks = catalog_checks(&rows);
+        assert!(checks.len() >= 2);
+        let km = 1e-8 * crate::compare::AU_KM;
+        for c in &checks {
+            assert!((c.offset_km - km).abs() < 1e-6, "{c:?}");
+            let speed = 0.01 * crate::compare::AU_KM / 86_400.0;
+            assert!((c.offset_seconds - km / speed).abs() < 1e-6, "{c:?}");
+        }
+        let d = summary_for(&rows, &cmps);
+        assert_eq!(d.run.catalog, checks);
+        let html = layer_html(&d, None);
+        // The scope line states the run's size only; the epoch table is in empyrean's section at
+        // the end of the report, one row per object.
+        assert!(
+            !html.contains("catalog epochs MJD") && !html.contains("vr-catalog"),
+            "{html}"
+        );
+        let fold = catalog_html(&checks);
+        assert!(
+            fold.starts_with("<details class=\"vr-catalog\"><summary>epoch per object"),
+            "{fold}"
+        );
+        assert_eq!(fold.matches("<tr><td>").count(), checks.len());
+        let page = render(&rows, &cmps, None);
+        let section = between(&page, "id=\"run-empyrean\"", "id=\"run-");
+        assert!(
+            section.contains(&fold),
+            "the epoch table is in empyrean's section"
+        );
+        // Rows without a catalog state carry no fold.
+        let (rows, cmps) = fixture();
+        let d = summary_for(&rows, &cmps);
+        assert!(d.run.catalog.is_empty());
+        assert!(catalog_html(&d.run.catalog).is_empty());
     }
 
     /// The type scale: no text under 11 px in the new layer, three families, a
@@ -2405,7 +3206,7 @@ mod tests {
         let mut r = ValidationResult::empty();
         r.notes = format!("could not read {real}");
         r.object = "X".to_string();
-        let ds = project_dataset_json(&[r]).unwrap();
+        let ds = project_dataset_json(&[r], false).unwrap();
         assert!(!ds.contains("/home/runner"), "{ds}");
         assert!(ds.contains("could not read …/empyrean-validation/runners/"));
     }
@@ -2427,5 +3228,320 @@ mod tests {
             );
         }
         assert!(html.contains("no fixture at …/fixtures/psv/Vesta.psv"));
+    }
+
+    /// A layup arc with no flag is named by the error layup wrote, whole, never by "no flag
+    /// recorded". Mutation: restore `unwrap_or("no flag recorded")` and the detail names no error.
+    #[test]
+    fn a_layup_arc_with_an_error_and_no_flag_is_named_by_its_error() {
+        let (mut rows, cmps) = fixture();
+        for r in rows.iter_mut().filter(|r| {
+            r.channel == "core" && r.test_type == "orbit_determination" && r.object == "Eros"
+        }) {
+            r.layup_flag = None;
+            r.layup_flag_name = None;
+            r.layup_error = Some("orbitfit exit 1: ValueError: too many rows".to_string());
+        }
+        let d = summary_for(&rows, &cmps);
+        let layup = d
+            .exceptions
+            .iter()
+            .find(|c| c.kind == ExceptionKind::LayupNotConverged)
+            .unwrap();
+        let detail = layup.detail.join(" | ");
+        assert!(
+            detail.contains("orbitfit exit 1: ValueError: too many rows 1")
+                && !detail.contains("no flag recorded"),
+            "{detail}"
+        );
+    }
+
+    /// One σ_eq: the Uncertainty card, the by-object table and the OD card's combined metric
+    /// read the one Cartesian score the run carries for empyrean, not the sidecar's Keplerian
+    /// one. Mutation: drop the call to `unify_sigma_eq` in `generate_report_corrected` and the
+    /// page shows the sidecar value; drop the override in `unify_sigma_eq` and this fails.
+    #[test]
+    fn one_sigma_eq_on_the_uncertainty_card_and_the_od_table() {
+        let (mut rows, cmps) = fixture();
+        for r in rows.iter_mut().filter(|r| {
+            r.channel == "core"
+                && r.test_type == "orbit_determination"
+                && r.propagation_uncertainty.is_none()
+                && r.object == "Eros"
+        }) {
+            let mut m = r.fit_vs_jpl.take().unwrap_or_default();
+            m.insert(
+                "empyrean".to_string(),
+                crate::schema::FitVsJpl {
+                    epoch_mjd_tdb: 61200.0,
+                    fit_epoch_mjd_tdb: 61200.0,
+                    offset_km: Some(1.0),
+                    k: 6,
+                    sigma_jpl: Some(0.5),
+                    sigma_combined: Some(0.25),
+                    position_only: false,
+                    treatment: String::new(),
+                    empyrean_offset_km: None,
+                    jpl_nongrav: false,
+                    note: None,
+                },
+            );
+            r.fit_vs_jpl = Some(m);
+        }
+        let side = cmps
+            .iter()
+            .find(|c| c.object == "Eros")
+            .unwrap()
+            .sigma_equiv_combined;
+        assert!((side - 0.25).abs() > 0.1, "the sidecar differs: {side}");
+        let mut cmps = cmps;
+        let mut ghost = cmps[0].clone();
+        ghost.object = "Ghost".to_string();
+        cmps.push(ghost);
+        let u = unify_sigma_eq(&rows, &cmps);
+        let eros = u.iter().find(|c| c.object == "Eros").unwrap();
+        assert_eq!(eros.sigma_equiv_combined, 0.25);
+        // An object with no Cartesian score has none (NaN), never the Keplerian one.
+        let other = u.iter().find(|c| c.object == "Ghost").unwrap();
+        assert!(other.sigma_equiv_combined.is_nan());
+        // The page's table cell reads the Cartesian score.
+        let html = render(&rows, &cmps, None);
+        assert!(
+            html.contains("converged · σ_eq 0.25"),
+            "the table shows the Cartesian σ_eq"
+        );
+        assert!(!html.contains(&format!("converged · σ_eq {side:.2}")));
+        // A run with no Cartesian score at all has no σ_eq anywhere (never the Keplerian one),
+        // and s12 says so from the run.
+        let bare: Vec<ValidationResult> = Vec::new();
+        let none = unify_sigma_eq(&bare, &cmps);
+        assert!(none.iter().all(|c| c.sigma_equiv_combined.is_nan()));
+        let s12 = build_covariance_realism_html(&bare, &none);
+        assert!(
+            s12.contains("title=\"this run carries no Cartesian fit_vs_jpl score")
+                && s12.contains(">σ_eq withheld</div>")
+        );
+        let with = build_covariance_realism_html(&rows, &u);
+        assert!(!with.contains("this run carries no Cartesian fit_vs_jpl score"));
+        let _ = u;
+    }
+
+    /// Every text block of the page: the text between block-level tags, outside scripts, styles and
+    /// plots. `opened` reads the folds' bodies too; without it a closed fold is its summary line.
+    fn text_blocks(html: &str, opened: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        let (mut cur, mut rest) = (String::new(), &html[html.find("<body").unwrap_or(0)..]);
+        // Open folds, innermost last: true while inside that fold's summary.
+        let mut folds: Vec<bool> = Vec::new();
+        while let Some(lt) = rest.find('<') {
+            if folds.iter().all(|in_summary| *in_summary) {
+                cur.push_str(&rest[..lt]);
+            }
+            rest = &rest[lt..];
+            let end = if rest.starts_with("<!--") {
+                rest.find("-->").map_or(rest.len(), |i| i + 3)
+            } else {
+                rest.find('>').map_or(rest.len(), |i| i + 1)
+            };
+            let tag = &rest[1..end];
+            let closing = tag.starts_with('/');
+            let name: String = tag
+                .trim_start_matches('/')
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .collect();
+            rest = &rest[end..];
+            match (name.as_str(), closing) {
+                ("script" | "style" | "svg", false) => {
+                    let close = format!("</{name}>");
+                    rest = rest.find(&close).map_or("", |i| &rest[i + close.len()..]);
+                }
+                ("details", false) => folds.push(opened || tag.contains(" open")),
+                ("details", true) => {
+                    folds.pop();
+                }
+                ("summary", _) => {
+                    if let Some(f) = folds.last_mut() {
+                        *f = opened || !closing;
+                    }
+                }
+                _ => {}
+            }
+            if !matches!(
+                name.as_str(),
+                "span" | "b" | "i" | "code" | "small" | "em" | "strong" | "sub" | "sup"
+            ) {
+                // An entity is one character on the page.
+                let mut text = String::new();
+                for (i, part) in cur.split('&').enumerate() {
+                    match part.split_once(';') {
+                        Some((e, tail)) if i > 0 && e.len() <= 7 && !e.contains(' ') => {
+                            text.push('.');
+                            text.push_str(tail);
+                        }
+                        _ => text.push_str(part),
+                    }
+                }
+                let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !text.is_empty() {
+                    out.push(text);
+                }
+                cur.clear();
+            }
+        }
+        out
+    }
+
+    /// Owner, 2026-12-25: the report is plots and tables, and one section per runner at the end.
+    /// So outside those sections no text block, a fold's body included, is longer than a label
+    /// (`MAX_BLOCK` characters) or a sentence, there is no Method note, and the references and the
+    /// citation are the only prose. In a runner's section a caveat is one short sentence. Mutation:
+    /// print the refused rows' messages, a tool's orbit-determination notes, or a line under a
+    /// table, and this fails with the text it found.
+    #[test]
+    fn the_report_is_plots_and_tables_with_the_words_in_the_runner_sections() {
+        const MAX_BLOCK: usize = 100;
+        // The reader sees what it must: a long cell is found, and a closed fold's body only when
+        // it is asked to open the folds.
+        let long = "word ".repeat(60);
+        let probe = format!(
+            "<body><td>{long}</td><details><summary>Method</summary><div>{long}</div></details><p>end</p>"
+        );
+        assert_eq!(text_blocks(&probe, false).len(), 3);
+        assert_eq!(text_blocks(&probe, true).len(), 4);
+
+        let (rows, cmps) = fixture();
+        let html = render(&rows, &cmps, None);
+        let refused: Vec<crate::schema::RefusedRow> = ["Apophis", "Eros"]
+            .iter()
+            .map(|o| crate::schema::RefusedRow {
+                object: o.to_string(),
+                test_type: "ephemeris".to_string(),
+                propagation_uncertainty: "none".to_string(),
+                dt_days: 0.0,
+                observer: None,
+                force_model: "standard".to_string(),
+                reason: format!("empyrean FAIL ({long})"),
+            })
+            .collect();
+        let refusals = format!(
+            "<body>{}<p>",
+            super::super::cards::refused_messages_html(&refused)
+        );
+        let runners = html
+            .find("<div class=\"part-head\" id=\"appendix\">")
+            .unwrap();
+        let after = html.find("<div class=\"section\" id=\"s13\"").unwrap();
+        assert!(runners < after);
+        let body = text_blocks(&format!("{}<p>", &html[..runners]), true);
+        assert!(body.len() > 200, "the page was read: {} blocks", body.len());
+        for text in body.into_iter().chain(text_blocks(&refusals, true)) {
+            let n = text.chars().count();
+            assert!(n <= MAX_BLOCK, "{n} characters: {text}");
+            assert!(text != "Method", "a Method note is back");
+            // Words closed by a full stop are a sentence, not a label (`orbit det.` is one).
+            assert!(
+                !(text.ends_with('.') && text.split(' ').count() > 3),
+                "a sentence in the body: {text}"
+            );
+        }
+        let section = text_blocks(&format!("<body>{}<p>", &html[runners..after]), true);
+        for text in section {
+            let n = text.chars().count();
+            assert!(n <= 110, "{n} characters in a runner section: {text}");
+        }
+        for name in ["empyrean", "ASSIST", "find_orb", "GRSS"] {
+            assert!(
+                html[runners..after].contains(&format!("<div class=\"section-title\">{name} ")),
+                "{name} has a section"
+            );
+        }
+        assert!(html[runners..after].contains("<div class=\"panel-title\">Caveats</div>"));
+    }
+
+    /// Every fact a removed pill carried is findable below Part 1, and the pills are gone.
+    /// Mutations: drop the excused cell reason, the layup tally, the declined line, the
+    /// not-on-the-card lines or the OrbFit seed text and its assert fails.
+    #[test]
+    fn the_pills_are_gone_and_every_fact_is_homed_below() {
+        let (mut rows, cmps) = fixture();
+        oorb_sky_not_compared(&mut rows);
+        let html = render(&rows, &cmps, None);
+        let layer = between(&html, "<section class=\"vr-layer\"", "</section>");
+        assert!(!layer.contains("vr-chip") && !layer.contains("vr-fold"));
+        // Apophis: the headline and the cell.
+        assert!(
+            html.contains(&format!("(Apophis + radar, excused on {EMPYREAN_VERSION})")),
+            "headline"
+        );
+        assert!(
+            html.contains(&format!("no fit: excused on {EMPYREAN_VERSION}")),
+            "cell title"
+        );
+        // layup's flag tally on its headline.
+        assert!(
+            html.contains("; no fit: 1 buildup failed, 1 no root converged; "),
+            "layup tally"
+        );
+        // The declined radar rows, in empyrean's caveats.
+        assert!(html.contains("<li>The core reference declined 2 radar rows.</li>"));
+        // OpenOrb's sky positions are not Horizons' quantity: a row of dashes with the reason.
+        assert!(
+            html.contains(">OpenOrb</td><td class=\"r1c\"><span title=\"sky convention differs"),
+            "OpenOrb's dash row"
+        );
+        // Radar-informed σ_eq is withheld with the run's reason, on the panel headline's hover.
+        assert!(html.contains("σ_eq withheld, JPL used radar: Apophis ("));
+        // The gravity model of every tool is in its section.
+        assert!(
+            html.contains("DE440 + JPL&#39;s 16 from BC-405 (fits: all 300)")
+                || html.contains("DE440 + JPL's 16 from BC-405 (fits: all 300)")
+        );
+    }
+
+    /// A two-observation no-fit cell says its fits vary run to run. Mutation: drop the
+    /// `MIN_OBS_FOR_A_REPEATABLE_FIT` branch in `external_od_arcs`.
+    #[test]
+    fn a_two_observation_no_fit_cell_says_it_varies_run_to_run() {
+        let (mut rows, cmps) = fixture();
+        for x in rows.iter_mut().filter(|x| {
+            x.channel == "core" && x.test_type == "orbit_determination" && x.object == "Bennu"
+        }) {
+            x.findorb_n_obs_used = Some(2);
+            x.findorb_n_obs_rejected = Some(881);
+        }
+        let html = render(&rows, &cmps, None);
+        assert!(
+            html.contains("-observation fits vary run to run\""),
+            "cell title"
+        );
+    }
+
+    /// OrbFit's settings are exactly what its runner recorded: the report overrides nothing, and
+    /// the runner's own text states the start (an IOD-sized offset of JPL's orbit, "needed help to
+    /// start"). Mutation: put a rewrite of `seed` back in `config_recorded_subsection` and the
+    /// recorded text is replaced and this fails.
+    #[test]
+    fn orbfits_settings_are_what_the_runner_recorded() {
+        const SEED: &str = "an IOD-sized random offset of JPL's orbit (never JPL's orbit), made heliocentric (epoch in TT) by empyrean before the run; neofit2.x refits a prior orbit, so it needed help to start";
+        let (mut rows, cmps) = fixture();
+        for r in rows.iter_mut().filter(|r| r.channel == "core") {
+            r.orbfit_rms_arcsec = Some(0.5);
+            let mut m = r.tool_settings.take().unwrap_or_default();
+            m.insert(
+                "orbfit".to_string(),
+                [("seed".to_string(), SEED.to_string())]
+                    .into_iter()
+                    .collect(),
+            );
+            r.tool_settings = Some(m);
+        }
+        let html = render(&rows, &cmps, None);
+        assert!(
+            html.contains("<code>OrbFit</code>") || html.contains(">OrbFit<"),
+            "an OrbFit subsection"
+        );
+        assert!(!html.contains("the catalog state made heliocentric"));
+        assert!(html.contains("neofit2.x refits a prior orbit, so it needed help to start"));
     }
 }

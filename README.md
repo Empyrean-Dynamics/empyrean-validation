@@ -27,9 +27,11 @@ Cite that URL, not the bare domain, which lists the bucket.
 The suite replays one canonical test plan through every distribution channel
 of the stack and through independent external tools, and renders everything
 into a single HTML report: cross-channel parity at bit and ULP resolution,
-accuracy against JPL Horizons, orbit-determination quality against external
-fitters, fitted orbit and covariance comparisons (per-element Δ, σ ratios,
-Mahalanobis distances), and timing.
+accuracy against JPL Horizons, every fitted orbit scored against the
+observations it was given and the later ones no fit saw (RMS residual by object
+and tool, residuals over time), how often empyrean's predictions land outside
+the ellipse it states, fitted orbit and covariance comparisons (per-element Δ,
+σ ratios, Mahalanobis distances; distance from JPL's orbit), and timing.
 
 ## The catalog
 
@@ -75,15 +77,14 @@ plan; their results are folded onto the core channel's rows.
 |------|--------|---------------|------------------|
 | [JPL](https://ssd.jpl.nasa.gov/) | NASA JPL SSD: Horizons and SBDB, one solution in two views | propagation and ephemeris (Horizons truth); orbit determination: JPL's reported fit quality (normalized rms as reduced χ², n_obs) and the fitted orbit and covariance (SBDB) | always |
 | [ASSIST](https://github.com/matthewholman/assist) | Holman et al., ephemeris-driven REBOUND (pinned 1.2.3, rebound 4.6.0) | propagation (f64 and first-order STM modes), timing | yes |
-| [find_orb](https://github.com/Bill-Gray/find_orb) | Bill Gray / Project Pluto | orbit determination and fitted orbits; propagation and ephemeris of its own fitted orbit (fit, then propagate); **radar OD** | yes |
+| [find_orb](https://github.com/Bill-Gray/find_orb) | Bill Gray / Project Pluto | propagation, ephemeris, orbit determination; **radar OD** | yes |
 | [GRSS](https://github.com/rahil-makadia/grss) | Makadia et al., small-body propagation and OD with radar | propagation, ephemeris, orbit determination (χ², reduced χ², rms, n_obs), **radar OD** (delay and Doppler residuals) | yes |
-| [adam-core](https://github.com/B612-Asteroid-Institute/adam_core) | Asteroid Institute, the released adam-core and adam-assist (ASSIST) | propagation, ephemeris, orbit determination (public `CORE_OD_V1` profile) | yes (`WITH_ADAM_CORE=` skips it) |
-| [adam-core (Rust API)](https://crates.io/crates/adam_core) | Asteroid Institute, the same release through its public Rust crates (`adam_core` 0.8.0 + `adam_assist` 0.7.0) | propagation, ephemeris, orbit determination (public `CORE_OD_V1` profile), every file from the registered set | yes (`WITH_ADAM_CORE_RUST=` skips it) |
+| [adam-core](https://crates.io/crates/adam_core) | Asteroid Institute, the released adam-core and adam-assist (ASSIST) through its public Rust crates (`adam_core` 0.8.0 + `adam_assist` 0.7.0) | propagation, ephemeris, orbit determination (public `CORE_OD_V1` profile), every file from the registered set | yes (`WITH_ADAM_CORE_RUST=` skips it) |
 | [layup](https://github.com/Smithsonian/layup) | Holman / Smithsonian, an ASSIST-backed orbit fitter | orbit determination (χ², reduced χ², n_obs, convergence) | yes (`WITH_LAYUP=` skips it) |
 | [OrbFit](http://adams.dm.unipi.it/orbfit/) | OrbFit Consortium / MPC, `neofit2.x` from the MPC's Docker image | orbit determination with CMC2003 rejection, refit from the plan's initial condition | yes (`WITH_ORBFIT=` skips it) |
 | [kete](https://github.com/dahlend/kete) | Dar Dahlen | propagation, ephemeris, orbit determination | yes |
-| [jorbit](https://github.com/ben-cassese/jorbit) | Ben Cassese, JAX-based | propagation and geocentric ephemeris (gravity only) | yes |
-| [OpenOrb](https://github.com/oorb/oorb) | Granvik et al., University of Helsinki | propagation, ephemeris (n-body with its BC430 asteroid perturbers, seeded from the registered DE440 Sun state) | yes (`WITH_OORB=` skips it) |
+| [jorbit](https://github.com/ben-cassese/jorbit) | Ben Cassese, JAX-based | propagation and ephemeris from every site (A1 to A3 under the inverse-square law, no delay) | yes |
+| [OpenOrb](https://github.com/oorb/oorb) | Granvik et al., University of Helsinki | propagation, ephemeris (n-body with the sixteen SB441-N16 asteroids from its BC430 files, seeded from the registered DE440 Sun state) | yes (`WITH_OORB=` skips it) |
 
 **JPL is one source of truth in two views.** SBDB supplies the initial
 conditions, the fitted orbit and covariance, and JPL's own reported fit
@@ -101,9 +102,11 @@ channels reproduce every way the engine propagates uncertainty. Each row's
 engine resolves the method per epoch), sigma point, seeded Monte Carlo (100
 samples) and, on the close-approach objects, a Gaussian mixture; the arm is a
 detection or timing arm. Every propagation and ephemeris row is emitted under
-every method's `detection_on` arm, and the `detection_off` and
-prebuilt-system timing arms are derived from that grid (for the `none` and
-first-order methods) by the `arm-plan` command. Orbit determination carries
+every method's `detection_on` arm. The reference runner also times the `none`
+method's propagation rows with per-step close-approach detection off
+(`none_detection_off`): the plain flight every other tool times, the arm the
+propagation timing card reads for empyrean. Its state is bit-identical to the
+`detection_on` row's, it never reaches the plan, and no other channel runs it. Orbit determination carries
 the axis on two row kinds, the fit and the post-fit transport of its
 covariance, under the same methods. The plan is the contract the channels
 consume; the external tools stay first-order comparators.
@@ -176,14 +179,12 @@ precheck ─► prep ─► reference ×N ─► assemble ─┬─► empyrean 
 - **reference** runs the rust reference (propagation, ephemeris, orbit
   determination) one leg at a time: a leg runs `validate run --select` over its
   rows and `validate od` over the objects it owns, so a slow or failing leg
-  costs only its own rows. The one row that costs 42 minutes per run (2020 CD3,
-  propagation, dt = -5475 d, `auto`; every channel times it best of three) runs
-  its three timing repetitions on three legs, one each.
+  costs only its own rows. Every channel times every row once. A row the cost
+  table marks heavy would run on a leg of its own; it marks none today.
 - **assemble** reassembles the legs into the reference
   ([`scripts/assemble-reference.py`](scripts/assemble-reference.py): every
   candidate row must be a result or named as refused in the dropped file of the
-  leg that ran it, and the heavy row's replicas must be identical bit for bit,
-  keeping the minimum time), fails naming any missing row or absent leg, strips
+  leg that ran it), fails naming any missing row or absent leg, strips
   the reference into
   the plan, and packs the plan's rows into cost-balanced channel legs
   ([`scripts/schedule.py`](scripts/schedule.py): longest-first from the
@@ -255,9 +256,11 @@ The JPL and MPC inputs (SBDB, Horizons vectors and ephemerides, ADES
 astrometry) are never queried during a run: `fixtures/manifest.json` pins one
 immutable snapshot in the suite's public bucket, and `make fixtures` fetches
 it over plain HTTPS and verifies every sha256. `make plan` strips the rust
-reference run over that snapshot into the canonical plan, and
-`make mint-inputs` mints a new snapshot into a local scratch tree (it queries
-JPL and the MPC; nothing is uploaded).
+reference run over that snapshot into the canonical plan. A snapshot is minted
+only by the manual [`mint-inputs`](.github/workflows/mint-inputs.yml) workflow
+(`workflow_dispatch`, nothing else), which pulls every product on one date:
+the MPC's whole observation history of every catalog object, the radar
+astrometry, the SBDB records and the Horizons references. There is no local mint.
 
 `cargo test` covers the schema, the catalog, the plan, the comparison kernel,
 the report renderer and the gate; it reads the fixture snapshot, so run
@@ -270,8 +273,9 @@ self-contained (read the plan JSON, emit rows in the shared schema), and the
 eight existing ones are working templates.
 
 The harness itself consumes only **public crates**: the published `empyrean`
-wrapper supplies the SBDB and Horizons query clients the plan generator uses,
-and `hyperjet` supplies the linear-algebra kernels the covariance comparison
+wrapper supplies the SBDB query client the plan generator uses (the sealed
+Horizons references are read by the suite's own reader, `src/horizons_ref.rs`,
+never through the engine), and `hyperjet` supplies the linear-algebra kernels the covariance comparison
 uses. It has no private dependencies; the private repositories enter only as
 the optional `core` reference channel (built from a sibling `empyrean-core`
 checkout when present) and as the things being validated. The distribution
@@ -288,7 +292,7 @@ badge above moves with the same pin bump, so it always states the published
 release the committed manifests point at. The committed manifests pin only
 published, tagged artifacts: the runners consume `empyrean` from crates.io
 (whose `empyrean-sys` downloads the checksum-pinned engine of that release),
-and the plan generator's JPL query clients come from the same published
+and the plan generator's SBDB client comes from the same published
 crate. The core reference channel (`validate-core`) builds from the
 `empyrean-core` ref the manifest names as `reference-core-ref`.
 
