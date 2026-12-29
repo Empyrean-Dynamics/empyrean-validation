@@ -2438,18 +2438,18 @@ mod tests {
     }
 
     /// Mutation target: a timing card that read empyrean's production arm (detection on) would
-    /// print 30 ms, the time of work no other tool does; it reads the detection-off arm, 18 ms.
+    /// print 30 ms, the time of work no other tool does; it reads the detection-off arm, 21 ms.
     #[test]
     fn the_propagation_timing_card_reads_empyrean_on_the_detection_off_arm() {
         let rows = lfl_rows();
         let card = propagation_timing_card(&rows, &pops(&rows));
-        assert_eq!(card.empyrean.stat.as_ref().unwrap().median, 18.0);
+        assert_eq!(card.empyrean.stat.as_ref().unwrap().median, 21.0);
         // Every tool is compared with empyrean's detection-off time on its cells.
         let g = card.tools.iter().find(|t| t.slug == "grss").unwrap();
-        assert_eq!(g.emp_same.as_ref().unwrap().median, 18.0);
+        assert_eq!(g.emp_same.as_ref().unwrap().median, 21.0);
         // The accuracy card still reads the production arm, never the timing arm's decoy.
         let acc = propagation_card(&rows, &pops(&rows));
-        assert_eq!(acc.empyrean.stat.as_ref().unwrap().median, 3.0);
+        assert_eq!(acc.empyrean.stat.as_ref().unwrap().median, 3.5);
     }
 
     /// Mutation target: a timing arm that leaked into a card other than the propagation timing
@@ -2514,18 +2514,18 @@ mod tests {
     fn every_statistic_is_computed_from_the_rows() {
         let rows = lfl_rows();
         let c = propagation_card(&rows, &pops(&rows));
-        // 1..=6 on the report's percentile: index floor(5 * p).
+        // 1..=6: median between 3 and 4, p90 at rank 4.5, between 5 and 6.
         let e = c.empyrean.stat.as_ref().unwrap();
-        assert_eq!((e.median, e.p90), (3.0, 5.0));
+        assert_eq!((e.median, e.p90), (3.5, 5.5));
         assert_eq!((c.empyrean.objects, c.empyrean.cells, c.total), (3, 6, 3));
         // GRSS ran every cell: 10..=60.
         let g = c.tools.iter().find(|t| t.slug == "grss").unwrap();
         let gs = g.stat.as_ref().unwrap();
-        assert_eq!((gs.median, gs.p90), (30.0, 50.0));
+        assert_eq!((gs.median, gs.p90), (35.0, 55.0));
         assert_eq!(g.emp_same, c.empyrean.stat);
         assert_eq!(g.closer_cells, Some(6));
-        assert_eq!(e.median_text, Unit::Km.fmt(3.0));
-        assert_eq!(gs.p90_text, Unit::Km.fmt(50.0));
+        assert_eq!(e.median_text, Unit::Km.fmt(3.5));
+        assert_eq!(gs.p90_text, Unit::Km.fmt(55.0));
     }
 
     /// Mutation target: a card that read empyrean's first-order arm would print the
@@ -2535,8 +2535,8 @@ mod tests {
         let rows = lfl_rows();
         let p = pops(&rows);
         for (card, want) in [
-            (propagation_card(&rows, &p), 3.0),
-            (propagation_timing_card(&rows, &p), 18.0),
+            (propagation_card(&rows, &p), 3.5),
+            (propagation_timing_card(&rows, &p), 21.0),
         ] {
             let e = card.empyrean.stat.as_ref().unwrap();
             assert_eq!(
@@ -2547,7 +2547,7 @@ mod tests {
             for t in &card.tools {
                 let s = t.emp_same.as_ref().unwrap();
                 assert!(
-                    s.p90 <= 6.0 * want / 3.0,
+                    s.p90 <= 6.0 * want / 3.5,
                     "{} {}: {s:?}",
                     card.title,
                     t.slug
@@ -2566,8 +2566,10 @@ mod tests {
         // kete ran A and B: four cells, empyrean 1..=4 there, kete 2..=8 (twice).
         assert_eq!((kete.objects, kete.cells), (2, 4));
         let (ts, es) = (kete.stat.as_ref().unwrap(), kete.emp_same.as_ref().unwrap());
-        assert_eq!((ts.median, ts.p90), (4.0, 6.0));
-        assert_eq!((es.median, es.p90), (2.0, 3.0));
+        assert_eq!(ts.median, 5.0);
+        assert!((ts.p90 - 7.4).abs() < 1e-12, "{}", ts.p90);
+        assert_eq!(es.median, 2.5);
+        assert!((es.p90 - 3.7).abs() < 1e-12, "{}", es.p90);
         assert_ne!(
             Some(es),
             c.empyrean.stat.as_ref(),

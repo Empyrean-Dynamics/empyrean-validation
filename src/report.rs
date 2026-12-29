@@ -738,13 +738,19 @@ struct TestTypeRollup {
     max_dr_km: f64,
 }
 
+/// The `p` quantile of `values`, interpolated linearly between the two nearest order
+/// statistics (numpy's default). Two values have their mean as median, and a p90 between them.
 fn percentile(values: &mut [f64], p: f64) -> f64 {
     if values.is_empty() {
         return f64::NAN;
     }
     values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let idx = ((values.len() - 1) as f64 * p) as usize;
-    values[idx]
+    let x = (values.len() - 1) as f64 * p;
+    let (lo, hi) = (x.floor() as usize, x.ceil() as usize);
+    if lo == hi || values[lo] == values[hi] {
+        return values[lo];
+    }
+    values[lo] + (x - lo as f64) * (values[hi] - values[lo])
 }
 
 /// Vector position difference (km) between channel row and core row.
@@ -2256,15 +2262,13 @@ struct GridMarks<'a> {
     no_reference: &'a HashMap<(String, i64), String>,
 }
 
-/// Median of a slice of finite values (upper median for even counts, matching
-/// the client-side quantile convention the old report used).
+/// Median of a slice of finite values, by the page's one quantile rule (`percentile`).
 fn grid_median(mut xs: Vec<f64>) -> Option<f64> {
     xs.retain(|v| v.is_finite());
     if xs.is_empty() {
         return None;
     }
-    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    Some(xs[xs.len() / 2])
+    Some(percentile(&mut xs, 0.5))
 }
 
 /// Render one cell for `tool` at `(object, dt)`. `is_gap` daggers it, `is_t0`
@@ -18015,10 +18019,10 @@ mod tests {
             "A cell must be the median, not the min/max: {a}"
         );
         let b = timing_row_slice(&html, "B");
-        assert!(b.contains("10.0 ms"), "B median should be 10.0 ms: {b}");
+        assert!(b.contains("15.0 ms"), "B median should be 15.0 ms: {b}");
         assert!(
-            !b.contains("20.0 ms"),
-            "B cell must be the median, not the max: {b}"
+            !b.contains("10.0 ms") && !b.contains("20.0 ms"),
+            "B cell must be the median, not the min/max: {b}"
         );
         let block = timing_block_slice(&html, "NEO");
         assert!(
@@ -18081,6 +18085,19 @@ mod tests {
         );
     }
 
+    /// Mutation target: rounding the rank down printed the smaller of two fits as both the
+    /// median and the p90.
+    #[test]
+    fn a_percentile_lies_between_its_two_nearest_values() {
+        assert_eq!(percentile(&mut [483.0, 12.0], 0.5), 247.5);
+        assert!((percentile(&mut [483.0, 12.0], 0.9) - 435.9).abs() < 1e-9);
+        assert_eq!(percentile(&mut [3.0, 1.0, 2.0], 0.5), 2.0);
+        assert_eq!(percentile(&mut [7.0], 0.9), 7.0);
+        assert!(percentile(&mut [], 0.5).is_nan());
+        assert_eq!(grid_median(vec![1.0, f64::NAN, 2.0]), Some(1.5));
+        assert_eq!(grid_median(vec![]), None);
+    }
+
     #[test]
     fn part2_timing_t1_percentiles_are_correct() {
         // Only kete propagation timing is populated: 1..=10 ms.
@@ -18094,18 +18111,18 @@ mod tests {
             rows.push(r);
         }
         let html = build_part2_timing_t1(&rows);
-        // p5 = 1.0, p50 = 5.0, p90 = 9.0, n = 10 (report percentile convention).
+        // p5 = 1.45, p50 = 5.5, p90 = 9.1, n = 10 (linear between order statistics).
         assert!(
-            html.contains("title=\"1.00 ms\""),
-            "kete p5 should be 1.00 ms"
+            html.contains("title=\"1.45 ms\""),
+            "kete p5 should be 1.45 ms"
         );
         assert!(
-            html.contains("title=\"5.00 ms\""),
-            "kete p50 should be 5.00 ms"
+            html.contains("title=\"5.50 ms\""),
+            "kete p50 should be 5.50 ms"
         );
         assert!(
-            html.contains("title=\"9.00 ms\""),
-            "kete p90 should be 9.00 ms"
+            html.contains("title=\"9.10 ms\""),
+            "kete p90 should be 9.10 ms"
         );
         assert!(
             !html.contains("title=\"10.0 ms\""),
@@ -23531,8 +23548,7 @@ console.log('ok');
     fn fit_quality_medians_weight_every_object_arc_once() {
         // Object A has the plain row and three converged method rows (n_obs 100);
         // object B has the plain row and one (n_obs 10). A median over every row
-        // reads [10, 10, 100 x4] = 100 (the report's lower median); one row per arc
-        // reads [10, 100] = 10.
+        // reads [10, 10, 100 x4] = 100; one row per arc reads [10, 100] = 55.
         let mk = |obj: &str, method: Option<&str>, n: u32| {
             let mut r = synthetic_core_od_row(obj);
             r.channel = "rust".to_string();
@@ -23561,8 +23577,8 @@ console.log('ok');
             "one fit per object arc: {html}"
         );
         assert!(
-            html.contains("median over 2 fit(s); 1 radar fit(s) shown in 1.3 A, not in these medians\">NEO</td><td class=\"od-d\">10</td>"),
-            "the per-arc median n_obs is 10, not the per-row 100: {html}"
+            html.contains("median over 2 fit(s); 1 radar fit(s) shown in 1.3 A, not in these medians\">NEO</td><td class=\"od-d\">55</td>"),
+            "the per-arc median n_obs is 55, not the per-row 100: {html}"
         );
     }
 
