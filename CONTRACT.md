@@ -177,7 +177,7 @@ IOD", "cannot start from observations without an initial orbit; started from an 
 "gravity-only"). Every tool's observations are cut to JPL's solution arc, once, for every tool, optical and radar: the first
 to last observation DAY of the object's SBDB record (`empyrean-validation trim-psv`, from the pinned snapshot; `src/jpl_arc.rs`),
 and never before the first day the registered Earth-orientation file serves (owner, 2026-12-22): that floor is read from the file,
-is the same for every tool, and is named once in the orbit-determination details.
+is the same for every tool, and is named in the orbit-determination details.
 Where the pinned file does not reach JPL's arc the tools fit a shorter arc than JPL's and the arc ledger
 (`results/od-arcs.json`, `covers_jpl_arc: false`) names the object (rule 5: never silent); the report reads the ledger and its orbit-determination details name each such object once, with the pinned and the JPL date ranges. Every fit is scored on every object. Two tools cannot start a fit from
 observations alone: GRSS has no IOD and OrbFit's `neofit2.x` never does blind IOD, and the engine returns no IOD state
@@ -261,13 +261,20 @@ row's disclosure. empyrean's headline leaves out the objects the run's merged ro
 for empyrean (read off the rows, never named in code), and the Details name them. A cell whose two
 values differ by under 5% of the larger is a tie; closer counts show closer, tie and farther. One
 σ_eq on every surface: the Cartesian combined score at JPL's epoch the orbit-determination card
-reads (`unify_sigma_eq`); a run with none shows no σ_eq and s12 says why, an object with none has none. It is
+reads (`unify_sigma_eq`); a run with none shows no σ_eq and s12 says why on hover, an object with none has none. It is
 the same 6-degree-of-freedom √(d²/6) under Σ_fit + Σ_JPL, so the χ(6)/√6 expectations and the
 99.73% bound (σ_eq ≤ 1.83) apply to it unchanged. σ_eq is withheld, with the run's radar counts as
 the reason, on objects whose JPL fit used radar. Each tool's gravity model is declared once
-(`GRAVITY_MODELS`, held to the registry by a test) and printed against JPL's in the s02 Details.
-Rule 5 holds for every fact the summary dropped: each is on a card row, in a Details section or in a
-cell's hover below Part 1.
+(`GRAVITY_MODELS`, held to the registry by a test) and printed in the tool's section at the end.
+Rule 5 holds for every fact the summary dropped: each is on a card row, in a Details table, in a
+cell's hover below Part 1 or in a runner's section.
+
+Page layout (owner, 2026-12-25; `src/report/runners.rs`): the report is plots and tables. How a number
+was made is in one section per runner at the end, empyrean first: the calls the runner times, the
+configuration the run recorded (a long value by its head, the whole of it on hover), the rows it did not
+run and its caveats, one short sentence each. Caveats a tool's contract states (terms it cannot hold, a
+start it cannot make, a gravity-only fit) are derived from the contract. A section the run holds nothing
+for is not drawn, and empyrean's caveats say what was not measured.
 
 ## Core runner refs whose `od_converged` is the acceptance verdict
 

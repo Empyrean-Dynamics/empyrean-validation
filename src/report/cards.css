@@ -53,7 +53,6 @@
   .vq-more { margin: 3px 6px 6px; padding: 7px 9px; border-radius: 4px; background: var(--ed-surface-raised); font-size: 12px; line-height: 1.5; color: var(--ed-text-secondary); font-weight: 400; }
   .vq-more b { font-weight: 500; color: var(--ed-text-primary); }
   .vq-more .mono { font-family: var(--ed-font-mono); font-size: 11.5px; color: var(--ed-text-primary); white-space: nowrap; }
-  .vq-more .pop { color: var(--ed-text-primary); }
   .vq-axis { margin-top: 1px; }
   summary .vq-axis { margin-top: 3px; }
   .vq-axis .ax { position: relative; height: 20px; margin: 0 6px; border-top: 1px solid var(--ed-text-muted); font-family: var(--ed-font-mono); font-size: 11px; color: var(--ed-text-secondary);
@@ -80,11 +79,6 @@
   .vq-fold > summary:hover { background: var(--vq-hover); }
   .vq-fold > summary:focus-visible { outline: 2px solid var(--ed-focus-ring); outline-offset: 1px; }
   .vq-fold .in { padding: 4px 6px 0; }
-  .vq-refused { font-family: var(--ed-font-body); font-size: 12px; color: var(--ed-text-secondary); margin: 0 0 10px; }
-  .vq-refobj { margin: 0 0 6px; }
-  .vq-refobj b { color: var(--ed-text-primary); font-weight: 600; }
-  .vq-msg { margin: 2px 0 2px 12px; padding: 0 0 0 8px; border-left: 2px solid var(--ed-border); font-family: var(--ed-font-mono); font-size: 11px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; }
-  .vq-samenum { margin: 0 0 2px 20px; font-size: 11px; color: var(--ed-text-muted); }
   .vq-fold .vq-null { margin: 0 0 6px; }
   .vq-fold .vq-axis + .vq-null { margin: 2px 0 8px; }
   .vq-fold .vq-key { margin-bottom: 4px; }
@@ -117,14 +111,24 @@
   .vr-correction ul { margin: 8px 0 0; padding-left: 18px; line-height: 1.5; }
   .vr-errata { margin: 0 0 8px; padding: 8px 12px; border: 1px solid var(--ed-border); border-radius: 8px; background: var(--ed-surface); font-family: var(--ed-font-body); font-size: 13px; color: var(--ed-text-secondary); }
   .vr-errata p { margin: 4px 0 0; line-height: 1.5; }
-  .vr-catalog { margin: 0; padding: 0; font-family: var(--ed-font-mono); font-size: 12px; color: var(--ed-text-muted); }
-  .vr-catalog[open] { flex-basis: 100%; }
-  .vr-catalog caption { caption-side: top; text-align: left; padding: 0 0 6px; font-family: var(--ed-font-body); font-size: 12px; color: var(--ed-text-secondary); }
+  .vr-catalog { margin: 14px 0 0; font-family: var(--ed-font-mono); font-size: 12px; color: var(--ed-text-muted); }
   .vr-catalog > summary { cursor: pointer; list-style: none; }
   .vr-catalog > summary::-webkit-details-marker { display: none; }
   .vr-catalog > summary:focus-visible { outline: 2px solid var(--ed-focus-ring); outline-offset: 2px; }
-  .vr-catalog table { margin-top: 8px; border-collapse: collapse; width: 100%; font-family: var(--ed-font-mono); font-size: 12px; }
-  .vr-catalog th, .vr-catalog td { text-align: left; padding: 3px 10px 3px 0; border-bottom: 1px solid var(--ed-border); }
+  #s13 { padding-top: 20px; padding-bottom: 20px; }
+  .section.runner { padding-top: 28px; padding-bottom: 28px; }
+  .run-ver { margin-left: 8px; font-family: var(--ed-font-mono); font-weight: 400; font-size: 12px; color: var(--ed-text-muted); }
+  .run-grid { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 0 40px; align-items: start; }
+  .run-grid .panel-title { margin-top: 6px; }
+  @media (max-width: 1100px) { .run-grid { grid-template-columns: minmax(0, 1fr); } }
+  .agrid.list.run-cfg, .agrid.list.run-na { width: 100%; font-size: 11px; }
+  .agrid.list.run-cfg td, .agrid.list.run-na td, .agrid.list.run-na th { text-align: left; }
+  .agrid.list.run-cfg td { white-space: normal; overflow-wrap: anywhere; }
+  .vr-catalog td:first-child, .vr-catalog th:first-child { text-align: left; }
+  .agrid.list.run-cfg td:first-child { width: 190px; color: var(--ed-text-muted); }
+  .run-cfg a { color: var(--ed-accent); }
+  code.cut, .run-na .cut { cursor: help; text-decoration: underline dotted var(--ed-text-muted); text-underline-offset: 3px; }
+  .run-caveats { margin: 0 0 14px; padding-left: 18px; font-size: 13px; line-height: 1.6; color: var(--ed-text-secondary); }
   /* Needed help to start: a tool that cannot start a fit from observations alone (GRSS, OrbFit) was
      started from an IOD-sized offset of JPL's orbit. Its marks use another tone AND hatching, with
      a text label and a legend, never the colour alone. */
@@ -138,8 +142,6 @@
   .vq-helptag { margin-left: 6px; font-size: 11px; }
   .vr-bar.help .fit { background-color: var(--vq-help-fill); outline: 1px solid var(--vq-help); outline-offset: -1px;
     background-image: repeating-linear-gradient(135deg, var(--vq-help) 0 2px, transparent 2px 5px); }
-  .vq-help-legend { display: flex; align-items: flex-start; gap: 8px; margin: 6px 0 0; font-size: 12px; line-height: 1.4; color: var(--ed-text-secondary); font-weight: 400; }
-  .vq-help-legend .sw { flex: none; width: 22px; height: 10px; margin-top: 3px; box-sizing: border-box; border: 1px solid var(--vq-help); border-radius: 2px; background-color: var(--vq-help-fill);
     background-image: repeating-linear-gradient(135deg, var(--vq-help) 0 2px, transparent 2px 5px); }
 
   /* Summary design: two right-aligned number columns on every row (the tool's median, then

@@ -884,7 +884,7 @@ pub const MIN_OBS_FOR_A_REPEATABLE_FIT: u32 = 3;
 /// A tool's recorded version, as the cite block states it: the version string a
 /// runner recorded, less the tool's own name where the runner prefixed it
 /// (`find_orb 1de55cc`) and less a trailing parenthetical (`4.5.7 (DE440+...)`),
-/// which the Configurations appendix keeps whole.
+/// which the tool's section keeps on hover.
 fn cite_version(spec: &crate::tool_registry::ToolSpec, recorded: &str) -> String {
     let mut v = recorded.trim();
     if let Some(i) = v.find(" (") {
@@ -1180,9 +1180,7 @@ fn uncertainty_card_html(card: &UncertaintyCard) -> String {
     );
     if card.n_objects == 0 {
         // No catalog-epoch comparison was computed: say so, never print 0% bars.
-        h.push_str(
-            "<p class=\"vq-null\">no catalog-epoch comparison with JPL was computed in this run</p></div><footer><a href=\"#",
-        );
+        h.push_str("<p class=\"vq-null\">not run</p></div><footer><a href=\"#");
         h.push_str(&esc(&card.anchor));
         h.push_str("\">Details</a></footer></article>");
         return h;
@@ -1233,7 +1231,7 @@ pub fn masthead_html(data: &SummaryData, dataset_href: &str) -> String {
         "<div class=\"masthead\"><div class=\"vr-wrap vr-mast\">\
 <h1>empyrean <span>validation report</span></h1>\
 <span class=\"vr-ver\">{} · {run}</span>\
-<nav><a href=\"#vr-cite\">Cite this run</a><a href=\"{}\" download>Dataset</a><a href=\"#s05c\">Configurations</a>\
+<nav><a href=\"#vr-cite\">Cite this run</a><a href=\"{}\" download>Dataset</a><a href=\"#appendix\">Runners</a>\
 <button id=\"theme-toggle\" class=\"vr-btn\" title=\"Toggle light or dark theme\" aria-label=\"Toggle light or dark theme\">Theme</button></nav>\
 </div></div>",
         esc(&data.run.empyrean_version),
@@ -1241,14 +1239,14 @@ pub fn masthead_html(data: &SummaryData, dataset_href: &str) -> String {
     )
 }
 
-/// What a correction changed, one line each, behind the correction's disclosure.
+/// What a correction changed, a phrase each, behind the correction's disclosure.
 const CORRECTION_CHANGES: [&str; 6] = [
-    "empyrean's accuracy and timing come from its no-uncertainty rows, which start from the same state as every other tool; they used to come from first-order rows seeded from JPL's own solution",
-    "each tool is compared with empyrean only on the cells (object by horizon; orbit determination, objects) both ran, and each row says how many objects the tool ran",
-    "kete's and jorbit's accuracy, measured in the run and left out of the published page, is shown",
-    "each tool's fitted orbit is carried to JPL's covariance epoch, under the tool's own non-gravitational model, and compared there with JPL's solution from SBDB's covariance block, in km and in JPL's own sigma; before, empyrean's fit was compared at one epoch with a covariance that belonged to another, and no other tool was compared",
-    "the report shows one adam-core, the Rust API",
-    "numbers carry three significant figures and a unit",
+    "one starting state and force model per object for every tool",
+    "every comparison on the objects and horizons both tools ran",
+    "kete's and jorbit's accuracy added",
+    "fitted orbits compared at JPL's covariance epoch",
+    "one adam-core, the Rust API",
+    "three significant figures, with units",
 ];
 
 /// The correction line of a corrected report, in the report's voice, with what
@@ -1270,20 +1268,14 @@ fn correction_html(date: &str, errata: Option<&str>) -> String {
         })
         .unwrap_or_default();
     format!(
-        "{errata_html}<details class=\"vr-correction\"><summary>Corrected {}: comparisons now use the same objects and starting state for every tool, and every fitted orbit is measured against JPL's solution at its own covariance epoch.<i class=\"pm\"></i></summary><ul>{items}</ul></details>",
+        "{errata_html}<details class=\"vr-correction\"><summary>Corrected {}<i class=\"pm\"></i></summary><ul>{items}</ul></details>",
         esc(date)
     )
 }
 
-/// The catalog fold's summary, on the scope line.
-const CATALOG_SUMMARY: &str = "every tool starts from JPL's catalog state";
-
-/// The sentence the fold's table carries: what the catalog epoch is.
-const CATALOG_CAPTION: &str =
-    "the epoch SBDB publishes the state and its covariance together; horizons are measured from it";
-
-/// The per-object catalog epoch and zero-propagation check, behind one disclosure.
-fn catalog_html(catalog: &[CatalogCheck]) -> String {
+/// The per-object catalog epoch and zero-propagation check, behind one disclosure in empyrean's
+/// section at the end of the report.
+pub fn catalog_html(catalog: &[CatalogCheck]) -> String {
     if catalog.is_empty() {
         return String::new();
     }
@@ -1300,14 +1292,14 @@ fn catalog_html(catalog: &[CatalogCheck]) -> String {
         })
         .collect();
     format!(
-        "<details class=\"vr-catalog\"><summary>{CATALOG_SUMMARY}<i class=\"pm\"></i></summary><table><caption>{CATALOG_CAPTION}</caption><thead><tr><th>object</th><th>catalog epoch (MJD TDB)</th><th>catalog state vs Horizons at the epoch</th><th>as time along the orbit</th></tr></thead><tbody>{rows}</tbody></table></details>"
+        "<details class=\"vr-catalog\"><summary>epoch per object<i class=\"pm\"></i></summary><table class=\"agrid list\" data-grid=\"list\"><thead><tr><th>object</th><th>epoch (MJD TDB)</th><th title=\"catalog state against Horizons at the epoch\">offset from Horizons</th><th title=\"the offset as time along the orbit\">as time</th></tr></thead><tbody>{rows}</tbody></table></details>"
     )
 }
 
-/// The exception kinds the summary names: empyrean's own gaps, which no card mark shows.
-const STRIP_KINDS: [ExceptionKind; 4] = [
+/// The exception kinds the summary names: empyrean's own gaps, which no card mark shows. A fit
+/// that ran although it was excused is no gap: `ci-check` and the summary's data name it.
+const STRIP_KINDS: [ExceptionKind; 3] = [
     ExceptionKind::FloorExcused,
-    ExceptionKind::FloorUnused,
     ExceptionKind::FloorWrongEngine,
     ExceptionKind::EmpyreanRefused,
 ];
@@ -1322,13 +1314,12 @@ pub fn layer_html(data: &SummaryData) -> String {
         h.push_str(&correction_html(date, run.errata.as_deref()));
     }
     h.push_str(&format!(
-        "<div class=\"vr-lede\"><h2>How empyrean compares</h2><span class=\"vr-scope\"><b>{}</b> objects · <b>{}</b> populations · <b>{}</b> horizons, {} to {}</span>{}</div>",
+        "<div class=\"vr-lede\"><h2>How empyrean compares</h2><span class=\"vr-scope\"><b>{}</b> objects · <b>{}</b> populations · <b>{}</b> horizons, {} to {}</span></div>",
         run.n_objects,
         run.n_populations,
         run.n_horizons,
         years_label(run.horizon_min_years),
-        years_label(run.horizon_max_years),
-        catalog_html(&run.catalog)
+        years_label(run.horizon_max_years)
     ));
     h.push_str(&super::cards::shared_key_html());
     let c = &data.cards;
@@ -1392,13 +1383,13 @@ pub fn cite_html(data: &SummaryData) -> String {
     h.push_str("<div class=\"vr-cite\" id=\"vr-cite\"><h3>Cite this run</h3>");
     match &data.cite.archive_url {
         Some(u) => h.push_str(&format!(
-            "<pre id=\"vr-cite-text\">{}</pre><p class=\"vr-q\" style=\"text-align:left;margin:0 0 10px\">Permanent link: <a href=\"{}\">{}</a></p>",
+            "<pre id=\"vr-cite-text\">{}</pre><p class=\"vr-q\" style=\"text-align:left;margin:0 0 10px\"><a href=\"{}\">{}</a></p>",
             esc(&data.cite.text),
             esc(u),
             esc(u)
         )),
         None => h.push_str(&format!(
-            "<pre id=\"vr-cite-text\">{}</pre><p class=\"vr-q\" style=\"text-align:left;margin:0 0 10px\">This is an unpublished render: it has no permanent archive link.</p>",
+            "<pre id=\"vr-cite-text\">{}</pre>",
             esc(&data.cite.text)
         )),
     }
@@ -1741,7 +1732,7 @@ mod tests {
     // ───────── every card number equals the panel statistic it summarises ─────
 
     /// The propagation and ephemeris cards' median, p90 and cell count equal the
-    /// "p90 X · median Y · N cells" line of the panel for the same pair, for every
+    /// "p90 X · median Y · N cells" statistic of the panel for the same pair, for every
     /// row on the card. A tool's panel is over the tool's own cells, which are the
     /// cells it shares with empyrean because empyrean ran every cell.
     #[test]
@@ -1755,20 +1746,17 @@ mod tests {
         ] {
             assert!(card.tools.len() >= 2, "{panel}: too few tools on the card");
             for t in std::iter::once(&card.empyrean).chain(&card.tools) {
-                let id = if t.slug == "empyrean" {
-                    format!("id=\"{panel}-summary\"")
-                } else {
-                    format!("id=\"{panel}-{}-jpl-summary\"", t.slug)
-                };
-                let line = between(&html, &id, "</div>");
-                let line = &line[line.find('>').unwrap() + 1..];
+                let group = &html[html.find(&format!("data-section=\"{panel}\"")).unwrap()..];
+                let open = format!("data-tool=\"{}\" data-ref=\"jpl\"", t.slug);
+                let panel_html = &group[group.find(&open).unwrap()..];
+                let line = between(panel_html, "<data class=\"stat\" value=\"", "\"");
                 let s = t.stat.as_ref().unwrap();
                 let want = format!(
                     "p90 {} · median {} · {} cells",
                     s.p90_text, s.median_text, t.cells
                 );
                 assert!(
-                    line.starts_with(&want),
+                    line == want,
                     "{panel} {}: the card says `{want}`, the panel says `{line}`",
                     t.slug
                 );
@@ -1806,7 +1794,13 @@ mod tests {
             let marker = format!("<div class=\"pair-panel\" data-tool=\"{}\"", t.slug);
             let panel = &group[group.find(&marker).unwrap_or_else(|| panic!("{marker}"))..];
             let head = between(panel, "<div class=\"grid-summary\"", "</div>");
-            let head = &head[head.find('>').unwrap() + 1..];
+            // The counts in words are the line's hover; the line itself is the short form.
+            let shown = &head[head.find('>').unwrap() + 1..];
+            assert!(
+                shown.starts_with(&format!("{}/{} fit", t.fit, t.total)),
+                "{shown}"
+            );
+            let head = between(head, "title=\"", "\"");
             // The headline may name the no-fit arcs in parentheses (a flag tally, an excused fit).
             let head = match (head.find(" ("), head.find(')')) {
                 (Some(a), Some(b)) if a < b => format!("{}{}", &head[..a], &head[b + 1..]),
@@ -1952,10 +1946,7 @@ mod tests {
     fn uncertainty_card_says_plainly_when_no_comparison_was_computed() {
         let (rows, _) = fixture();
         let html = uncertainty_card_html(&uncertainty_card(&rows, &[]));
-        assert!(
-            html.contains("no catalog-epoch comparison with JPL was computed"),
-            "{html}"
-        );
+        assert!(html.contains("<p class=\"vq-null\">not run</p>"), "{html}");
         assert!(!html.contains("within 1σ"), "{html}");
     }
 
@@ -1982,7 +1973,7 @@ mod tests {
             ),
             (exp.as_str(), obs.as_str())
         );
-        let (exp, obs) = cells("fraction ≤ 1σ");
+        let (exp, obs) = cells("within 1σ");
         assert_eq!(
             obs,
             format!(
@@ -1991,7 +1982,7 @@ mod tests {
             )
         );
         assert_eq!(exp, u.within_1.expected_text);
-        let (exp, obs) = cells("fraction within the 99.73% bound (σ_eq ≤ 1.83)");
+        let (exp, obs) = cells("within 99.73%");
         assert_eq!(
             obs,
             format!(
@@ -2381,7 +2372,10 @@ mod tests {
             d.cards.orbit_determination.chi2_only
         );
         let html = super::super::cards::od_details_html(&d.cards.orbit_determination, &[]);
-        assert!(html.contains("reduced chi-square only: "), "{html}");
+        assert!(
+            html.contains("title=\"reports a reduced chi-square, no RMS\""),
+            "{html}"
+        );
         assert!(
             !super::super::cards::od_card_html(&d.cards.orbit_determination)
                 .contains("chi-square only")
@@ -2540,7 +2534,7 @@ mod tests {
         for link in [
             "#vr-cite\">Cite this run",
             "validation.json\" download>Dataset",
-            "#s05c\">Configurations",
+            "#appendix\">Runners",
         ] {
             assert!(m.contains(link), "masthead lacks `{link}`");
         }
@@ -2684,8 +2678,8 @@ mod tests {
         let html = render(&rows, &cmps, None);
         let layer = between(&html, "<section class=\"vr-layer\"", "</section>");
         assert!(
-            layer.contains("JPL&#39;s own sigma") || layer.contains("JPL's own sigma"),
-            "the OD card says what its sigma is"
+            html.contains("<th title=\"median distance from JPL in JPL's own sigma\">"),
+            "the OD Details column says what its sigma is"
         );
         let d = summary_for(&rows, &cmps);
         // The Uncertainty card's is over the optical-only objects: the data says so, and the key
@@ -2703,7 +2697,7 @@ mod tests {
         );
         assert!(
             super::super::cards::od_details_html(&d.cards.orbit_determination, &[])
-                .contains("arcs fit · no fit · not attempted, of"),
+                .contains(">arcs fit</th><th>no fit</th><th>not attempted</th>"),
             "the arcs-fit rows say what they count"
         );
         assert!(
@@ -2728,11 +2722,17 @@ mod tests {
             let table = between(&html, &format!("data-lfl=\"{anchor}\""), "</table>");
             for t in std::iter::once(&card.empyrean).chain(&card.tools) {
                 let s = t.stat.as_ref().unwrap();
+                // A tool whose number measures something else says so on the number's hover.
+                let plain = format!(
+                    ">{}</td><td class=\"r1c\">{}</td>",
+                    s.median_text, s.p90_text
+                );
+                let hover = format!(
+                    ">{}</span></td><td class=\"r1c\">{}</td>",
+                    s.median_text, s.p90_text
+                );
                 assert!(
-                    table.contains(&format!(
-                        ">{}</td><td class=\"r1c\">{}</td>",
-                        s.median_text, s.p90_text
-                    )),
+                    table.contains(&plain) || table.contains(&hover),
                     "{anchor} {}: the Details table lacks the card's `{} · {}`",
                     t.slug,
                     s.median_text,
@@ -2849,8 +2849,8 @@ mod tests {
         );
     }
 
-    /// The Uncertainty card and the covariance-realism table state the independence assumption
-    /// of sigma_eq and its direction, and the 3 sigma row is the chi-square bound with the model's
+    /// empyrean's caveats state the independence assumption of sigma_eq and its direction, and the
+    /// 3 sigma row is the chi-square bound with the model's
     /// expected median beside it, not sigma_eq <= 3. Mutation: restore `<= 3.0` in
     /// `cov_stats` and the fixture's 1.9 sigma_eq counts inside; drop the note and both fail.
     #[test]
@@ -2858,10 +2858,12 @@ mod tests {
         let (rows, cmps) = fixture();
         let html = render(&rows, &cmps, None);
         assert!(
-            html.matches("correlated fits make σ_eq read low (the check is over-conservative)")
-                .count()
-                >= 1,
-            "the note is on the covariance table (the card carries none)"
+            html.matches(
+                "σ_eq treats the two fits as independent; they share observations, so it reads low."
+            )
+            .count()
+                == 1,
+            "the note is in empyrean's caveats, once"
         );
         let d = summary_of_plain(&html);
         let u = &d.cards.uncertainty;
@@ -2869,8 +2871,8 @@ mod tests {
         assert_eq!(u.median.expected_text, "0.944");
         assert_eq!(u.within_1.expected_text, "57.7%");
         // The card says "within 99.73%"; the bound and the expectation are stated in s12.
-        assert!(html.contains("fraction within the 99.73% bound (σ_eq ≤ 1.83)"));
-        assert!(html.contains("expected · χ(6)/√6"));
+        assert!(html.contains("that is σ_eq at or below 1.83;"));
+        assert!(html.contains("<th title=\"the χ(6)/√6 model\">"));
         assert!(!html.contains(">within 3σ<") && !html.contains("fraction ≤ 3σ"));
     }
 
@@ -2943,17 +2945,19 @@ mod tests {
         assert_eq!(acc.empyrean.within_bound, Some((1, 3)));
         assert_eq!(fo.within_bound, Some((0, 3)));
         let face = super::super::cards::od_card_html(&d.cards.orbit_determination);
-        // The face prints no count; each row's disclosure carries it.
+        // The card prints no count, open or closed; the Details table has it as a column, the
+        // differing object set on its hover.
         assert!(
             !face.contains("vq-w3") && !face.contains("within JPL 99.73%"),
             "{face}"
         );
-        for want in ["1 of 3 (3 fits)", "0 of 3 (3 fits; 2 shared with empyrean)"] {
-            assert!(
-                face.contains(&format!("within JPL&#39;s 99.73% bound: {want}"))
-                    || face.contains(&format!("within JPL's 99.73% bound: {want}")),
-                "{want}: {face}"
-            );
+        assert!(!face.contains("99.73%"), "{face}");
+        let details = super::super::cards::od_details_html(&d.cards.orbit_determination, &[]);
+        for want in [
+            "<span title=\"3 fits\">1/3</span>",
+            "<span title=\"3 fits; 2 shared with empyrean\">0/3</span>",
+        ] {
+            assert!(details.contains(want), "{want}: {details}");
         }
     }
 
@@ -2986,27 +2990,29 @@ mod tests {
         let d = summary_for(&rows, &cmps);
         assert_eq!(d.run.catalog, checks);
         let html = layer_html(&d);
-        // The scope line states the run's size, not its epochs (the Part 1 band carries the
-        // epoch); the catalog fold is its last child, seven words, and carries the table.
-        assert!(!html.contains("catalog epochs MJD"), "{html}");
-        let lede = between(
-            &html,
-            "<div class=\"vr-lede\">",
-            "<div class=\"vr-sharedkey\"",
-        );
+        // The scope line states the run's size only; the epoch table is in empyrean's section at
+        // the end of the report, one row per object.
         assert!(
-            lede.contains(
-                "<details class=\"vr-catalog\"><summary>every tool starts from JPL's catalog state"
-            ),
-            "{lede}"
+            !html.contains("catalog epochs MJD") && !html.contains("vr-catalog"),
+            "{html}"
         );
-        assert!(lede.contains("<caption>the epoch SBDB publishes the state and its covariance together; horizons are measured from it</caption>"));
-        assert!(lede.find("vr-scope").unwrap() < lede.find("vr-catalog").unwrap());
+        let fold = catalog_html(&checks);
+        assert!(
+            fold.starts_with("<details class=\"vr-catalog\"><summary>epoch per object"),
+            "{fold}"
+        );
+        assert_eq!(fold.matches("<tr><td>").count(), checks.len());
+        let page = render(&rows, &cmps, None);
+        let section = between(&page, "id=\"run-empyrean\"", "id=\"run-");
+        assert!(
+            section.contains(&fold),
+            "the epoch table is in empyrean's section"
+        );
         // Rows without a catalog state carry no fold.
         let (rows, cmps) = fixture();
         let d = summary_for(&rows, &cmps);
         assert!(d.run.catalog.is_empty());
-        assert!(!layer_html(&d).contains("vr-catalog"));
+        assert!(catalog_html(&d.run.catalog).is_empty());
     }
 
     /// The type scale: no text under 11 px in the new layer, three families, a
@@ -3195,10 +3201,146 @@ mod tests {
         let none = unify_sigma_eq(&bare, &cmps);
         assert!(none.iter().all(|c| c.sigma_equiv_combined.is_nan()));
         let s12 = build_covariance_realism_html(&bare, &none);
-        assert!(s12.contains("σ_eq withheld · this run carries no Cartesian fit_vs_jpl score"));
+        assert!(
+            s12.contains("title=\"this run carries no Cartesian fit_vs_jpl score")
+                && s12.contains(">σ_eq withheld</div>")
+        );
         let with = build_covariance_realism_html(&rows, &u);
         assert!(!with.contains("this run carries no Cartesian fit_vs_jpl score"));
         let _ = u;
+    }
+
+    /// Every text block of the page: the text between block-level tags, outside scripts, styles and
+    /// plots. `opened` reads the folds' bodies too; without it a closed fold is its summary line.
+    fn text_blocks(html: &str, opened: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        let (mut cur, mut rest) = (String::new(), &html[html.find("<body").unwrap_or(0)..]);
+        // Open folds, innermost last: true while inside that fold's summary.
+        let mut folds: Vec<bool> = Vec::new();
+        while let Some(lt) = rest.find('<') {
+            if folds.iter().all(|in_summary| *in_summary) {
+                cur.push_str(&rest[..lt]);
+            }
+            rest = &rest[lt..];
+            let end = if rest.starts_with("<!--") {
+                rest.find("-->").map_or(rest.len(), |i| i + 3)
+            } else {
+                rest.find('>').map_or(rest.len(), |i| i + 1)
+            };
+            let tag = &rest[1..end];
+            let closing = tag.starts_with('/');
+            let name: String = tag
+                .trim_start_matches('/')
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .collect();
+            rest = &rest[end..];
+            match (name.as_str(), closing) {
+                ("script" | "style" | "svg", false) => {
+                    let close = format!("</{name}>");
+                    rest = rest.find(&close).map_or("", |i| &rest[i + close.len()..]);
+                }
+                ("details", false) => folds.push(opened || tag.contains(" open")),
+                ("details", true) => {
+                    folds.pop();
+                }
+                ("summary", _) => {
+                    if let Some(f) = folds.last_mut() {
+                        *f = opened || !closing;
+                    }
+                }
+                _ => {}
+            }
+            if !matches!(
+                name.as_str(),
+                "span" | "b" | "i" | "code" | "small" | "em" | "strong" | "sub" | "sup"
+            ) {
+                // An entity is one character on the page.
+                let mut text = String::new();
+                for (i, part) in cur.split('&').enumerate() {
+                    match part.split_once(';') {
+                        Some((e, tail)) if i > 0 && e.len() <= 7 && !e.contains(' ') => {
+                            text.push('.');
+                            text.push_str(tail);
+                        }
+                        _ => text.push_str(part),
+                    }
+                }
+                let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !text.is_empty() {
+                    out.push(text);
+                }
+                cur.clear();
+            }
+        }
+        out
+    }
+
+    /// Owner, 2026-12-25: the report is plots and tables, and one section per runner at the end.
+    /// So outside those sections no text block, a fold's body included, is longer than a label
+    /// (`MAX_BLOCK` characters) or a sentence, there is no Method note, and the references and the
+    /// citation are the only prose. In a runner's section a caveat is one short sentence. Mutation:
+    /// print the refused rows' messages, a tool's orbit-determination notes, or a line under a
+    /// table, and this fails with the text it found.
+    #[test]
+    fn the_report_is_plots_and_tables_with_the_words_in_the_runner_sections() {
+        const MAX_BLOCK: usize = 100;
+        // The reader sees what it must: a long cell is found, and a closed fold's body only when
+        // it is asked to open the folds.
+        let long = "word ".repeat(60);
+        let probe = format!(
+            "<body><td>{long}</td><details><summary>Method</summary><div>{long}</div></details><p>end</p>"
+        );
+        assert_eq!(text_blocks(&probe, false).len(), 3);
+        assert_eq!(text_blocks(&probe, true).len(), 4);
+
+        let (rows, cmps) = fixture();
+        let html = render(&rows, &cmps, None);
+        let refused: Vec<crate::schema::RefusedRow> = ["Apophis", "Eros"]
+            .iter()
+            .map(|o| crate::schema::RefusedRow {
+                object: o.to_string(),
+                test_type: "ephemeris".to_string(),
+                propagation_uncertainty: "none".to_string(),
+                dt_days: 0.0,
+                observer: None,
+                force_model: "standard".to_string(),
+                reason: format!("empyrean FAIL ({long})"),
+            })
+            .collect();
+        let refusals = format!(
+            "<body>{}<p>",
+            super::super::cards::refused_messages_html(&refused)
+        );
+        let runners = html
+            .find("<div class=\"part-head\" id=\"appendix\">")
+            .unwrap();
+        let after = html.find("<div class=\"section\" id=\"s13\"").unwrap();
+        assert!(runners < after);
+        let body = text_blocks(&format!("{}<p>", &html[..runners]), true);
+        assert!(body.len() > 200, "the page was read: {} blocks", body.len());
+        for text in body.into_iter().chain(text_blocks(&refusals, true)) {
+            let n = text.chars().count();
+            assert!(n <= MAX_BLOCK, "{n} characters: {text}");
+            assert!(text != "Method", "a Method note is back");
+            // Words closed by a full stop are a sentence, not a label (`orbit det.` is one).
+            assert!(
+                !(text.ends_with('.') && text.split(' ').count() > 3),
+                "a sentence in the body: {text}"
+            );
+        }
+        let section = text_blocks(&format!("<body>{}<p>", &html[runners..after]), true);
+        for text in section {
+            let n = text.chars().count();
+            assert!(n <= 110, "{n} characters in a runner section: {text}");
+        }
+        for name in ["empyrean", "ASSIST", "find_orb", "GRSS"] {
+            assert!(
+                html[runners..after].contains(&format!("<div class=\"section-title\">{name} ")),
+                "{name} has a section"
+            );
+        }
+        assert!(html[runners..after].contains("<div class=\"panel-title\">Caveats</div>"));
     }
 
     /// Every fact a removed pill carried is findable below Part 1, and the pills are gone.
@@ -3221,22 +3363,23 @@ mod tests {
         );
         // layup's flag tally on its headline.
         assert!(
-            html.contains("no fit (1 FLAG_BUILDUP_FAILED, 1 FLAG_NO_ROOT_CONVERGED)"),
+            html.contains("; no fit: 1 FLAG_BUILDUP_FAILED, 1 FLAG_NO_ROOT_CONVERGED; "),
             "layup tally"
         );
-        // The declined radar rows, beside the parity count's place in s10.
+        // The declined radar rows, in empyrean's caveats.
+        assert!(html.contains("<li>The core reference declined 2 radar rows.</li>"));
+        // find_orb is a row of dashes with its reason, in both Details.
         assert!(
-            html.contains("<div class=\"grid-summary\">2 core radar reference rows declined</div>")
+            html.matches(
+                ">find_orb</td><td class=\"r1c\"><span title=\"propagates its own orbit fit"
+            )
+            .count()
+                >= 2
         );
-        // find_orb is not on the cards, in both Details.
-        assert!(html.matches("not on the card · find_orb").count() >= 2);
-        // Radar-informed σ_eq is withheld with the run's reason, in the OD coverage lines.
-        assert!(
-            html.contains("σ_eq withheld · JPL&#39;s fit used radar")
-                || html.contains("σ_eq withheld · JPL's fit used radar")
-        );
-        // The gravity models, once.
-        assert_eq!(html.matches("data-lfl=\"gravity\"").count(), 1);
+        // Radar-informed σ_eq is withheld with the run's reason, on the panel headline's hover.
+        assert!(html.contains("σ_eq withheld, JPL used radar: Apophis ("));
+        // The gravity model of every tool is in its section.
+        assert!(html.contains("<td>gravity model</td><td>DE440 + BC-405 (300)</td>"));
     }
 
     /// A two-observation no-fit cell says its fits vary run to run. Mutation: drop the

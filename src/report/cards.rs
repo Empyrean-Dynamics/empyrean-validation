@@ -153,6 +153,14 @@ pub fn stats(vals: &[f64], unit: Unit) -> Option<Stat> {
     })
 }
 
+/// A median as a Details cell: the p90 and the fits behind it on hover.
+fn median_fact(st: &Stat, fits: &str) -> Fact {
+    Fact {
+        text: st.median_text.clone(),
+        hover: format!("p90 {}, {fits}", st.p90_text),
+    }
+}
+
 /// Objects of one population a tool did not run.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct NotRun {
@@ -195,15 +203,43 @@ pub struct LflRow {
     /// 2.17 for k = 3; never sigma_eq at most 3), (within, of), shown on the card face beside
     /// the row's km numbers.
     pub within_bound: Option<(usize, usize)>,
-    /// Further lines for the disclosure (the combined metric, what a score could
-    /// not use).
+    /// The row's facts in words (the combined metric, what a score could not use). The run
+    /// summary (`summary.json`) carries them; the page never prints them.
     pub lines: Vec<String>,
+    /// Orbit determination: the row's facts, one per column of the Details table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od: Option<OdFacts>,
     /// Orbit determination: the tool cannot start a fit from observations alone and was started
     /// from an IOD-sized offset of JPL's orbit ([`crate::od_start`]). Its marks are drawn in
     /// another tone with hatching, labelled "needed help to start", and the card carries the
     /// legend.
     #[serde(default)]
     pub needed_help: bool,
+}
+
+/// A value the page prints, and what its hover says.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct Fact {
+    pub text: String,
+    pub hover: String,
+}
+
+/// What the orbit-determination Details print of one row, a column each.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct OdFacts {
+    /// Where the fits start; the hover gives the reason and the range of the offsets.
+    pub start: Option<Fact>,
+    /// The non-gravitational model; the hover gives the treatments the fits were carried under.
+    pub model: Option<Fact>,
+    /// Median distance from JPL in JPL's own sigma.
+    pub sigma_jpl: Option<Fact>,
+    /// Fits within JPL's 99.73% bound.
+    pub within: Option<Fact>,
+    /// Median distance under the tool's covariance and JPL's together.
+    pub combined: Option<Fact>,
+    /// Median offset on the objects JPL fits with gravity alone, and on those with more terms.
+    pub gravity_only: Option<Fact>,
+    pub nongrav: Option<Fact>,
 }
 
 /// A shared log axis.
@@ -330,34 +366,100 @@ pub fn refused_message_groups(rows: &[RefusedRow]) -> Vec<(String, Vec<(String, 
 /// The anchor of the one Details block that holds the engine's messages.
 pub const REFUSED_ANCHOR: &str = "refused-messages";
 
-/// The Details block of the engine's refusals: each object's distinct messages, verbatim in a
-/// monospace quote, those that differ only in their numbers grouped under one example. Empty when
-/// the engine refused nothing.
+/// The Details line of the engine's refusals: each object with its row count, the engine's distinct
+/// messages verbatim on hover, those that differ only in their numbers under one example. Empty
+/// when the engine refused nothing.
 pub fn refused_messages_html(rows: &[RefusedRow]) -> String {
     if rows.is_empty() {
         return String::new();
     }
-    let mut h = format!(
-        "<div class=\"grid-summary\" id=\"{REFUSED_ANCHOR}\">empyrean refused {} rows: the engine's messages, by object</div><div class=\"vq-refused\">",
-        rows.len()
-    );
-    for (object, groups) in refused_message_groups(rows) {
-        h.push_str(&format!("<div class=\"vq-refobj\"><b>{}</b>", esc(&object)));
-        for (msg, more) in groups {
-            h.push_str(&format!(
-                "<blockquote class=\"vq-msg\">{}</blockquote>",
-                esc(&msg)
-            ));
-            if more > 0 {
-                h.push_str(&format!(
-                    "<p class=\"vq-samenum\">and {more} more that differ only in their numbers</p>"
-                ));
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for r in rows {
+        *counts.entry(r.object.as_str()).or_default() += 1;
+    }
+    let items: Vec<String> = refused_message_groups(rows)
+        .into_iter()
+        .map(|(object, groups)| {
+            let said: Vec<String> = groups
+                .into_iter()
+                .map(|(msg, more)| match more {
+                    0 => msg,
+                    n => format!("{msg} (and {n} more that differ only in their numbers)"),
+                })
+                .collect();
+            let n = counts.get(object.as_str()).copied().unwrap_or(0);
+            format!(
+                "<tr class=\"gsub\"><td class=\"gtool\">{}</td><td class=\"r1c\">{}</td></tr>",
+                esc(&object),
+                hover_html(&n.to_string(), &said.join("\n"))
+            )
+        })
+        .collect();
+    format!(
+        "<div class=\"grid-scroll\" id=\"{REFUSED_ANCHOR}\"><table class=\"agrid r1grid lfl\" data-lfl=\"refused\"><thead><tr><th class=\"gobj\">object</th><th>rows refused</th></tr></thead><tbody>{}</tbody></table></div>",
+        items.join("")
+    )
+}
+
+/// Text whose reason is on hover: the one way the page carries a reason beside a name.
+fn hover_html(text: &str, hover: &str) -> String {
+    if hover.is_empty() {
+        return esc(text);
+    }
+    format!("<span title=\"{}\">{}</span>", esc(hover), esc(text))
+}
+
+/// The hover of a coverage count: each object the row did not run, with its reason.
+fn not_run_hover(r: &LflRow) -> String {
+    let groups = if r.not_run_why.is_empty() {
+        &r.not_run
+    } else {
+        &r.not_run_why
+    };
+    let lines: Vec<String> = groups
+        .iter()
+        .map(|g| format!("{}: {}", g.objects.join(", "), g.population))
+        .collect();
+    lines.join("\n")
+}
+
+/// The names a disclosure prints before it folds the rest into a count.
+const NAMES_SHOWN: usize = 6;
+
+/// The objects a row did not run, each once, its reasons on hover; past [`NAMES_SHOWN`] the rest
+/// are a count with the names on its hover. Empty when it ran them all.
+fn not_run_html(r: &LflRow) -> String {
+    let groups = if r.not_run_why.is_empty() {
+        &r.not_run
+    } else {
+        &r.not_run_why
+    };
+    let mut objects: Vec<(&str, Vec<&str>)> = Vec::new();
+    for g in groups {
+        for o in &g.objects {
+            match objects.iter_mut().find(|(name, _)| name == o) {
+                Some((_, why)) => why.push(&g.population),
+                None => objects.push((o, vec![&g.population])),
             }
         }
-        h.push_str("</div>");
     }
-    h.push_str("</div>");
-    h
+    let shown = if objects.len() > NAMES_SHOWN + 1 {
+        NAMES_SHOWN
+    } else {
+        objects.len()
+    };
+    let mut parts: Vec<String> = objects[..shown]
+        .iter()
+        .map(|(o, why)| hover_html(o, &why.join("; ")))
+        .collect();
+    if shown < objects.len() {
+        let rest: Vec<&str> = objects[shown..].iter().map(|(o, _)| *o).collect();
+        parts.push(hover_html(
+            &format!("{} more", rest.len()),
+            &rest.join(", "),
+        ));
+    }
+    parts.join(", ")
 }
 
 /// Tools that propagate their own orbit fit instead of JPL's catalog state. find_orb's
@@ -697,6 +799,9 @@ struct CardSpec<'a> {
     empyrean_excluded: BTreeMap<String, BTreeSet<String>>,
 }
 
+/// The reason on an object a tool has no number for and gave none for.
+const NO_NUMBER: &str = "no number in this run";
+
 /// Build one card from empyrean's cells and each tool's cells.
 fn build_card(
     spec: CardSpec<'_>,
@@ -735,6 +840,7 @@ fn build_card(
         note: None,
         within_bound: None,
         lines: Vec::new(),
+        od: None,
         needed_help: false,
     };
     let mut rows = Vec::new();
@@ -762,6 +868,25 @@ fn build_card(
         let tv: Vec<f64> = pairs.iter().map(|(_, t, _)| *t).collect();
         let ev: Vec<f64> = pairs.iter().map(|(_, _, e)| *e).collect();
         let not_run: BTreeSet<String> = emp_objects.difference(&objs).cloned().collect();
+        // Every object behind the coverage count's gap, by reason: an object with a cell ran,
+        // whatever other rows of it the tool was named unsupported on; one with neither a cell nor
+        // a reason is named too, so the names always add up to the count.
+        let mut why: BTreeMap<String, BTreeSet<String>> = t
+            .excluded
+            .into_iter()
+            .chain(
+                spec.empyrean_excluded
+                    .iter()
+                    .map(|(w, objects)| (format!("not run by empyrean: {w}"), objects.clone())),
+            )
+            .map(|(w, objects)| (w, objects.difference(&objs).cloned().collect()))
+            .collect();
+        let named: BTreeSet<String> = why.values().flatten().cloned().collect();
+        why.insert(
+            NO_NUMBER.to_string(),
+            not_run.difference(&named).cloned().collect(),
+        );
+        why.retain(|_, objects| !objects.is_empty());
         rows.push(LflRow {
             slug: t.slug.to_string(),
             label: t.label,
@@ -780,8 +905,7 @@ fn build_card(
             not_run: group_not_run(&not_run, pops),
             // The objects the tool was named unsupported on, by the reason: the disclosure lists
             // these instead of the populations.
-            not_run_why: t
-                .excluded
+            not_run_why: why
                 .into_iter()
                 .map(|(why, objects)| NotRun {
                     population: why,
@@ -791,6 +915,7 @@ fn build_card(
             note: t.note.map(str::to_string),
             within_bound: None,
             lines: Vec::new(),
+            od: None,
             needed_help: false,
         });
     }
@@ -1489,7 +1614,25 @@ pub(super) fn od_card(
         } else {
             row.slug.as_str()
         };
+        let mut facts = OdFacts::default();
         if let Some(setup) = crate::adapter::adapter(id).and_then(|a| a.contract.od_setup) {
+            let model = setup.model_label();
+            let (word, why) = model.split_once(" (").unwrap_or((&model, ""));
+            facts.model = Some(Fact {
+                text: word.to_string(),
+                hover: why.trim_end_matches(')').to_string(),
+            });
+            facts.start = Some(if setup.needed_help_to_start() {
+                Fact {
+                    text: "JPL + offset".to_string(),
+                    hover: setup.start_label().to_string(),
+                }
+            } else {
+                Fact {
+                    text: setup.start_label().to_string(),
+                    hover: String::new(),
+                }
+            });
             row.lines.push(format!(
                 "start: {}; model: {}",
                 setup.start_label(),
@@ -1507,6 +1650,14 @@ pub(super) fn od_card(
         }
         if !counts.is_empty() {
             let parts: Vec<String> = counts.iter().map(|(t, n)| format!("{t} ({n})")).collect();
+            if let Some(m) = facts.model.as_mut() {
+                let carried = format!("fits carried as: {}", parts.join(", "));
+                m.hover = if m.hover.is_empty() {
+                    carried
+                } else {
+                    format!("{}; {carried}", m.hover)
+                };
+            }
             let scored: BTreeSet<String> = plain
                 .iter()
                 .filter(|(_, r)| {
@@ -1533,6 +1684,7 @@ pub(super) fn od_card(
         let sig_objs: BTreeSet<String> = sig_cells.keys().map(|k| k.0.clone()).collect();
         let sig: Vec<f64> = sig_cells.values().copied().collect();
         if let (Some(st), Some(k)) = (stats(&sig, Unit::Sigma), k) {
+            facts.sigma_jpl = Some(median_fact(&st, &fits_of_set(&sig_objs)));
             row.lines.push(format!(
                 "in JPL's own sigma (k = {k}): median {} \u{b7} p90 {} over {}",
                 st.median_text,
@@ -1561,6 +1713,10 @@ pub(super) fn od_card(
                 }
             }
             row.within_bound = Some((within, sig.len()));
+            facts.within = Some(Fact {
+                text: format!("{within}/{}", sig.len()),
+                hover: fits_of_set(&sig_objs),
+            });
             let model = ks
                 .iter()
                 .map(|k| {
@@ -1583,6 +1739,7 @@ pub(super) fn od_card(
         let comb_objs: BTreeSet<String> = comb_cells.keys().map(|k| k.0.clone()).collect();
         let comb: Vec<f64> = comb_cells.values().copied().collect();
         if let Some(st) = stats(&comb, Unit::Sigma) {
+            facts.combined = Some(median_fact(&st, &fits_of_set(&comb_objs)));
             row.lines.push(format!(
                 "combined metric (the tool's covariance and JPL's): median {} \u{b7} p90 {} over {}",
                 st.median_text,
@@ -1603,6 +1760,12 @@ pub(super) fn od_card(
             let objs: BTreeSet<String> = part.iter().map(|(k, _)| k.0.clone()).collect();
             let v: Vec<f64> = part.iter().map(|(_, v)| **v).collect();
             if let Some(st) = stats(&v, Unit::Km) {
+                let fact = Some(median_fact(&st, &fits_of_set(&objs)));
+                if with_ng {
+                    facts.nongrav = fact;
+                } else {
+                    facts.gravity_only = fact;
+                }
                 row.lines.push(format!(
                     "{name}: median {} \u{b7} p90 {} over {}",
                     st.median_text,
@@ -1651,6 +1814,14 @@ pub(super) fn od_card(
                     ))
                 })
                 .collect();
+            if let Some(s) = facts.start.as_mut()
+                && !items.is_empty()
+            {
+                s.hover = format!(
+                    "{}; the seed and offset of each fit are in the dataset",
+                    s.hover
+                );
+            }
             if !items.is_empty() {
                 row.lines.push(format!(
                     "start of each fit ({}): {}",
@@ -1676,6 +1847,7 @@ pub(super) fn od_card(
                 })
                 .collect();
         }
+        row.od = Some(facts);
     }
     OdCard {
         anchor: "s08b".into(),
@@ -1821,72 +1993,34 @@ pub fn shared_key_html() -> String {
     )
 }
 
-/// The disclosure of a tool's row.
-fn tool_more(card: &LflCard, r: &LflRow) -> String {
+/// The disclosure of a row: the p90 behind the tick, the cells empyrean is closer on, and the
+/// names of the objects not run. Numbers and names only (owner, 2026-12-24): a reason is on the
+/// name's hover.
+fn row_more(r: &LflRow, me: bool) -> String {
     let mut h = String::new();
-    // The row prints the two medians; the p90 behind each lives here.
-    if let (Some(t), Some(e)) = (&r.stat, &r.emp_same) {
+    if let (Some(s), Some(e)) = (&r.stat, &r.emp_same) {
         h.push_str(&format!(
-            "<div><b>{}</b> <span class=\"mono\">{} · {}</span>; <b>empyrean, same {} objects</b> <span class=\"mono\">{} · {}</span></div>",
-            esc(&r.label),
-            esc(&t.median_text),
-            esc(&t.p90_text),
-            r.objects,
-            esc(&e.median_text),
-            esc(&e.p90_text)
+            "<div>p90 <span class=\"mono\">{}</span>",
+            esc(&s.p90_text)
         ));
+        if !me {
+            h.push_str(&format!(
+                ", empyrean <span class=\"mono\">{}</span>",
+                esc(&e.p90_text)
+            ));
+        }
+        h.push_str("</div>");
     }
-    if let (Some(c), Some(t), Some(f)) = (r.closer_cells, r.tie_cells, r.farther_cells) {
+    if let (false, Some(c), Some(t), Some(f)) = (me, r.closer_cells, r.tie_cells, r.farther_cells) {
         h.push_str(&format!(
-            "<div>empyrean closer to JPL on <b>{c}</b>, tie on <b>{t}</b>, farther on <b>{f}</b> of <b>{}</b> shared cells (a tie: under {:.0}% apart)</div>",
+            "<div title=\"of {} shared cells; a tie is under {:.0}% apart\">empyrean closer <b>{c}</b> · tie <b>{t}</b> · farther <b>{f}</b></div>",
             r.cells,
             TIE_FRACTION * 100.0
         ));
-    } else {
-        h.push_str(&format!(
-            "<div><b>{}</b> shared {}</div>",
-            r.cells,
-            esc(&card.cell_label)
-        ));
     }
-    let n_not: usize = r.not_run.iter().map(|g| g.objects.len()).sum();
-    if !r.not_run_why.is_empty() {
-        for g in &r.not_run_why {
-            h.push_str(&format!(
-                "<div><b>not run ({})</b> {}: {}</div>",
-                g.objects.len(),
-                esc(&g.population),
-                esc(&g.objects.join(", "))
-            ));
-        }
-    } else if n_not > 0 {
-        let groups: Vec<String> = r
-            .not_run
-            .iter()
-            .map(|g| {
-                format!(
-                    "<span class=\"pop\">{}</span> {}",
-                    esc(&g.population),
-                    esc(&g.objects.join(", "))
-                )
-            })
-            .collect();
-        h.push_str(&format!(
-            "<div><b>not run ({n_not})</b> {}</div>",
-            groups.join(" · ")
-        ));
-    }
-    if r.needed_help {
-        h.push_str(&format!(
-            "<div><b>{NEEDED_HELP_LABEL}</b>: {}</div>",
-            esc(crate::od_start::START_LABEL)
-        ));
-    }
-    for l in &r.lines {
-        h.push_str(&format!("<div>{}</div>", esc(l)));
-    }
-    if let Some(n) = &r.note {
-        h.push_str(&format!("<div>{}</div>", esc(n)));
+    let not_run = not_run_html(r);
+    if !not_run.is_empty() {
+        h.push_str(&format!("<div>not run: {not_run}</div>"));
     }
     h
 }
@@ -1898,33 +2032,7 @@ fn row_html(card: &LflCard, r: &LflRow, me: bool, solo_axis: Option<String>) -> 
     let (Some(stat), Some(emp)) = (&r.stat, &r.emp_same) else {
         return String::new();
     };
-    let more = if me {
-        let mut m = format!(
-            "<div><b>empyrean, all {} objects</b> <span class=\"mono\">{} · {}</span></div><div><b>{}</b> {}</div>",
-            r.objects,
-            esc(&stat.median_text),
-            esc(&stat.p90_text),
-            r.cells,
-            esc(&card.cell_label)
-        );
-        for n in &card.empyrean_notes {
-            m.push_str(&format!("<div>{}</div>", esc(n)));
-        }
-        for g in &r.not_run_why {
-            m.push_str(&format!(
-                "<div><b>not run ({})</b> {}: {}</div>",
-                g.objects.len(),
-                esc(&g.population),
-                esc(&g.objects.join(", "))
-            ));
-        }
-        for l in &r.lines {
-            m.push_str(&format!("<div>{}</div>", esc(l)));
-        }
-        m
-    } else {
-        tool_more(card, r)
-    };
+    let more = row_more(r, me);
     let (title, label) = if me {
         (
             format!(
@@ -2007,14 +2115,6 @@ fn mark_needed_help(card: &mut LflCard) {
 /// The text label beside a marked row: never the colour alone.
 pub(crate) const NEEDED_HELP_LABEL: &str = "needed help to start";
 
-/// The legend of the marked bars, in the section that defines them (the cards print none).
-pub(crate) fn help_legend_html() -> String {
-    format!(
-        "<p class=\"vq-help-legend\"><span class=\"sw\" aria-hidden=\"true\"></span><span>{}</span></p>",
-        esc(crate::od_start::LEGEND)
-    )
-}
-
 /// One like-for-like card: its title, its rows and axis, and the Details link. Nothing else.
 pub fn lfl_card_html(card: &LflCard) -> String {
     let dec = card
@@ -2077,13 +2177,26 @@ pub fn od_card_html(c: &OdCard) -> String {
     h
 }
 
-/// The Details table of a card: every number the card prints, as text, in the
-/// section the card links to.
-pub fn details_table_html(card: &LflCard) -> String {
+/// The word a Details table heads its value columns with.
+fn quantity_word(unit: Unit) -> &'static str {
+    match unit {
+        Unit::Km => "offset",
+        Unit::Mas => "sky offset",
+        Unit::Arcsec => "RMS",
+        _ => "time",
+    }
+}
+
+/// The Details table of a card: every number the card prints, as text, in the section the card
+/// links to. A table and nothing else (owner, 2026-12-25): a tool the card leaves out is a row of
+/// dashes with its reason on hover, the objects a row did not run are on its count's hover, and
+/// `cells_hover` (rows JPL has no reference for) is on empyrean's cell count.
+pub fn details_table_html(card: &LflCard, cells_hover: &str) -> String {
+    let word = quantity_word(card.unit);
     let mut h = format!(
-        "<div class=\"grid-summary\">{} · median · p90 · tool, then empyrean on the same cells</div><div class=\"grid-scroll\"><table class=\"agrid r1grid lfl\" data-lfl=\"{}\"><thead><tr><th class=\"gobj\">tool</th><th>median</th><th>p90</th><th>empyrean, same cells: median</th><th>p90</th><th>objects run</th><th>{}</th></tr></thead><tbody>",
-        esc(&card.title),
+        "<div class=\"grid-scroll\"><table class=\"agrid r1grid lfl\" data-lfl=\"{}\"><thead><tr><th class=\"gobj\">tool</th><th title=\"{}\">{word}, median</th><th>p90</th><th title=\"empyrean over the cells both ran\">empyrean, median</th><th>p90</th><th>objects</th><th>{}</th></tr></thead><tbody>",
         esc(&card.anchor),
+        esc(&card.subtitle),
         esc(card.cell_label.split(',').next().unwrap_or("cells"))
     );
     for (i, r) in std::iter::once(&card.empyrean)
@@ -2093,62 +2206,61 @@ pub fn details_table_html(card: &LflCard) -> String {
         let (Some(s), Some(e)) = (&r.stat, &r.emp_same) else {
             continue;
         };
-        let qual = r
-            .qualifier
-            .as_deref()
-            .map(|q| format!(" <span class=\"r1ref\">({})</span>", esc(q)))
-            .unwrap_or_default();
-        let (me, ec, ep) = if i == 0 {
-            (" <span class=\"r1ref\">(all cells)</span>", "", "")
+        // What a tool's number measures differently is on the number's hover.
+        let differs = match (&r.qualifier, &r.note) {
+            (Some(q), Some(n)) => format!("{q}: {n}"),
+            (Some(q), None) => q.clone(),
+            (None, Some(n)) => n.clone(),
+            (None, None) => String::new(),
+        };
+        let (ec, ep, ch) = if i == 0 {
+            ("", "", cells_hover)
         } else {
-            ("", e.median_text.as_str(), e.p90_text.as_str())
+            (e.median_text.as_str(), e.p90_text.as_str(), "")
         };
         h.push_str(&format!(
-            "<tr class=\"gsub\"><td class=\"gtool\">{}{me}{qual}</td><td class=\"r1c\">{}</td><td class=\"r1c\">{}</td><td class=\"r1c\">{}</td><td class=\"r1c\">{}</td><td class=\"r1c\">{}/{}</td><td class=\"r1c\">{}</td></tr>",
+            "<tr class=\"gsub\"><td class=\"gtool\">{}</td><td class=\"r1c\">{}</td><td class=\"r1c\">{}</td><td class=\"r1c\">{}</td><td class=\"r1c\">{}</td><td class=\"r1c\">{}</td><td class=\"r1c\">{}</td></tr>",
             esc(&r.label),
-            esc(&s.median_text),
+            hover_html(&s.median_text, &differs),
             esc(&s.p90_text),
             esc(ec),
             esc(ep),
-            r.objects,
-            card.total,
-            r.cells
+            hover_html(
+                &format!("{}/{}", r.objects, card.total),
+                &not_run_hover(r)
+            ),
+            hover_html(&r.cells.to_string(), ch)
         ));
+    }
+    for (tool, why) in &card.not_compared {
+        h.push_str(&dash_row(tool, why, 6));
     }
     h.push_str("</tbody></table></div>");
-    // What the card no longer prints: the tools left out of it, and the objects empyrean's own
-    // cells leave out, each with its reason.
-    for (tool, why) in &card.not_compared {
-        h.push_str(&format!(
-            "<div class=\"grid-summary\">not on the card · {} · {}</div>",
-            esc(tool),
-            esc(why)
-        ));
-    }
-    for g in &card.empyrean.not_run_why {
-        h.push_str(&format!(
-            "<div class=\"grid-summary\">empyrean not run ({}) · {} · {}</div>",
-            g.objects.len(),
-            esc(&g.population),
-            esc(&g.objects.join(", "))
-        ));
-    }
     h
 }
 
-/// The rows of `test_type` JPL Horizons has no ephemeris for, one line: run by no tool, so on no
-/// card and no tool's count.
-pub fn no_reference_note_html(rows: &[NoReferenceRow], test_type: &str) -> String {
+/// A tool with no number in a table: a dash per column, the reason on each one's hover.
+fn dash_row(tool: &str, why: &str, columns: usize) -> String {
+    let cell = format!(
+        "<td class=\"r1c\"><span title=\"{}\">&mdash;</span></td>",
+        esc(why)
+    );
+    format!(
+        "<tr class=\"gsub\" data-none=\"1\"><td class=\"gtool\">{}</td>{}</tr>",
+        esc(tool),
+        cell.repeat(columns)
+    )
+}
+
+/// The rows of `test_type` JPL Horizons has no ephemeris for, as the hover of the count that does
+/// not hold them: run by no tool, so on no card and no tool's count.
+pub fn no_reference_hover(rows: &[NoReferenceRow], test_type: &str) -> String {
     let rows: Vec<NoReferenceRow> = rows
         .iter()
         .filter(|r| r.test_type == test_type)
         .cloned()
         .collect();
-    let by_object = no_reference_by_object(&rows);
-    if by_object.is_empty() {
-        return String::new();
-    }
-    let parts: Vec<String> = by_object
+    let parts: Vec<String> = no_reference_by_object(&rows)
         .iter()
         .map(|(o, n, dates)| {
             format!(
@@ -2158,10 +2270,10 @@ pub fn no_reference_note_html(rows: &[NoReferenceRow], test_type: &str) -> Strin
             )
         })
         .collect();
-    format!(
-        "<div class=\"grid-summary\">no JPL reference, run by no tool · {}</div>",
-        esc(&parts.join("; "))
-    )
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!("no JPL reference, run by no tool: {}", parts.join("; "))
 }
 
 /// Each tool's gravity model, against the reference's. Declared here, in the report's own
@@ -2171,40 +2283,56 @@ pub const JPL_GRAVITY: &str = "DE441 + SB441-N16";
 pub const GRAVITY_MODELS: [(&str, &str); 11] = [
     ("empyrean", "DE440 + SB441-N16"),
     ("assist", "DE440 + SB441-N16"),
-    ("adam-core-rust", "DE440 + SB441-N16 (ASSIST)"),
-    ("layup", "DE440 + SB441-N16 (ASSIST)"),
+    ("adam-core-rust", "DE440 + SB441-N16"),
+    ("layup", "DE440 + SB441-N16"),
     ("jorbit", "DE440 + SB441-N16"),
-    (
-        "grss",
-        "DE440 + SB441-N16, the kernel case each row records",
-    ),
-    ("kete", "DE440s + SB441-N16, with kete's own masses"),
-    ("oorb", "DE440 + 300 BC430 asteroids, Bulirsch-Stoer"),
-    ("findorb", "DE440 + BC-405 asteroids (300)"),
-    ("orbfit", "the planets + AST17 asteroids"),
+    ("grss", "DE440 + SB441-N16"),
+    ("kete", "DE440s + SB441-N16"),
+    ("oorb", "DE440 + BC430 (300)"),
+    ("findorb", "DE440 + BC-405 (300)"),
+    ("orbfit", "planets + AST17"),
     ("jpl", JPL_GRAVITY),
 ];
 
-/// The gravity models of every tool in the run, once: where the coverage section names what each
-/// tool does and does not hold.
-pub fn gravity_models_html() -> String {
+/// The gravity model a tool declares, for the external-tools table.
+pub fn gravity_model(slug: &str) -> &'static str {
+    GRAVITY_MODELS
+        .iter()
+        .find(|(s, _)| *s == slug)
+        .map_or("not declared", |(_, m)| *m)
+}
+
+/// The orbit-determination facts of every row, one column each: a median per cell, its fit count
+/// and its reason on hover, a dash where the row has none.
+fn od_facts_html(card: &LflCard) -> String {
     let mut h = format!(
-        "<div class=\"grid-summary\">gravity model, against JPL's {JPL_GRAVITY}</div><div class=\"grid-scroll\"><table class=\"agrid r1grid lfl\" data-lfl=\"gravity\"><tbody>"
+        "<div class=\"grid-scroll\"><table class=\"agrid r1grid lfl\" data-lfl=\"s08b-facts\"><thead><tr><th class=\"gobj\">tool</th><th>start</th><th>non-grav model</th><th title=\"median distance from JPL in JPL's own sigma\">{}</th><th title=\"fits within JPL's 99.73% bound, the chi-square quantile\">in 99.73%</th><th title=\"median distance under the tool's covariance and JPL's together\">{}</th><th title=\"median offset, objects JPL fits with gravity alone\">gravity only</th><th title=\"median offset, objects JPL fits with non-gravitational terms\">non-grav</th></tr></thead><tbody>",
+        super::uhdr("JPL σ"),
+        super::uhdr("combined σ"),
     );
-    let slugs = std::iter::once("empyrean")
-        .chain(crate::tool_registry::externals().map(|t| t.slug))
-        .chain(std::iter::once("jpl"));
-    for slug in slugs {
-        let label = crate::tool_registry::tool(slug).map_or(slug, |t| t.label);
-        let model = GRAVITY_MODELS
-            .iter()
-            .find(|(s, _)| *s == slug)
-            .map_or("not declared", |(_, m)| *m);
+    let dash = || "&mdash;".to_string();
+    for r in std::iter::once(&card.empyrean).chain(&card.tools) {
+        let Some(f) = &r.od else { continue };
         h.push_str(&format!(
-            "<tr class=\"gsub\"><td class=\"gtool\">{}</td><td class=\"r1c\">{}</td></tr>",
-            esc(label),
-            esc(model)
+            "<tr class=\"gsub\"><td class=\"gtool\">{}</td>",
+            esc(&r.label)
         ));
+        for cell in [
+            &f.start,
+            &f.model,
+            &f.sigma_jpl,
+            &f.within,
+            &f.combined,
+            &f.gravity_only,
+            &f.nongrav,
+        ] {
+            h.push_str(&format!(
+                "<td class=\"r1c\">{}</td>",
+                cell.as_ref()
+                    .map_or_else(dash, |c| hover_html(&c.text, &c.hover))
+            ));
+        }
+        h.push_str("</tr>");
     }
     h.push_str("</tbody></table></div>");
     h
@@ -2213,62 +2341,33 @@ pub fn gravity_models_html() -> String {
 /// The Details tables of the orbit-determination card: the score against JPL, the
 /// arcs-fit counts and the post-fit RMS.
 pub fn od_details_html(c: &OdCard, od_arcs: &[crate::jpl_arc::ArcRow]) -> String {
-    let mut h = details_table_html(&c.accuracy);
-    h.push_str("<div class=\"grid-summary\">combined metric where the tool supplied a covariance: median · p90 · fits</div><div class=\"grid-scroll\"><table class=\"agrid r1grid lfl\" data-lfl=\"s08b-combined\"><tbody>");
-    for r in std::iter::once(&c.accuracy.empyrean).chain(&c.accuracy.tools) {
-        for l in r.lines.iter().filter(|l| l.starts_with("combined metric")) {
-            h.push_str(&format!(
-                "<tr class=\"gsub\"><td class=\"gtool\">{}</td><td class=\"r1c\">{}</td></tr>",
-                esc(&r.label),
-                esc(l)
-            ));
-        }
-    }
-    h.push_str("</tbody></table></div>");
-    h.push_str("<div class=\"grid-summary\">what each score could not use</div><div class=\"grid-scroll\"><table class=\"agrid r1grid lfl\" data-lfl=\"s08b-notes\"><tbody>");
-    for r in c.accuracy.tools.iter() {
-        let mut notes: Vec<String> = Vec::new();
-        notes.extend(
-            r.lines
-                .iter()
-                .filter(|l| !l.starts_with("combined metric"))
-                .cloned(),
-        );
-        for g in &r.not_run_why {
-            notes.push(format!(
-                "not run ({}), {}: {}",
-                g.objects.len(),
-                g.population,
-                g.objects.join(", ")
-            ));
-        }
-        if !notes.is_empty() {
-            h.push_str(&format!(
-                "<tr class=\"gsub\"><td class=\"gtool\">{}</td><td class=\"r1c\">{}</td></tr>",
-                esc(&r.label),
-                esc(&notes.join(" | "))
-            ));
-        }
-    }
-    h.push_str("</tbody></table></div>");
+    let mut h = details_table_html(&c.accuracy, "");
+    h.push_str(&od_facts_html(&c.accuracy));
     let mut rms = c.rms.clone();
     rms.anchor = "s08b-rms".to_string();
-    h.push_str(&details_table_html(&rms));
-    if !c.chi2_only.is_empty() {
-        h.push_str(&format!(
-            "<div class=\"grid-summary\">not on the post-fit RMS axis, reduced chi-square only: {}</div>",
-            esc(&c.chi2_only.join(", "))
-        ));
+    // The tools that report a reduced chi-square and no RMS are rows of dashes.
+    for tool in &c.chi2_only {
+        if !rms.not_compared.iter().any(|(t, _)| t == tool) {
+            rms.not_compared.push((
+                tool.clone(),
+                "reports a reduced chi-square, no RMS".to_string(),
+            ));
+        }
     }
+    h.push_str(&details_table_html(&rms, ""));
     h.push_str(&format!(
-        "<div class=\"grid-summary\">arcs fit · no fit · not attempted, of {} arcs ({} optical, {} with radar)</div><div class=\"grid-scroll\"><table class=\"agrid r1grid lfl\" data-lfl=\"s08b-arcs\"><tbody>",
+        "<div class=\"grid-scroll\"><table class=\"agrid r1grid lfl\" data-lfl=\"s08b-arcs\"><thead><tr><th class=\"gobj\">tool</th><th title=\"of {} arcs: {} optical, {} with radar{}\">arcs fit</th><th>no fit</th><th>not attempted</th></tr></thead><tbody>",
         c.total_arcs,
         c.total_arcs - c.radar_arcs,
-        c.radar_arcs
+        c.radar_arcs,
+        // Named whether or not it cut an object (the column of what it cut is below).
+        obs_floor_line(od_arcs)
+            .map(|l| esc(&format!("; {l}")))
+            .unwrap_or_default()
     ));
     for t in &c.fits {
         h.push_str(&format!(
-            "<tr class=\"gsub\"><td class=\"gtool\">{}</td><td class=\"r1c\">{} · {} · {}</td></tr>",
+            "<tr class=\"gsub\"><td class=\"gtool\">{}</td><td class=\"r1c\">{}</td><td class=\"r1c\">{}</td><td class=\"r1c\">{}</td></tr>",
             esc(&t.label),
             t.fit,
             t.not_converged,
@@ -2276,7 +2375,6 @@ pub fn od_details_html(c: &OdCard, od_arcs: &[crate::jpl_arc::ArcRow]) -> String
         ));
     }
     h.push_str("</tbody></table></div>");
-    h.push_str(&obs_floor_html(od_arcs));
     h.push_str(&arc_coverage_html(od_arcs));
     h
 }
@@ -2286,35 +2384,17 @@ pub fn od_details_html(c: &OdCard, od_arcs: &[crate::jpl_arc::ArcRow]) -> String
 /// Read off the arc ledger of the run (`results/od-arcs.json`); an object whose optical and radar
 /// files both fall short is one line, as its optical table is the same in both. Empty when every
 /// pinned file covers JPL's arc.
-pub fn arc_coverage_lines(od_arcs: &[crate::jpl_arc::ArcRow]) -> Vec<(String, String)> {
+pub fn short_arcs(od_arcs: &[crate::jpl_arc::ArcRow]) -> Vec<&crate::jpl_arc::ArcRow> {
     let mut seen: BTreeSet<&str> = BTreeSet::new();
-    let mut out = Vec::new();
-    for r in od_arcs.iter().filter(|r| !r.covers_jpl_arc) {
-        if !seen.insert(r.object.as_str()) {
-            continue;
-        }
-        let mut text = format!(
-            "pinned observations {} to {}, JPL's arc {} to {}",
-            r.pinned_first.as_deref().unwrap_or("none"),
-            r.pinned_last.as_deref().unwrap_or("none"),
-            r.jpl_first,
-            r.jpl_last
-        );
-        if r.n_floored > 0 {
-            // The floor's day is named once, above the table (`obs_floor_html`), not per object.
-            text.push_str(&format!(
-                "; the observation floor cut {} observations",
-                r.n_floored
-            ));
-        }
-        out.push((r.object.clone(), text));
-    }
-    out
+    od_arcs
+        .iter()
+        .filter(|r| !r.covers_jpl_arc && seen.insert(r.object.as_str()))
+        .collect()
 }
 
-/// The observation floor, named once in the OD details whenever the run cut its fixtures: the
-/// first day the registered Earth-orientation file covers, the same for every tool (CONTRACT rule 5,
-/// never silent). Read off the arc ledger (`results/od-arcs.json`); empty without one.
+/// The observation floor, on the hover of the arcs-fit count and of the column of what it cut: the first day the
+/// registered Earth-orientation file covers, the same for every tool (CONTRACT rule 5, never
+/// silent). Read off the arc ledger (`results/od-arcs.json`); empty without one.
 pub fn obs_floor_line(od_arcs: &[crate::jpl_arc::ArcRow]) -> Option<String> {
     let floor = od_arcs.first()?.floor.as_str();
     Some(format!(
@@ -2324,37 +2404,26 @@ pub fn obs_floor_line(od_arcs: &[crate::jpl_arc::ArcRow]) -> Option<String> {
     ))
 }
 
-fn obs_floor_html(od_arcs: &[crate::jpl_arc::ArcRow]) -> String {
-    obs_floor_line(od_arcs)
-        .map(|t| {
-            format!(
-                "<div class=\"grid-summary\" data-lfl=\"obs-floor\">{}</div>",
-                esc(&t)
-            )
-        })
-        .unwrap_or_default()
-}
-
 fn arc_coverage_html(od_arcs: &[crate::jpl_arc::ArcRow]) -> String {
-    let lines = arc_coverage_lines(od_arcs);
-    if lines.is_empty() {
+    let rows = short_arcs(od_arcs);
+    if rows.is_empty() {
         return String::new();
     }
-    let floor = if od_arcs.iter().any(|r| r.n_floored > 0) {
-        " or the observation floor cuts it, the same for every tool,"
-    } else {
-        ""
-    };
+    let floor = od_arcs.first().map_or("", |r| r.floor.as_str());
     let mut h = format!(
-        "<div class=\"grid-summary\">arcs shorter than JPL's: the pinned observations do not reach it{} so the fit is on the shorter arc ({} objects)</div><div class=\"grid-scroll\"><table class=\"agrid r1grid lfl\" data-lfl=\"s08b-arc-coverage\"><tbody>",
-        floor,
-        lines.len()
+        "<div class=\"grid-scroll\"><table class=\"agrid r1grid lfl\" data-lfl=\"s08b-arc-coverage\"><thead><tr><th class=\"gobj\">object</th><th title=\"the pinned observations, or the observation floor, stop short of JPL's arc; every tool fits the same shorter arc\">observations</th><th>JPL's arc</th><th title=\"{}\">before {}</th></tr></thead><tbody>",
+        esc(&obs_floor_line(od_arcs).unwrap_or_default()),
+        esc(floor),
     );
-    for (object, text) in &lines {
+    for r in rows {
         h.push_str(&format!(
-            "<tr class=\"gsub\"><td class=\"gtool\">{}</td><td class=\"r1c\">{}</td></tr>",
-            esc(object),
-            esc(text)
+            "<tr class=\"gsub\"><td class=\"gtool\">{}</td><td class=\"r1c\">{} to {}</td><td class=\"r1c\">{} to {}</td><td class=\"r1c\">{}</td></tr>",
+            esc(&r.object),
+            esc(r.pinned_first.as_deref().unwrap_or("none")),
+            esc(r.pinned_last.as_deref().unwrap_or("none")),
+            esc(&r.jpl_first),
+            esc(&r.jpl_last),
+            r.n_floored
         ));
     }
     h.push_str("</tbody></table></div>");
@@ -2600,7 +2669,9 @@ mod tests {
         );
         assert!(html.contains("2 of 3 objects run"));
         assert!(html.contains("<i class=\"na\" style=\"width:33.33%\"></i>"));
-        assert!(html.contains("<b>not run (1)</b>"));
+        let k = c.tools.iter().find(|t| t.slug == "kete").unwrap();
+        assert_eq!(k.not_run[0].objects.len(), 1);
+        assert!(html.contains("<div>not run: <span title="), "{html}");
         // empyrean's own row is full.
         assert!(html.contains("<span class=\"vq-c\"><b>3</b>/3</span>"));
         // GRSS ran everything: no hatch, no list.
@@ -2649,7 +2720,15 @@ mod tests {
         let html = lfl_card_html(&card);
         assert!(!html.contains("no JPL reference"), "{html}");
         assert!(!html.contains("vq-null"), "{html}");
-        assert!(!details_table_html(&card).contains("no JPL reference"));
+        assert!(!details_table_html(&card, "").contains("no JPL reference"));
+        // What JPL has no reference for is on the hover of the count that leaves it out.
+        let hover = no_reference_hover(&named, "ephemeris");
+        assert_eq!(
+            hover,
+            "no JPL reference, run by no tool: A 1 row before 2014-12-31"
+        );
+        assert!(details_table_html(&card, &hover).contains(&format!("title=\"{hover}\"")));
+        assert_eq!(no_reference_hover(&[], "ephemeris"), "");
     }
 
     /// The engine's refusals: counted by object and test type over the run, and the Details block
@@ -2716,8 +2795,14 @@ mod tests {
         );
         let html = refused_messages_html(&rows);
         assert!(html.contains(&format!("id=\"{REFUSED_ANCHOR}\"")));
-        assert!(html.contains("empyrean refused 5 rows"));
-        assert_eq!(html.matches("<blockquote").count(), 3, "{html}");
+        // One row per object with its count; the messages are on the counts' hovers, not on the page.
+        assert_eq!(html.matches("<span title=").count(), 2, "{html}");
+        assert!(
+            html.contains(">103P</td><td class=\"r1c\"><span title="),
+            "{html}"
+        );
+        assert!(html.contains(">4</span></td>"), "{html}");
+        assert!(html.contains(">1</span></td>"), "{html}");
         assert_eq!(
             html.matches("and 1 more that differ only in their numbers")
                 .count(),
@@ -3206,7 +3291,7 @@ mod tests {
         assert!(html.contains("<h3>Orbit determination vs JPL</h3>"));
         let details = od_details_html(&c, &[]);
         assert!(
-            details.contains("arcs fit · no fit · not attempted"),
+            details.contains(">arcs fit</th><th>no fit</th><th>not attempted</th>"),
             "{details}"
         );
         assert!(
@@ -3422,14 +3507,21 @@ mod tests {
             chi2_only: vec!["layup".into(), "adam-core (Rust)".into()],
         };
         let html = od_details_html(&od, &[]);
-        assert!(html.contains("not run (4), no start: A, B, C, D"), "{html}");
+        // The reason is on each name's hover, in the row's disclosure.
+        let row = lfl_card_html(&od.rms);
+        assert!(
+            row.contains("not run: <span title=\"no start\">A</span>"),
+            "{row}"
+        );
         assert!(!html.contains("not attempted: no start"), "{html}");
         // The tools that report a reduced chi-square only are named in Details, not on the card.
-        assert!(
-            html.contains("reduced chi-square only: layup, adam-core (Rust)"),
-            "{html}"
-        );
-        assert!(!od_card_html(&od).contains("reduced chi-square only"));
+        for tool in ["layup", "adam-core (Rust)"] {
+            assert!(
+                html.contains(&dash_row(tool, "reports a reduced chi-square, no RMS", 6)),
+                "{tool}: {html}"
+            );
+        }
+        assert!(!od_card_html(&od).contains("reduced chi-square"));
 
         // The arcs the pinned observations do not reach: each object named once, with the two
         // ranges, in the details only (never on the card); a covering file adds nothing.
@@ -3455,7 +3547,7 @@ mod tests {
         let html = od_details_html(&od, &ledger);
         assert_eq!(
             html.matches(
-                "pinned observations 1972-11-17 to 2025-09-30, JPL&#39;s arc 1864-05-27 to 2025-10-01"
+                "<td class=\"r1c\">1972-11-17 to 2025-09-30</td><td class=\"r1c\">1864-05-27 to 2025-10-01</td>"
             )
             .count(),
             2,
@@ -3470,17 +3562,20 @@ mod tests {
             html.contains(">Nysa<") && !html.contains(">Eros<"),
             "{html}"
         );
-        assert!(html.contains("(2 objects)"), "{html}");
+        assert!(
+            html.contains(">before 1960-01-01</th>")
+                && html.contains("the pinned observations, or the observation floor, stop short"),
+            "{html}"
+        );
         assert!(
             !od_card_html(&od).contains("1864-05-27"),
             "nothing on the card"
         );
         assert!(
-            !od_details_html(&od, &[arc("Eros", "optical", true)])
-                .contains("arcs shorter than JPL's")
+            !od_details_html(&od, &[arc("Eros", "optical", true)]).contains("s08b-arc-coverage")
         );
 
-        // The observation floor: named ONCE in the details whenever the run cut its fixtures
+        // The observation floor: named in the details whenever the run cut its fixtures
         // (the first day the registered Earth-orientation file covers, the same for every tool),
         // however many objects it cut or whether it cut any; an object it cut carries the count
         // only, never the day again.
@@ -3492,30 +3587,24 @@ mod tests {
         };
         let html = od_details_html(&od, &[floored("Eros", 4765), floored("Nysa", 488)]);
         assert!(
-            html.contains("the observation floor cut 4765 observations")
-                && html.contains("the observation floor cut 488 observations"),
+            html.contains("<td class=\"r1c\">4765</td>")
+                && html.contains("<td class=\"r1c\">488</td>"),
             "{html}"
         );
         assert_eq!(
-            html.matches("1962-02-01").count(),
+            html.matches(">before 1962-02-01</th>").count(),
             1,
-            "the floor day is named once: {html}"
-        );
-        assert_eq!(
-            html.matches("observation floor 1962-02-01:").count(),
-            1,
-            "{html}"
-        );
-        assert!(
-            html.contains("or the observation floor cuts it, the same for every tool,"),
-            "{html}"
+            "the floor day is printed once: {html}"
         );
         // A run the floor cut nothing from still names the floor once, and has no short-arc table.
         let mut covering = arc("Eros", "optical", true);
         covering.floor = "1962-02-01".into();
         let html = od_details_html(&od, &[covering]);
-        assert_eq!(html.matches("1962-02-01").count(), 1, "{html}");
-        assert!(!html.contains("arcs shorter than JPL's"), "{html}");
+        assert!(
+            html.contains("with radar; observation floor 1962-02-01: observations dated before it"),
+            "{html}"
+        );
+        assert!(!html.contains("s08b-arc-coverage"), "{html}");
         // No ledger, no floor line (a run that cut nothing).
         assert!(!od_details_html(&od, &[]).contains("observation floor"));
     }
@@ -3544,7 +3633,7 @@ mod tests {
     fn the_details_table_prints_the_numbers_of_the_card() {
         let rows = lfl_rows();
         let c = propagation_card(&rows, &pops(&rows));
-        let table = details_table_html(&c);
+        let table = details_table_html(&c, "");
         for r in std::iter::once(&c.empyrean).chain(&c.tools) {
             let s = r.stat.as_ref().unwrap();
             assert!(
@@ -3588,8 +3677,8 @@ mod tests {
             if r.slug != "empyrean" {
                 assert!(
                     card_html.contains(&format!(
-                        "<b>{}</b> <span class=\"mono\">{} · {}</span>; <b>empyrean, same {} objects</b> <span class=\"mono\">{} · {}</span>",
-                        r.label, s.median_text, s.p90_text, r.objects, e.median_text, e.p90_text
+                        "<div>p90 <span class=\"mono\">{}</span>, empyrean <span class=\"mono\">{}</span></div>",
+                        s.p90_text, e.p90_text
                     )),
                     "{}",
                     r.slug
@@ -3796,15 +3885,15 @@ mod tests {
         assert_eq!(card.empyrean.objects, 1);
         assert_eq!(card.empyrean.stat.as_ref().unwrap().median, 1.0);
         assert!(card.empyrean.not_run_why[0].objects == vec!["Zed".to_string()]);
-        // Named in the Details beside the other coverage lines, and in the row's disclosure.
-        let t = details_table_html(&card);
+        // Named on the hover of the Details count, and in the row's disclosure.
+        let t = details_table_html(&card, "");
         assert!(
-            t.contains("empyrean not run (1) · force model not supported: AMRAT · Zed"),
+            t.contains("<span title=\"Zed: force model not supported: AMRAT\">1/2</span>"),
             "{t}"
         );
         assert!(
             lfl_card_html(&card)
-                .contains("<b>not run (1)</b> force model not supported: AMRAT: Zed")
+                .contains("not run: <span title=\"force model not supported: AMRAT\">Zed</span>")
         );
     }
 
@@ -3852,37 +3941,112 @@ mod tests {
         let h = lfl_card_html(&card);
         assert!(
             h.contains(
-                "closer to JPL on <b>1</b>, tie on <b>1</b>, farther on <b>1</b> of <b>3</b>"
+                "<div title=\"of 3 shared cells; a tie is under 5% apart\">empyrean closer <b>1</b> · tie <b>1</b> · farther <b>1</b></div>"
             ),
             "{h}"
         );
     }
 
-    /// Every tool in the registry declares a gravity model, and the page names each against
-    /// JPL's. Mutation: delete one entry of `GRAVITY_MODELS` and this fails by tool name.
+    /// The objects a row names as not run are exactly the gap in its coverage count: an object with
+    /// one excluded row and one cell ran, and an object with no cell and no reason is still named.
+    /// Mutation: take the names from the tool's exclusions alone and both counts are wrong.
     #[test]
-    fn every_tool_declares_a_gravity_model_and_the_page_names_it() {
-        let h = gravity_models_html();
-        for t in crate::tool_registry::externals() {
-            assert!(
-                GRAVITY_MODELS.iter().any(|(s, _)| *s == t.slug),
-                "{} declares no gravity model",
-                t.slug
-            );
-        }
-        assert!(!h.contains("not declared"), "{h}");
-        for want in [
-            "DE441 + SB441-N16",
-            "300 BC430 asteroids, Bulirsch-Stoer",
-            "DE440s + SB441-N16, with kete&#39;s own masses",
-            "BC-405",
-            "AST17",
+    fn the_not_run_names_add_up_to_the_coverage_gap() {
+        let mut rows = Vec::new();
+        for (obj, dt, kete, excluded) in [
+            ("A", 0.0, Some(1.0), false),
+            ("A", 30.0, None, true),
+            ("B", 0.0, None, true),
+            ("C", 0.0, None, false),
         ] {
-            assert!(
-                h.contains(want) || h.contains(&want.replace("&#39;", "'")),
-                "`{want}` missing: {h}"
+            let mut e = row(
+                "rust",
+                "propagation",
+                obj,
+                "NEO",
+                dt,
+                Some(EMP_ACCURACY_ARM),
             );
+            e.emp_vs_horizons_km = Some(1.0);
+            let mut c = row(
+                "core",
+                "propagation",
+                obj,
+                "NEO",
+                dt,
+                Some(EMP_ACCURACY_ARM),
+            );
+            c.kete_vs_horizons_km = kete;
+            if excluded {
+                c.tool_unsupported = Some(
+                    [(
+                        "kete".to_string(),
+                        "force model not supported: DT".to_string(),
+                    )]
+                    .into_iter()
+                    .collect(),
+                );
+            }
+            rows.extend([e, c]);
         }
+        let card = propagation_card(&rows, &pops(&rows));
+        let k = card.tools.iter().find(|t| t.slug == "kete").unwrap();
+        assert_eq!((k.objects, card.total), (1, 3));
+        let named: Vec<(&str, &str)> = k
+            .not_run_why
+            .iter()
+            .flat_map(|g| {
+                g.objects
+                    .iter()
+                    .map(|o| (o.as_str(), g.population.as_str()))
+            })
+            .collect();
+        assert_eq!(
+            named,
+            [("B", "force model not supported: DT"), ("C", NO_NUMBER)]
+        );
+    }
+
+    /// A row that did not run many objects names six and counts the rest, each object once however
+    /// many reasons it has. Mutation: print every name and the disclosure is a paragraph again.
+    #[test]
+    fn a_long_not_run_list_is_six_names_and_a_count() {
+        let (rows, _) = (lfl_rows(), ());
+        let card = propagation_card(&rows, &pops(&rows));
+        let mut r = card.empyrean.clone();
+        let names: Vec<String> = (0..20).map(|i| format!("Object {i:02}")).collect();
+        r.not_run_why = vec![
+            NotRun {
+                population: "reason one".into(),
+                objects: names.clone(),
+            },
+            NotRun {
+                population: "reason two".into(),
+                objects: vec![names[0].clone()],
+            },
+        ];
+        let h = not_run_html(&r);
+        assert_eq!(h.matches("</span>").count(), NAMES_SHOWN + 1, "{h}");
+        assert!(
+            h.starts_with("<span title=\"reason one; reason two\">Object 00</span>, "),
+            "{h}"
+        );
+        assert!(h.ends_with(">14 more</span>"), "{h}");
+        assert!(h.contains("Object 19"), "the rest are on the hover: {h}");
+        // Seven fit without a count: "1 more" is no shorter than the name.
+        r.not_run_why[0].objects.truncate(NAMES_SHOWN + 1);
+        assert!(!not_run_html(&r).contains("more"), "{}", not_run_html(&r));
+    }
+
+    /// Every tool in the registry declares a gravity model, printed in the tool's section. Mutation:
+    /// delete one entry of `GRAVITY_MODELS` and this fails by tool name.
+    #[test]
+    fn every_tool_declares_a_gravity_model() {
+        for t in crate::tool_registry::externals() {
+            assert_ne!(gravity_model(t.slug), "not declared", "{}", t.slug);
+        }
+        assert_eq!(gravity_model("kete"), "DE440s + SB441-N16");
+        assert_eq!(gravity_model("nobody"), "not declared");
     }
 
     /// The lane carries empyrean's median as a filled dot on the band's low edge, and the shared

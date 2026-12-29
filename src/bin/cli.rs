@@ -7680,11 +7680,11 @@ mod tests {
         })
         .unwrap();
         let html = std::fs::read_to_string(&out).unwrap();
-        let cfg = &html[html.find("id=\"s05c\"").expect("Configurations section")..];
+        let cfg = &html[html.find("id=\"run-assist\"").expect("ASSIST's section")..];
         let block = cfg
-            .split("<div class=\"cfg-unsupported\" data-tool=\"assist\">")
+            .split("cfg-unsupported\" data-tool=\"assist\">")
             .nth(1)
-            .expect("ASSIST's unsupported rows in Configurations");
+            .expect("ASSIST's rows not run, in its section");
         let block = block.split("</table>").next().unwrap();
         assert!(
             block.contains(why) && block.contains("Vesta") && !block.contains("Eros"),
@@ -8870,7 +8870,7 @@ mod tests {
         })
         .unwrap();
         let html = std::fs::read_to_string(&out).unwrap();
-        let cfg = &html[html.find("id=\"s05c\"").expect("Configurations section")..];
+        let cfg = &html[html.find("id=\"s13\"").expect("the page's last section")..];
         assert!(
             cfg.contains("<code>kete</code>: failed: parse /x/kete.json: EOF while parsing"),
             "the failed comparator must read on the page"
