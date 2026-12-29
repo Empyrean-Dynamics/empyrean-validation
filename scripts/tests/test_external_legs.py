@@ -7,7 +7,7 @@ Covers scripts/schedule.py (pack-external, validate-external),
 scripts/channel-chunks.py (external-objects, concat-external), the runner flags
 the object legs use (run_jorbit.py --only, run_orbfit.py --only /
 --defer-all-failed, run_kete.py --only), `make run-kete EXT_LEG=` and
-`make run-adam-core EXT_LEG=` / `make run-adam-core-rust EXT_LEG=`."""
+`make run-adam-core-rust EXT_LEG=`."""
 
 import importlib.util
 import json
@@ -223,17 +223,14 @@ def test_external_objects_names_a_legs_objects_and_refuses_a_stale_plan(cc, sc, 
 
 
 def jorbit_like(objects):
-    """What run_jorbit.py writes over `objects` of the plan: its replayed rows in
-    plan order (OD rows ride along unreplayed), then one summary row per object
-    for its ground-site ephemeris, which is not a plan row (no dt_days)."""
-    rows = []
-    for r in plan():
-        if r["object"] not in objects or r.get("observer") == "W84":
-            continue
-        rows.append(dict(r, channel="jorbit", jorbit_vs_horizons_km=0.001 * float(r["dt_days"]) + ord(r["object"])))
-    for o in [o for o in OBJECTS if o in objects]:
-        rows.append({"object": o, "test_type": "ephemeris", "propagation_uncertainty": "none_detection_on", "channel": "jorbit", "jorbit_not_attempted": "ground sites", "jorbit_not_attempted_rows": 1})
-    return rows
+    """What run_jorbit.py writes over `objects` of the plan: its replayed rows in plan order
+    (OD rows ride along unreplayed). Every site is a plan row now, so none is dropped and no
+    per-object summary row follows."""
+    return [
+        dict(r, channel="jorbit", jorbit_vs_horizons_km=0.001 * float(r["dt_days"]) + ord(r["object"]))
+        for r in plan()
+        if r["object"] in objects
+    ]
 
 
 def stage_legs(world, s, tool, writer):
@@ -342,16 +339,22 @@ def test_a_refused_decoupled_row_is_discarded_from_an_external_too(cc, sc, world
 # ── the runner flags the object legs use ────────────────────────────────────
 
 
+def empty_sidecar(world):
+    p = world["dir"] / "tool_inputs.json"
+    p.write_text("[]")
+    return p
+
+
 def test_jorbit_refuses_an_only_naming_an_object_outside_the_plan(world):
     r = subprocess.run(
-        [sys.executable, str(ROOT / "runners/jorbit/run_jorbit.py"), "--input", str(world["pp"]), "--only", "A,Nope", "--output", str(world["dir"] / "x.json")],
+        [sys.executable, str(ROOT / "runners/jorbit/run_jorbit.py"), "--input", str(world["pp"]), "--tool-inputs", str(empty_sidecar(world)), "--only", "A,Nope", "--output", str(world["dir"] / "x.json")],
         capture_output=True,
         text=True,
         check=False,
     )
     assert r.returncode == 2 and "['Nope']" in r.stderr
     r = subprocess.run(
-        [sys.executable, str(ROOT / "runners/jorbit/run_jorbit.py"), "--input", str(world["pp"]), "--only", " , ", "--output", str(world["dir"] / "x.json")],
+        [sys.executable, str(ROOT / "runners/jorbit/run_jorbit.py"), "--input", str(world["pp"]), "--tool-inputs", str(empty_sidecar(world)), "--only", " , ", "--output", str(world["dir"] / "x.json")],
         capture_output=True,
         text=True,
         check=False,
@@ -450,11 +453,10 @@ def test_make_run_kete_replays_only_its_legs_objects(sc, world, leg):
 
 @pytest.mark.skipif(shutil.which("make") is None, reason="make unavailable")
 @pytest.mark.parametrize("leg", ["01", "02", ""])
-@pytest.mark.parametrize("tool,runner_var", [("adam-core", "ADAM_CORE_PY"), ("adam-core-rust", "ADAM_CORE_RUST_BIN")])
+@pytest.mark.parametrize("tool,runner_var", [("adam-core-rust", "ADAM_CORE_RUST_BIN")])
 def test_make_run_adam_core_replays_only_its_legs_objects_under_the_cap(sc, world, leg, tool, runner_var):
-    """An object leg hands each adam-core channel its objects as --objects, and
-    both take their per-object cap from the one ADAM_CORE_TIMEOUT_MIN; with no
-    EXT_LEG the whole plan runs."""
+    """An object leg hands adam-core its objects as --objects, and it takes its
+    per-object cap from ADAM_CORE_TIMEOUT_MIN; with no EXT_LEG the whole plan runs."""
     costs = json.loads(world["cp"].read_text())
     costs["tools"][tool] = {"setup_min": 1.0, "leg_overhead_min": 0.5, "default_object_min": 3.0, "object_min": {"A": 9.0}}
     world["cp"].write_text(json.dumps(costs))
@@ -489,11 +491,11 @@ def test_make_run_adam_core_replays_only_its_legs_objects_under_the_cap(sc, worl
 
 
 def test_the_committed_table_prices_adam_core_per_object_at_most_its_cap():
-    """A fit is killed at the 30-minute cap both adam-core channels share, so no
+    """A fit is killed at the 30-minute cap adam-core runs under, so no
     object is priced above it, and every object the table names is priced (a
     capped one at the cap)."""
     tools = json.loads((ROOT / "fixtures" / "external-costs.json").read_text())["tools"]
-    for tool in ("adam-core", "adam-core-rust"):
+    for tool in ("adam-core-rust",):
         t = tools[tool]
         assert len(t["object_min"]) >= 50, tool
         assert all(0.0 <= v <= 30.0 for v in t["object_min"].values()), tool

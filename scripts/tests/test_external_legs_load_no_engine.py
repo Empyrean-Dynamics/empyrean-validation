@@ -41,9 +41,9 @@ ENGINE_CRATE = re.compile(r"^\s*empyrean(-sys)?\s*=", re.MULTILINE)
 ENGINE_IMPORT = re.compile(r"^\s*(import|from)\s+empyrean\b", re.MULTILINE)
 
 
-def test_the_external_tool_list_is_the_ten_tools():
+def test_the_external_tool_list_is_the_nine_tools():
     assert sorted(EXTERNAL_TOOLS) == sorted(
-        ["assist", "findorb", "oorb", "kete", "jorbit", "layup", "adam-core", "adam-core-rust", "orbfit", "grss"])
+        ["assist", "findorb", "oorb", "kete", "jorbit", "layup", "adam-core-rust", "orbfit", "grss"])
 
 
 @pytest.mark.parametrize("tool", EXTERNAL_TOOLS)

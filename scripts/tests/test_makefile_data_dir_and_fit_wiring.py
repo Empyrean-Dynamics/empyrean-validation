@@ -54,7 +54,7 @@ def test_every_channel_and_the_reduce_carry_the_guard(tmp_path):
     # the core replay and the rust reference files are guarded through their rules
     text = (ROOT / "Makefile").read_text()
     external = ("$(OORB_OUT):", "$(ORBFIT_OUT):", "$(KETE_OUT):", "$(GRSS_OUT):", "$(JORBIT_OUT):",
-                "$(ADAM_CORE_OUT):", "$(ADAM_CORE_RUST_OUT):", "run-assist:", "run-findorb:")
+                "$(ADAM_CORE_RUST_OUT):", "run-assist:", "run-findorb:")
     for rule in ("$(CORE_OUT):", "$(RUST_PROPEPH):", "$(RUST_OD):", "shard-reference:", *external):
         line = next(ln for ln in text.splitlines() if ln.startswith(rule))
         assert "check-data-dir" in line, rule

@@ -76,7 +76,7 @@ def test_the_script_names_every_missing_path_and_passes_when_all_exist(tmp_path)
 # (scripts/stage_channels.py). Every other results file its recipe reads must come with an artifact.
 STAGED = {f"validation_{c}{r}.json" for r in ("", "_radar") for c in (
     "python", "c", "cli", "core", "assist", "findorb", "oorb", "kete", "jorbit", "grss", "orbfit",
-    "layup", "adam-core", "adam-core-rust")}
+    "layup", "adam-core-rust")}
 MADE_BY_REDUCE = {"validation_core_merged.json", "validation_rust_merged.json",
                   "validation_catalog_od_compare.jsonl", "validation_summary.json"}
 

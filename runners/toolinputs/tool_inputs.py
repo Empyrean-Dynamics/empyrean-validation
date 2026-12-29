@@ -75,8 +75,8 @@ def attach_od_start(rows: list[dict], path: Path | str) -> int:
     """Set ``row["od_start"]`` (the start `strip-plan` drew) or ``row["od_start_error"]`` (why the
     object has none) on every orbit-determination row the sidecar covers.
 
-    GRSS and OrbFit cannot start a fit from observations alone, so the harness gives them an
-    IOD-sized random offset of JPL's orbit (`src/od_start.rs`), the same start for both, in each
+    GRSS has no initial orbit determination and OrbFit refines an orbit it is given, so the
+    harness gives them an IOD-sized random offset of JPL's orbit (`src/od_start.rs`), the same start for both, in each
     tool's own basis. A row the sidecar does not cover is left without either key and
     :func:`od_start_input` refuses it by name. Returns the number of rows set.
     """

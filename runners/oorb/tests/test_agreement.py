@@ -70,7 +70,7 @@ def _rows():
 
 
 def _plan_row(r):
-    inp = {"frame": "ecliptic_j2000", "origin": "sun", "time_scale": "tt", "distance_unit": "au", **r["input"]}
+    inp = {"frame": "ecliptic_j2000", "origin": "sun", "time_scale": "tdb", "distance_unit": "au", **r["input"]}
     return {"object": r["object"], "dt_days": r["dt_days"], "observer": r.get("observer"),
             "tool_inputs": {"oorb": inp}}
 

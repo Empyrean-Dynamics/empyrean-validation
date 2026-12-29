@@ -21,7 +21,7 @@ set -uo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
-tools="kete grss jorbit layup adam-core assist findorb oorb orbfit"
+tools="kete grss jorbit layup assist findorb oorb orbfit"
 channels="python c cli"
 do_cargo=1; do_python=1; with_build=0
 while [ $# -gt 0 ]; do

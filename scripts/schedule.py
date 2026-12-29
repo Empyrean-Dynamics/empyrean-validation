@@ -1036,7 +1036,7 @@ def heavy_leg_matrix(sched: dict) -> list[dict]:
 # ── external legs (S7) ──────────────────────────────────────────────────────
 #
 # Each external tool runs as one or more legs. A tool the external cost table
-# prices per object (jorbit, OrbFit, kete, adam-core, adam-core-rust) is cut by
+# prices per object (jorbit, OrbFit, kete, adam-core-rust) is cut by
 # object, longest object first, so no leg replays the whole catalog: jorbit died
 # of memory after 41 to 71 min on two hosted runs, OrbFit took 44 to 51, kete
 # with the sixteen SB441-N16 masses outran its 31-minute leg, and adam-core's
@@ -1053,7 +1053,7 @@ EXTERNAL_SCHEMA = 1
 # asks for (GitHub Actions usage limits, "Job execution time"). A leg's timeout
 # is capped at it, and a leg whose predicted wall reaches it is refused.
 JOB_LIMIT_MIN = 360
-EXTERNAL_TOOLS = ("assist", "findorb", "kete", "jorbit", "layup", "orbfit", "grss", "adam-core", "adam-core-rust")
+EXTERNAL_TOOLS = ("assist", "findorb", "kete", "jorbit", "layup", "orbfit", "grss", "adam-core-rust")
 # The comparator files a tool's leg writes, by stem (validation_<stem>.json).
 EXTERNAL_STEMS = {"findorb": ["findorb", "findorb_radar"], "grss": ["grss", "grss_radar"]}
 # A tool whose run exits nonzero only when every object failed: in a chunked run

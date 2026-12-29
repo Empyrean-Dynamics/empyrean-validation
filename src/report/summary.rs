@@ -1678,10 +1678,7 @@ mod tests {
     ) -> String {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("report.html");
-        // As the `report` command loads them: a placeholder orbit's find_orb offsets cleared.
-        let mut rows = rows.to_vec();
-        crate::schema::withhold_findorb_placeholder_propagations(&mut rows);
-        generate_report(&rows, cmps, &out, None, None, &[], &[], archive_timestamp).unwrap();
+        generate_report(rows, cmps, &out, None, None, &[], &[], archive_timestamp).unwrap();
         std::fs::read_to_string(&out).unwrap()
     }
 
@@ -1720,13 +1717,6 @@ mod tests {
             .find(close)
             .unwrap_or_else(|| panic!("`{close}` not found"));
         &html[a..b]
-    }
-
-    fn tool_row<'a>(card: &'a LflCard, slug: &str) -> &'a super::super::cards::LflRow {
-        std::iter::once(&card.empyrean)
-            .chain(&card.tools)
-            .find(|t| t.slug == slug)
-            .unwrap_or_else(|| panic!("{slug} is not on the card"))
     }
 
     // ───────── every card number equals the panel statistic it summarises ─────
@@ -1847,43 +1837,55 @@ mod tests {
         let (rows, cmps) = fixture();
         let html = render(&rows, &cmps, None);
         let d = summary_of_plain(&html);
-        let matrix = between(&html, "id=\"t1-speed-matrix\"", "</table>");
-        let matrix_row = |label: &str| -> Vec<String> {
-            let open = format!("<td class=\"gtool\">{label}</td>");
-            let i = matrix
-                .find(&open)
-                .unwrap_or_else(|| panic!("no matrix row `{label}`"));
-            let tr = &matrix[i..i + matrix[i..].find("</tr>").unwrap()];
-            let mut cells: Vec<String> = tr
-                .split("title=\"")
-                .skip(1)
-                .map(|c| c[..c.find('"').unwrap()].to_string())
-                .collect();
-            let n = between(tr, "<td class=\"cn-n\">", "</td>");
-            cells.push(n.split_whitespace().next().unwrap().to_string());
-            cells
-        };
-        for (slug, label) in [
-            ("empyrean", "empyrean · state only · detection off"),
-            ("kete", "kete"),
-            ("grss", "GRSS"),
+        for (id, card) in [
+            ("t2-prop-time", &d.cards.propagation_timing),
+            ("t2-eph-time", &d.cards.ephemeris_timing),
+            ("t2-od-time", &d.cards.orbit_determination_timing),
+            ("p2-prop-pop", &d.cards.propagation),
+            ("p2-eph-pop", &d.cards.ephemeris),
+            ("p2-od-pop", &d.cards.orbit_determination.accuracy),
         ] {
-            let t = tool_row(&d.cards.propagation_timing, slug);
-            let st = t.stat.as_ref().unwrap();
-            let m = matrix_row(label);
-            // p5, p50, p90 titles, then n.
-            assert_eq!(st.median_text, m[1], "{slug} median");
-            assert_eq!(st.p90_text, m[2], "{slug} p90");
-            assert_eq!(t.cells.to_string(), m[3], "{slug} n");
+            let table = between(&html, &format!("id=\"{id}\""), "</table>");
+            // Every tool of the card has a column, empyrean first, and no other tool has.
+            let labels: Vec<&str> = table
+                .split("<th>")
+                .skip(1)
+                .map(|t| &t[..t.find("</th>").unwrap()])
+                .collect();
+            let want: Vec<&str> = std::iter::once(&card.empyrean)
+                .chain(&card.tools)
+                .map(|t| t.label.as_str())
+                .chain(card.not_compared.iter().map(|(l, _)| l.as_str()))
+                .collect();
+            assert_eq!(labels, want, "{id}");
+            // The first row is each tool's median and object count on the card.
+            let all = between(table, "<td class=\"gtool\">all</td>", "</tr>");
+            let cells: Vec<&str> = all.split("<td").skip(1).collect();
+            for (t, cell) in std::iter::once(&card.empyrean)
+                .chain(&card.tools)
+                .zip(&cells)
+            {
+                let title = between(cell, "title=\"", "\"");
+                let (number, unit) = title.split_once(' ').unwrap();
+                let scale = match unit {
+                    "s" => 1e3,
+                    "m" | "µas" => 1e-3,
+                    _ => 1.0,
+                };
+                let shown = number.replace(',', "").parse::<f64>().unwrap() * scale;
+                let median = t.stat.as_ref().unwrap().median;
+                assert!(
+                    (shown - median).abs() <= 0.006 * median.abs(),
+                    "{id} {}: {title} against {median}",
+                    t.slug
+                );
+                assert!(
+                    cell.contains(&format!(">n {}<", t.objects)),
+                    "{id} {}: {cell}",
+                    t.slug
+                );
+            }
         }
-        // A tool with no propagation timing is not on the card.
-        assert!(
-            !d.cards
-                .propagation_timing
-                .tools
-                .iter()
-                .any(|t| t.slug == "findorb")
-        );
     }
 
     /// The channel-fidelity card's 4 x 3 cells equal the matrix's cells.
@@ -2215,13 +2217,30 @@ mod tests {
         }
     }
 
+    const SKY_DIFFERS: &str = "sky convention differs from Horizons astrometric: includes solar light \
+                               deflection; Horizons astrometric does not";
+
+    /// OpenOrb ran every ephemeris row and none is compared, as in a real run.
+    fn oorb_sky_not_compared(rows: &mut [ValidationResult]) {
+        for r in rows
+            .iter_mut()
+            .filter(|r| r.channel == "core" && r.test_type == "ephemeris")
+        {
+            r.oorb_time_ms = Some(5.0);
+            r.tool_unsupported
+                .get_or_insert_with(Default::default)
+                .insert("oorb".into(), SKY_DIFFERS.into());
+        }
+    }
+
     /// The three chips that replace the cards' footnotes: their text and counts, the partition
     /// (every refused row once, every no-reference row once, every not-compared tool and card
     /// pair on a line), and the cards printing none of it. Mutations: count one test type only
     /// and the refused total drops; skip a card in `not_compared_chip` and its pair is lost.
     #[test]
     fn the_footnotes_are_known_exceptions_chips_and_the_cards_print_none() {
-        let (rows, cmps) = fixture();
+        let (mut rows, cmps) = fixture();
+        oorb_sky_not_compared(&mut rows);
         let refused = vec![
             refused_row("Bennu", "ephemeris", 1.0, "empyrean FAIL (step 1 failed)"),
             refused_row("Bennu", "ephemeris", 2.0, "empyrean FAIL (step 2 failed)"),
@@ -2314,12 +2333,14 @@ mod tests {
             n2.detail
         );
 
-        // Not compared: find_orb on propagation and ephemeris, one line, one tool.
+        // Not compared: OpenOrb's sky positions, one line, one tool.
         let nc = chip(ExceptionKind::NotCompared);
         assert_eq!(nc.text, "1 tool not compared on a card");
         assert_eq!(
             nc.detail,
-            ["find_orb, propagation and ephemeris: propagates its own orbit fit, not JPL's state"]
+            [format!(
+                "OpenOrb, ephemeris and ephemeris timing: {SKY_DIFFERS}"
+            )]
         );
         // Partition: every (tool, card) pair of the cards is on a line.
         let pairs: usize = [
@@ -2599,21 +2620,13 @@ mod tests {
                 "{t} on propagation"
             );
         }
-        // find_orb propagates its own orbit fit: left out of the card's comparison, and named
-        // in Known exceptions, never on the card.
+        // find_orb propagates the catalog state like the others (`fo -v`): it is on the card.
         assert!(
             d.cards
                 .propagation
                 .tools
                 .iter()
-                .all(|x| x.slug != "findorb")
-        );
-        assert!(
-            d.cards
-                .propagation
-                .not_compared
-                .iter()
-                .any(|(l, _)| l == "find_orb")
+                .any(|x| x.slug == "findorb")
         );
         let lower = layer.to_lowercase();
         for word in ["better", "worse", "faster", "slower", "winner", "rank"] {
@@ -3348,7 +3361,8 @@ mod tests {
     /// not-on-the-card lines or the OrbFit seed text and its assert fails.
     #[test]
     fn the_pills_are_gone_and_every_fact_is_homed_below() {
-        let (rows, cmps) = fixture();
+        let (mut rows, cmps) = fixture();
+        oorb_sky_not_compared(&mut rows);
         let html = render(&rows, &cmps, None);
         let layer = between(&html, "<section class=\"vr-layer\"", "</section>");
         assert!(!layer.contains("vr-chip") && !layer.contains("vr-fold"));
@@ -3368,18 +3382,18 @@ mod tests {
         );
         // The declined radar rows, in empyrean's caveats.
         assert!(html.contains("<li>The core reference declined 2 radar rows.</li>"));
-        // find_orb is a row of dashes with its reason, in both Details.
+        // OpenOrb's sky positions are not Horizons' quantity: a row of dashes with the reason.
         assert!(
-            html.matches(
-                ">find_orb</td><td class=\"r1c\"><span title=\"propagates its own orbit fit"
-            )
-            .count()
-                >= 2
+            html.contains(">OpenOrb</td><td class=\"r1c\"><span title=\"sky convention differs"),
+            "OpenOrb's dash row"
         );
         // Radar-informed σ_eq is withheld with the run's reason, on the panel headline's hover.
         assert!(html.contains("σ_eq withheld, JPL used radar: Apophis ("));
         // The gravity model of every tool is in its section.
-        assert!(html.contains("<td>gravity model</td><td>DE440 + BC-405 (300)</td>"));
+        assert!(
+            html.contains("DE440 + JPL&#39;s 16 from BC-405 (fits: all 300)")
+                || html.contains("DE440 + JPL's 16 from BC-405 (fits: all 300)")
+        );
     }
 
     /// A two-observation no-fit cell says its fits vary run to run. Mutation: drop the
@@ -3406,7 +3420,7 @@ mod tests {
     /// recorded text is replaced and this fails.
     #[test]
     fn orbfits_settings_are_what_the_runner_recorded() {
-        const SEED: &str = "an IOD-sized random offset of JPL's orbit (never JPL's orbit), made heliocentric (epoch in TT) by empyrean before the run; OrbFit refits a prior and cannot start from observations alone, so it needed help to start";
+        const SEED: &str = "an IOD-sized random offset of JPL's orbit (never JPL's orbit), made heliocentric (epoch in TT) by empyrean before the run; neofit2.x refits a prior orbit, so it needed help to start";
         let (mut rows, cmps) = fixture();
         for r in rows.iter_mut().filter(|r| r.channel == "core") {
             r.orbfit_rms_arcsec = Some(0.5);
@@ -3425,6 +3439,6 @@ mod tests {
             "an OrbFit subsection"
         );
         assert!(!html.contains("the catalog state made heliocentric"));
-        assert!(html.contains("OrbFit refits a prior and cannot start from observations alone, so it needed help to start"));
+        assert!(html.contains("neofit2.x refits a prior orbit, so it needed help to start"));
     }
 }

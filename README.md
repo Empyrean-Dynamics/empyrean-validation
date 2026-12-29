@@ -75,15 +75,14 @@ plan; their results are folded onto the core channel's rows.
 |------|--------|---------------|------------------|
 | [JPL](https://ssd.jpl.nasa.gov/) | NASA JPL SSD: Horizons and SBDB, one solution in two views | propagation and ephemeris (Horizons truth); orbit determination: JPL's reported fit quality (normalized rms as reduced χ², n_obs) and the fitted orbit and covariance (SBDB) | always |
 | [ASSIST](https://github.com/matthewholman/assist) | Holman et al., ephemeris-driven REBOUND (pinned 1.2.3, rebound 4.6.0) | propagation (f64 and first-order STM modes), timing | yes |
-| [find_orb](https://github.com/Bill-Gray/find_orb) | Bill Gray / Project Pluto | orbit determination and fitted orbits; propagation and ephemeris of its own fitted orbit (fit, then propagate); **radar OD** | yes |
+| [find_orb](https://github.com/Bill-Gray/find_orb) | Bill Gray / Project Pluto | propagation, ephemeris, orbit determination; **radar OD** | yes |
 | [GRSS](https://github.com/rahil-makadia/grss) | Makadia et al., small-body propagation and OD with radar | propagation, ephemeris, orbit determination (χ², reduced χ², rms, n_obs), **radar OD** (delay and Doppler residuals) | yes |
-| [adam-core](https://github.com/B612-Asteroid-Institute/adam_core) | Asteroid Institute, the released adam-core and adam-assist (ASSIST) | propagation, ephemeris, orbit determination (public `CORE_OD_V1` profile) | yes (`WITH_ADAM_CORE=` skips it) |
-| [adam-core (Rust API)](https://crates.io/crates/adam_core) | Asteroid Institute, the same release through its public Rust crates (`adam_core` 0.8.0 + `adam_assist` 0.7.0) | propagation, ephemeris, orbit determination (public `CORE_OD_V1` profile), every file from the registered set | yes (`WITH_ADAM_CORE_RUST=` skips it) |
+| [adam-core](https://crates.io/crates/adam_core) | Asteroid Institute, the released adam-core and adam-assist (ASSIST) through its public Rust crates (`adam_core` 0.8.0 + `adam_assist` 0.7.0) | propagation, ephemeris, orbit determination (public `CORE_OD_V1` profile), every file from the registered set | yes (`WITH_ADAM_CORE_RUST=` skips it) |
 | [layup](https://github.com/Smithsonian/layup) | Holman / Smithsonian, an ASSIST-backed orbit fitter | orbit determination (χ², reduced χ², n_obs, convergence) | yes (`WITH_LAYUP=` skips it) |
 | [OrbFit](http://adams.dm.unipi.it/orbfit/) | OrbFit Consortium / MPC, `neofit2.x` from the MPC's Docker image | orbit determination with CMC2003 rejection, refit from the plan's initial condition | yes (`WITH_ORBFIT=` skips it) |
 | [kete](https://github.com/dahlend/kete) | Dar Dahlen | propagation, ephemeris, orbit determination | yes |
-| [jorbit](https://github.com/ben-cassese/jorbit) | Ben Cassese, JAX-based | propagation and geocentric ephemeris (gravity only) | yes |
-| [OpenOrb](https://github.com/oorb/oorb) | Granvik et al., University of Helsinki | propagation, ephemeris (n-body with its BC430 asteroid perturbers, seeded from the registered DE440 Sun state) | yes (`WITH_OORB=` skips it) |
+| [jorbit](https://github.com/ben-cassese/jorbit) | Ben Cassese, JAX-based | propagation and ephemeris from every site (A1 to A3 under the inverse-square law, no delay) | yes |
+| [OpenOrb](https://github.com/oorb/oorb) | Granvik et al., University of Helsinki | propagation, ephemeris (n-body with the sixteen SB441-N16 asteroids from its BC430 files, seeded from the registered DE440 Sun state) | yes (`WITH_OORB=` skips it) |
 
 **JPL is one source of truth in two views.** SBDB supplies the initial
 conditions, the fitted orbit and covariance, and JPL's own reported fit

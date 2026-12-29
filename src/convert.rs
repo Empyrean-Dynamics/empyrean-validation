@@ -435,6 +435,12 @@ pub struct ToolInput {
     pub target_mjd: f64,
     /// The target epoch as an MJD in UTC, for tools whose ephemeris task takes UTC.
     pub target_mjd_utc: Option<f64>,
+    /// On an ephemeris row of a tool whose contract takes it
+    /// ([`crate::adapter::ToolContract::takes_observer_position`]): the observer's position at
+    /// the target epoch, ICRF about the SSB, au, from the engine (an MPC site's own position, the
+    /// geocentre for code 500). The runner hands it to the tool and computes no observer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observer_ssb_au: Option<[f64; 3]>,
     pub pos: [f64; 3],
     /// au/day.
     pub vel: [f64; 3],
@@ -576,8 +582,22 @@ mod engine {
                 .iter()
                 .filter(|a| a.contract.starts_from_state)
             {
-                let input = (a.convert_inputs)(&catalog, &self.engine)
+                let mut input = (a.convert_inputs)(&catalog, &self.engine)
                     .map_err(|e| format!("{}: {e}", a.contract.id))?;
+                // A tool that takes the observer's position is handed the engine's, never one it
+                // computes: the ephemeris rows only, at the target epoch, for the row's own site.
+                if a.contract.takes_observer_position && row.test_type == "ephemeris" {
+                    let code = row.observer.as_deref().ok_or_else(|| {
+                        format!(
+                            "{}: an ephemeris row with no observer code cannot be given an observer position",
+                            a.contract.id
+                        )
+                    })?;
+                    input.observer_ssb_au = Some(
+                        crate::adapter::Engine::observer_ssb_au(&self.engine, code, row.t_mjd_tdb)
+                            .map_err(|e| format!("{}: {e}", a.contract.id))?,
+                    );
+                }
                 out.insert(a.contract.id.to_string(), input);
             }
             Ok(Some(out))
@@ -966,7 +986,7 @@ mod tests {
             row.ic_pos_au = Some([p[0], p[1], p[2]]);
             row.ic_vel_au_d = Some([0.0, 0.0, 0.0]);
             let inputs = InputPreparer::new(&ctx).inputs(&row).unwrap().unwrap();
-            let a = &inputs["adam-core"];
+            let a = &inputs["adam-core-rust"];
             assert_eq!(
                 (a.frame.as_str(), a.origin.as_str()),
                 ("ecliptic_j2000", "ssb")
@@ -1016,6 +1036,85 @@ mod tests {
                     (utc - want).abs() * 86_400.0 < 0.002,
                     "MJD {mjd}: utc {utc} vs {want} ({} s)",
                     (utc - want) * 86_400.0
+                );
+            }
+        }
+
+        /// An ephemeris row's jorbit input carries the engine's own observer position for the row's
+        /// site, ICRF about the SSB: the geocentre for `500`, a ground site offset from it by the
+        /// Earth's radius or less, and nothing on a propagation row or for a tool that computes
+        /// its own observer. Mutation: leave `observer_ssb_au` unset, take the site from another
+        /// code, or fill it on every tool, and this fails.
+        #[test]
+        fn a_jorbit_ephemeris_row_carries_the_engines_observer_position() {
+            let ctx = ctx();
+            let t = 60030.0;
+            let make = |test_type: &str, observer: Option<&str>| {
+                let mut row = crate::schema::ValidationResult::empty();
+                row.epoch_mjd_tdb = 60000.0;
+                row.t_mjd_tdb = t;
+                row.test_type = test_type.to_string();
+                row.observer = observer.map(str::to_string);
+                row.ic_pos_au = Some([1.0, 0.2, 0.1]);
+                row.ic_vel_au_d = Some([0.0, 0.017, 0.0]);
+                row
+            };
+            let at = |code: &str| {
+                let got = ctx
+                    .get_observers(
+                        &[code],
+                        &[empyrean::Epoch::from_mjd_tdb(t)],
+                        empyrean::Frame::ICRF,
+                        empyrean::Origin::SSB,
+                    )
+                    .unwrap();
+                got[0].position
+            };
+            let mut seen = Vec::new();
+            for code in ["500", "F51", "W84"] {
+                let inputs = InputPreparer::new(&ctx)
+                    .inputs(&make("ephemeris", Some(code)))
+                    .unwrap()
+                    .unwrap();
+                let got = inputs["jorbit"]
+                    .observer_ssb_au
+                    .expect("the observer position");
+                assert_eq!(got, at(code), "{code}");
+                seen.push(got);
+                for (tool, input) in &inputs {
+                    assert!(
+                        tool == "jorbit" || input.observer_ssb_au.is_none(),
+                        "{tool} computes its own observer"
+                    );
+                }
+            }
+            // The geocentre is the Earth's centre: about 1 au from the SSB; a ground site is the
+            // Earth's radius (4.3e-5 au) or less from it, and two sites differ.
+            let dist = |a: [f64; 3], b: [f64; 3]| {
+                ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+            };
+            assert!((0.98..1.02).contains(&dist(seen[0], [0.0; 3])));
+            for site in &seen[1..] {
+                let off = dist(*site, seen[0]);
+                assert!(off > 1e-6 && off < 4.3e-5, "{off}");
+            }
+            assert!(dist(seen[1], seen[2]) > 1e-6);
+            // A propagation row has no observer to hand over.
+            let inputs = InputPreparer::new(&ctx)
+                .inputs(&make("propagation", None))
+                .unwrap()
+                .unwrap();
+            assert!(inputs.values().all(|i| i.observer_ssb_au.is_none()));
+            // An ephemeris row without a site is refused by name, never given the geocentre.
+            let err = InputPreparer::new(&ctx)
+                .inputs(&make("ephemeris", None))
+                .unwrap_err();
+            assert!(err.contains("no observer code"), "{err}");
+            for code in ["500", "F51", "W84"] {
+                let p = at(code);
+                eprintln!(
+                    "OBSERVER {code} {t} {:.17e} {:.17e} {:.17e}",
+                    p[0], p[1], p[2]
                 );
             }
         }

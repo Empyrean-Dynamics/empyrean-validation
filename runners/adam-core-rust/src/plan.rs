@@ -60,7 +60,7 @@ fn vec3(row: &Value, key: &str) -> Result<[f64; 3], String> {
 /// R0, NM, NN, NK) but no Marsden time delay, so a row with a non-zero
 /// `ic_non_grav_dt` runs without it and says so. A row with A-terms and no g(r)
 /// takes the standard asteroid law g = 1/r² (alpha 1, r0 1, m 2, n 0, k 0), which
-/// is the definition of that law, as the Python channel does.
+/// is the definition of that law.
 pub fn nongrav(
     row: &Value,
 ) -> (

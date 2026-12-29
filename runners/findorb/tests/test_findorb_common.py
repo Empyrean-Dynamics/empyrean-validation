@@ -1,13 +1,15 @@
-"""Tests for the find_orb settings module and the two runners that share it.
+"""Tests for the find_orb settings module and the runners that share it.
 
 Pure Python (stdlib + pytest); no find_orb binary needed:
 
-    runners/adam-core/.venv/bin/python -m pytest runners/findorb/tests -q
+    python -m pytest runners/findorb/tests -q
 """
 
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
 import subprocess
 import sys
@@ -22,6 +24,7 @@ MPC_FMT = RUNNER / "build" / "lunar" / "mpc_fmt.cpp"  # find_orb's catalog-name 
 sys.path.insert(0, str(RUNNER))
 
 import findorb_common as FC  # noqa: E402
+import findorb_state as FS  # noqa: E402
 import run_findorb as OD  # noqa: E402
 import run_findorb_walk as WALK  # noqa: E402
 
@@ -463,57 +466,6 @@ def test_an_unreadable_config_directory_is_skipped_not_raised(monkeypatch, tmp_p
     assert found is None or not str(found).startswith(str(denied))
 
 
-def test_a_value_is_written_only_for_a_row_the_plan_carries():
-    """find_orb is asked for every epoch at every observer at once. Hosted run 4: it wrote 60
-    ephemeris values for rows the plan dropped (empyrean's engine refused 1I, 2I and 3I at -15
-    and -10 years), which matched no row and failed ci-check as UNMATCHED."""
-    planned = {
-        ("propagation", "1I/'Oumuamua", -5475.0, None),
-        ("ephemeris", "1I/'Oumuamua", -1825.0, "500"),
-    }
-    assert OD.planned_record(planned, "propagation", "1I/'Oumuamua", -5475.0)
-    assert OD.planned_record(planned, "ephemeris", "1I/'Oumuamua", -1825.0, "500")
-    # The refused ephemeris row, and an observer the plan does not carry at a planned epoch.
-    assert not OD.planned_record(planned, "ephemeris", "1I/'Oumuamua", -5475.0, "500")
-    assert not OD.planned_record(planned, "ephemeris", "1I/'Oumuamua", -1825.0, "F51")
-    # With no plan, every value is written.
-    assert OD.planned_record(None, "ephemeris", "1I/'Oumuamua", -5475.0, "500")
-
-
-def test_both_ephemeris_stage_writers_ask_the_plan():
-    src = (RUNNER / "run_findorb.py").read_text()
-    assert 'planned_record(planned, "propagation", obj_name, dt)' in src
-    assert 'planned_record(planned, "ephemeris", obj_name, dt, code)' in src
-
-
-def test_main_plans_an_ephemeris_row_with_its_observer_and_a_propagation_row_without_one():
-    """`main()` builds the set of rows the plan carries with `plan_spec`: an ephemeris row is
-    keyed by its observer (find_orb is asked per site), a propagation row by `None` (a
-    geocentric state has no observer). A row that is neither, or an ephemeris row with no
-    observer, is not planned: no value of find_orb's would have a row to land on."""
-    rows = [
-        {"object": "Eros", "test_type": "propagation", "dt_days": 30.0, "epoch_mjd_tdb": 60000.0},
-        {"object": "Eros", "test_type": "ephemeris", "dt_days": 30.0, "observer": "F51"},
-        {"object": "Eros", "test_type": "ephemeris", "dt_days": 30.0, "observer": "500"},
-        {"object": "Eros", "test_type": "ephemeris", "dt_days": 60.0, "observer": None},
-        {"object": "Eros", "test_type": "orbit_determination", "dt_days": 0.0},
-    ]
-    planned, epochs, dts, observers = OD.plan_spec(rows)
-    assert planned == {
-        ("propagation", "Eros", 30.0, None),
-        ("ephemeris", "Eros", 30.0, "F51"),
-        ("ephemeris", "Eros", 30.0, "500"),
-    }
-    assert (epochs, dts, observers) == ({"Eros": 60000.0}, {"Eros": [30.0]}, ["500", "F51"])
-    # The same keys `planned_record` is asked with.
-    assert OD.planned_record(planned, "ephemeris", "Eros", 30.0, "F51")
-    assert OD.planned_record(planned, "propagation", "Eros", 30.0)
-    assert not OD.planned_record(planned, "propagation", "Eros", 30.0, "F51")
-    # main() builds its set with it and nothing else.
-    src = (RUNNER / "run_findorb.py").read_text()
-    assert "planned, plan_epoch, plan_dts, plan_obs_codes = plan_spec(plan_rows)" in src
-
-
 def test_the_settings_state_that_the_timer_includes_program_start_up(tmp_path):
     """find_orb has no library interface: its timer surrounds the whole process, and the settings
     say so in one line. Mutation: drop the `timer` key and this fails."""
@@ -538,3 +490,102 @@ def test_only_the_objects_the_plan_fits_are_fitted() -> None:
     recipe = (REPO / "Makefile").read_text().split("\nrun-findorb:")[1].split("\n\n")[0]
     calls = recipe.split("run_findorb.py")[1:]
     assert len(calls) == 2 and all("--plan $(PLAN)" in c for c in calls)
+
+
+# ── the supplied state, against the real binary ─────────────
+
+# The catalog state and JPL Horizons' answer, heliocentric, equatorial J2000, au and au/day, MJD TDB.
+EROS = {
+    "epoch": 53311.0, "target": 53341.0,
+    "pos": [0.37397426111757237, 0.9771563321928913, 0.6227690580155225],
+    "vel": [-0.016400890707975936, 0.0036570073373130337, -0.000882002147904752],
+    "want": [-0.13384115376630767, 1.0085177965688057, 0.5489369228612976],
+    "ng": (0.0, 0.0, 0.0),
+    # Astrometric, geocentric (code 500), degrees.
+    "radec": (161.393406154, 19.991060129),
+}
+APOPHIS = {
+    "epoch": 59215.0, "target": 59580.0,
+    "pos": [-0.4098530841678245, 0.9070198866055368, 0.3267919471109773],
+    "vel": [-0.01507552412165599, -0.0037135599277301813, -0.0017618679872439908],
+    "want": [-0.9100334028712797, 0.5838025425934249, 0.19399906636136235],
+    "ng": (5e-13, -2.901766637153165e-14, 0.0),
+}
+
+VESTA = {
+    "epoch": 58849.0, "target": 58879.0,
+    "pos": [1.2436054616771273, 2.1338704059251263, 0.6874866847792291],
+    "vel": [-0.008779290950360752, 0.004462599423330408, 0.002927653651035032],
+    "want": [0.9711255810145145, 2.2505995115332382, 0.7696743871181623],
+    "ng": (0.0, 0.0, 0.0),
+}
+
+
+def _state_run(tmp_path, monkeypatch, body, name, *, kind="propagation", ng=None, extra=None):
+    """The real `fo` from `body`'s state; needs the leg's build and its registered data."""
+    if not MPC_FMT.is_file():
+        pytest.skip("find_orb source not built (runners/findorb/setup.sh)")
+    data = os.environ.get("FINDORB_DATA_DIR")
+    assert data, "find_orb is built here: set FINDORB_DATA_DIR to its folder of the third-party set"
+    if extra is not None:
+        monkeypatch.setattr(FS, "ENVIRON_EXTRA", extra)
+    a = body["ng"] if ng is None else ng
+    row = {
+        "object": "x", "test_type": kind, "dt_days": body["target"] - body["epoch"], "observer": "500",
+        "ic_a1": a[0], "ic_a2": a[1], "ic_a3": a[2], "propagation_uncertainty": None,
+        "ic_g_alpha": 1.0, "ic_g_r0": 1.0, "ic_g_m": 2.0, "ic_g_n": 5.093, "ic_g_k": 0.0,
+        "tool_inputs": {"findorb": {
+            "frame": "icrf", "origin": "sun", "time_scale": "tdb", "distance_unit": "au",
+            "epoch_mjd": body["epoch"], "target_mjd": body["target"], "target_mjd_utc": None,
+            "pos": body["pos"], "vel": body["vel"],
+        }},
+    }
+    # The number comes from the object's fixture; "DUMMY" is what an unnumbered one is called.
+    tmp_path.mkdir(exist_ok=True)
+    perm = "" if name == "DUMMY" else name
+    (tmp_path / "x.psv").write_text(f"permID |provID|obsTime\n{perm} | |2004-11-02\n")
+    cfg = FC.stage_cfg_dir(tmp_path, Path(data), debiasing=True)
+    n, (rec,) = OD.state_records([row], OD.FO_BINARY, cfg, Path(data), tmp_path)
+    assert n == 1, rec
+    return rec
+
+
+def _metres(rec, body):
+    return math.dist(rec["fo_native"]["pos"], body["want"]) * 149_597_870_700.0
+
+
+def test_find_orb_propagates_a_supplied_state_without_fitting(tmp_path, monkeypatch):
+    """Measured: 0.3 m from Horizons after 30 days. The bound also fails the TT conversion (17 m)."""
+    assert _metres(_state_run(tmp_path, monkeypatch, EROS, "433"), EROS) < 3.0
+
+
+def test_the_state_stage_integrates_with_jpls_sixteen_and_a_fit_with_find_orbs_own():
+    src = (RUNNER / "run_findorb.py").read_text()
+    assert "environ_lines(debiasing=True, pert_list=FC.JPL_SIXTEEN, extra=FS.ENVIRON_EXTRA)" in src
+    assert "lines = FC.environ_lines(debiasing=True)\n" in src, "the fit keeps find_orb's default"
+    assert len(FC.JPL_SIXTEEN.split(",")) == 16
+
+
+def test_find_orb_leaves_a_body_out_of_its_own_forces_by_its_number(tmp_path, monkeypatch):
+    """Vesta is one of the sixteen. Under its number it does not attract itself; under another name
+    it does, and ends far from Horizons after 30 days."""
+    assert _metres(_state_run(tmp_path, monkeypatch, VESTA, "4"), VESTA) < 5.0
+    assert _metres(_state_run(tmp_path / "b", monkeypatch, VESTA, "DUMMY"), VESTA) > 10_000.0
+
+
+def test_find_orb_holds_jpls_a_terms(tmp_path, monkeypatch):
+    """Measured on Apophis after a year: 22 m with A1 and A2, 1258 m without."""
+    assert _metres(_state_run(tmp_path, monkeypatch, APOPHIS, "99942"), APOPHIS) < 50.0
+    assert _metres(_state_run(tmp_path / "b", monkeypatch, APOPHIS, "99942", ng=(0.0, 0.0, 0.0)), APOPHIS) > 1000.0
+
+
+def test_find_orbs_light_bending_can_be_turned_off(tmp_path, monkeypatch):
+    """Measured on Eros: 0.008 mas from Horizons' astrometric place with it off, 2.8 mas with it on."""
+    def mas(rec):
+        ra, dec = EROS["radec"]
+        s = rec["fo_native_sky"]
+        return 3.6e6 * math.hypot((s["ra"] - ra) * math.cos(math.radians(dec)), s["dec"] - dec)
+
+    assert mas(_state_run(tmp_path, monkeypatch, EROS, "433", kind="ephemeris")) < 0.05
+    on = tuple(ln for ln in FS.ENVIRON_EXTRA if not ln.startswith("DISABLE_LIGHT_BENDING"))
+    assert mas(_state_run(tmp_path / "b", monkeypatch, EROS, "433", kind="ephemeris", extra=on)) > 1.0

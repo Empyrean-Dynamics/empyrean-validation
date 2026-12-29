@@ -178,6 +178,10 @@ pub struct DroppedRow {
     #[serde(flatten)]
     pub id: RowId,
     pub reason: String,
+    /// The time the engine's call took before it failed, ms: a failed attempt is timed like any
+    /// other (the protocol of every tool). Absent on a row the engine was never called for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_ms: Option<f64>,
 }
 
 /// `<output>.dropped.json` beside the main output.
@@ -339,6 +343,7 @@ mod tests {
         let d = DroppedRow {
             id: p(1.0),
             reason: "engine FAIL (x)".into(),
+            time_ms: None,
         };
         let v = serde_json::to_value(&d).unwrap();
         assert_eq!(v["object"], "A");
@@ -354,6 +359,7 @@ mod tests {
         let dropped = vec![DroppedRow {
             id: p(2.0),
             reason: "r".into(),
+            time_ms: None,
         }];
         check_accounted(&c, Some(&sel), &[p(1.0).key(), p(3.0).key()], &dropped).unwrap();
     }
@@ -372,6 +378,7 @@ mod tests {
         let dropped = vec![DroppedRow {
             id: p(1.0),
             reason: "r".into(),
+            time_ms: None,
         }];
         let err = check_accounted(&c, None, &[p(1.0).key()], &dropped).unwrap_err();
         assert!(err.contains("both emitted and dropped"), "{err}");

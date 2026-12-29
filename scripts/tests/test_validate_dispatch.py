@@ -94,7 +94,7 @@ def test_the_workflows_own_defaults_pass():
         "HEAVY_MIN_S": "",
         "CHANNEL_LEGS": "50",
         "REFERENCE_LEGS": "10",
-        "EXTERNAL_TOOLS": "assist,findorb,oorb,kete,jorbit,layup,adam-core,adam-core-rust,orbfit,grss",
+        "EXTERNAL_TOOLS": "assist,findorb,oorb,kete,jorbit,layup,adam-core-rust,orbfit,grss",
         "EXTERNAL_LEG_TARGET_MIN": "",
         "TIER": "standard",
         "SUPERSEDE_RELEASE": "",

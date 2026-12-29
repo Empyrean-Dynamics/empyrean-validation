@@ -1363,13 +1363,9 @@ pub struct ValidationResult {
     pub findorb_n_obs_used: Option<u32>,
     /// find_orb observation count rejected.
     pub findorb_n_obs_rejected: Option<u32>,
-    // find_orb propagation + ephemeris reference: find_orb's own FITTED
-    // orbit propagated by find_orb to the plan's epochs (fit-then-propagate
-    // — NOT a replay of the plan's initial conditions like ASSIST/OpenOrb),
-    // via fo's state-vector and observables ephemerides.
-    /// |find_orb − Horizons| in km. Propagation rows. fo's geocentric
-    /// equatorial-J2000 geometric vector converted to SSB with Earth's
-    /// DE440 state at the merge step.
+    // find_orb propagation + ephemeris reference: the plan's initial conditions
+    // propagated by find_orb with no fit (`fo -v`), as every other tool's.
+    /// |find_orb − Horizons| in km. Propagation rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub findorb_vs_horizons_km: Option<f64>,
     /// |empyrean − find_orb| in km. Propagation rows.
@@ -1387,10 +1383,8 @@ pub struct ValidationResult {
     /// find_orb range diff vs Horizons (km). Ephemeris rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub findorb_d_rho_km: Option<f64>,
-    /// find_orb OD fit wall clock (ms). Per-fit subprocess cost including
-    /// the full astrometry pipeline — NOT comparable to per-row propagation
-    /// times (fo's marginal per-epoch propagation cost is ~0; the ~5-8 s
-    /// invocation toll dominates).
+    /// find_orb wall clock (ms): one `fo` process, start-up included, per fit and per
+    /// propagation or ephemeris row (it has no library interface).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub findorb_time_ms: Option<f64>,
     /// kete wall clock per row (ms). In-process (Rust core).
@@ -1513,93 +1507,47 @@ pub struct ValidationResult {
     pub layup_time_ms: Option<f64>,
 
     // ── adam-core external reference ────────────────────────────────
-    // Propagation + ephemeris + OD reference. The released adam-core 0.8.0 with
-    // adam-assist 0.7.0 (ASSIST), OD through the public CORE_OD_V1 profile; its
-    // missing per-observation sigmas are filled by the suite's shared public
-    // Veres 2017 model. Populated by `merge-external` from the adam-core runner.
-    /// adam-core propagated position vs JPL Horizons (km). Compare to
-    /// `emp_vs_horizons_km`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_vs_horizons_km: Option<f64>,
-    /// adam-core ephemeris angular separation from Horizons (arcsec).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_separation_arcsec: Option<f64>,
-    /// adam-core ephemeris RA offset from Horizons, cos(dec) applied (arcsec).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_d_ra_arcsec: Option<f64>,
-    /// adam-core ephemeris Dec offset from Horizons (arcsec).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_d_dec_arcsec: Option<f64>,
-    /// adam-core ephemeris range offset from Horizons (km).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_d_rho_km: Option<f64>,
-    /// adam-core wall clock per row (ms): per call for propagation/ephemeris,
-    /// per fit for OD.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_time_ms: Option<f64>,
-    /// adam-core post-fit chi-square (CORE_OD_V1, after the suite's sigma fill).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_chi2: Option<f64>,
-    /// adam-core reduced chi-square.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_reduced_chi2: Option<f64>,
-    /// adam-core observations used by the fit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_n_obs_used: Option<u32>,
-    /// adam-core observations rejected by its cmc2003 outlier stage.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_n_obs_rejected: Option<u32>,
-    /// Whether adam-core's fit converged (`FittedOrbits.success`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_converged: Option<bool>,
-    /// Observations counted per sigma source on an OD row:
-    /// `reported`, `filled` and `filled_by_level.*` (station / catalog /
-    /// no_catalog / catalog_unrecognized), as the runner measured them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_sigma_source: Option<std::collections::BTreeMap<String, serde_json::Value>>,
-
-    // ── adam-core external reference, Rust API ──────────────────────
-    // The same adam-core release (0.8.0) run through its public Rust crates
-    // instead of its PyPI wheels: adam_core for OD, observers, SPICE and time,
-    // adam_assist 0.7.0 for ASSIST propagation, every file from the
-    // `adam-core-rust/` folder of the third-party tool set. The fields mirror the
-    // `adam_core_*` block one for one. Populated by `merge-external` from
-    // runners/adam-core-rust.
-    /// adam-core (Rust API) propagated position vs JPL Horizons (km).
+    // Propagation + ephemeris + OD reference. The released adam-core 0.8.0 run
+    // through its public Rust crates: adam_core for OD, observers, SPICE and
+    // time, adam_assist 0.7.0 for ASSIST propagation, every file from the
+    // `adam-core-rust/` folder of the third-party tool set. Populated by
+    // `merge-external` from runners/adam-core-rust. The field names keep the
+    // `adam_core_rust_` prefix: published result files carry it.
+    /// adam-core propagated position vs JPL Horizons (km).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adam_core_rust_vs_horizons_km: Option<f64>,
-    /// adam-core (Rust API) ephemeris angular separation from Horizons (arcsec).
+    /// adam-core ephemeris angular separation from Horizons (arcsec).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adam_core_rust_separation_arcsec: Option<f64>,
-    /// adam-core (Rust API) ephemeris RA offset from Horizons, cos(dec) applied (arcsec).
+    /// adam-core ephemeris RA offset from Horizons, cos(dec) applied (arcsec).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adam_core_rust_d_ra_arcsec: Option<f64>,
-    /// adam-core (Rust API) ephemeris Dec offset from Horizons (arcsec).
+    /// adam-core ephemeris Dec offset from Horizons (arcsec).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adam_core_rust_d_dec_arcsec: Option<f64>,
-    /// adam-core (Rust API) ephemeris range offset from Horizons (km).
+    /// adam-core ephemeris range offset from Horizons (km).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adam_core_rust_d_rho_km: Option<f64>,
-    /// adam-core (Rust API) wall clock per row (ms): per call for
+    /// adam-core wall clock per row (ms): per call for
     /// propagation/ephemeris, per `run_od` for OD.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adam_core_rust_time_ms: Option<f64>,
-    /// adam-core (Rust API) post-fit chi-square (CORE_OD_V1, after the suite's sigma fill).
+    /// adam-core post-fit chi-square (CORE_OD_V1, after the suite's sigma fill).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adam_core_rust_chi2: Option<f64>,
-    /// adam-core (Rust API) reduced chi-square.
+    /// adam-core reduced chi-square.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adam_core_rust_reduced_chi2: Option<f64>,
-    /// adam-core (Rust API) observations used by the fit.
+    /// adam-core observations used by the fit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adam_core_rust_n_obs_used: Option<u32>,
-    /// adam-core (Rust API) observations rejected by its cmc2003 outlier stage.
+    /// adam-core observations rejected by its cmc2003 outlier stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adam_core_rust_n_obs_rejected: Option<u32>,
-    /// Whether adam-core's (Rust API) refinement converged.
+    /// Whether adam-core's refinement converged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adam_core_rust_converged: Option<bool>,
-    /// Observations counted per sigma source on an OD row, as for `adam_core_sigma_source`.
+    /// Observations counted per sigma source on an OD row, as for `adam_core_rust_sigma_source`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adam_core_rust_sigma_source: Option<std::collections::BTreeMap<String, serde_json::Value>>,
 
@@ -1773,88 +1721,17 @@ pub struct ValidationResult {
     // field is the same name, except find_orb's `fo_` prefix (`findorb_`) and
     // ASSIST's unprefixed keys (`assist_`).
 
-    // adam-core (Python package)
-    /// adam-core propagated position at `t_mjd_tdb` (au), ICRF equatorial, SSB-
-    /// centred (propagation rows). `adam_core_vs_horizons_km` is its distance to
-    /// `ref_pos_au`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_pos_au: Option<[f64; 3]>,
-    /// adam-core's own label for the force model it ran, on every row it ran (e.g.
-    /// `planets+SB441-n16`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_force_model: Option<String>,
-    /// adam-core propagator label with its integrator settings, as the runner
-    /// recorded it (e.g. `adam_assist 0.7.0 (eps=1e-06, adaptive_mode=1)`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_propagator: Option<String>,
-    /// ASSIST IAS15 `epsilon` this row ran with (the shipped default is 1e-6).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_epsilon: Option<f64>,
-    /// ASSIST IAS15 `adaptive_mode` this row ran with (the shipped default is 1).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_adaptive_mode: Option<u32>,
-    /// The OD profile's model stack, by class name (e.g.
-    /// `Efcc18CatalogBiasCorrection`, `NightlyBatchDeweighting`); OD rows.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_models: Option<Vec<String>>,
-    /// adam-core OD profile name (e.g. `CORE_OD_V1`); OD rows.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_profile: Option<String>,
-    /// Name of the shared public sigma-fill model that supplied missing per-
-    /// observation sigmas (`Veres2017SigmaFill`); the counts are in
-    /// `adam_core_sigma_source`. OD rows.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_sigma_fill: Option<String>,
-    /// Observations at space-based stations dropped before the fit, counted and
-    /// never silent; OD rows.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_n_obs_dropped_spacebased: Option<u32>,
-    /// MPC codes of the space-based stations whose observations were dropped; OD
-    /// rows where any were.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_dropped_stations: Option<Vec<String>>,
-    /// The fit's `status_code` as adam-core reports it, kept as the string the
-    /// runner wrote; OD rows where a fit ran.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_status_code: Option<String>,
-    /// Iterations the fit ran; OD rows where a fit ran.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_iterations: Option<u32>,
-    /// Length of the fitted observation arc (days); OD rows where a fit ran.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_arc_length_days: Option<f64>,
-    /// Fitted state `[x, y, z, vx, vy, vz]` at `adam_core_epoch_mjd_tdb`:
-    /// barycentric (SSB) Cartesian, ICRF equatorial, au and au/day.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_state_bcart_eq: Option<[f64; 6]>,
-    /// Epoch of the fitted state, MJD TDB (the fit's epoch converted through adam-
-    /// core's own time scales).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_epoch_mjd_tdb: Option<f64>,
-    /// 6x6 covariance of the fitted state, in the same frame and units as
-    /// `adam_core_state_bcart_eq` (au and au/day).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_cov: Option<[[f64; 6]; 6]>,
-    /// The object's OD run hit the runner's wall-clock cap and was stopped; the row
-    /// names the cap in `tool_unsupported`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_timed_out: Option<bool>,
-    /// Wall clock of the whole per-object OD run (s): process start, data loading
-    /// and the fit. `adam_core_time_ms` is the `run_od` call alone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adam_core_wall_s: Option<f64>,
-
-    // adam-core (Rust API)
-    /// adam-core (Rust API) propagated position at `t_mjd_tdb` (au), ICRF
+    // adam-core
+    /// adam-core propagated position at `t_mjd_tdb` (au), ICRF
     /// equatorial, SSB-centred (propagation rows). `adam_core_rust_vs_horizons_km`
     /// is its distance to `ref_pos_au`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adam_core_rust_pos_au: Option<[f64; 3]>,
-    /// adam-core (Rust API)'s own label for the force model it ran, on every row it
+    /// adam-core's own label for the force model it ran, on every row it
     /// ran (e.g. `planets+SB441-n16`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adam_core_rust_force_model: Option<String>,
-    /// adam-core (Rust API) propagator label with its integrator settings, as the
+    /// adam-core propagator label with its integrator settings, as the
     /// runner recorded it (e.g. `adam_assist 0.7.0 (eps=1e-06, adaptive_mode=1)`).
     /// Written on OD rows only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1980,13 +1857,6 @@ pub struct ValidationResult {
     /// Why find_orb produced no solution for the row; absent on a row that fit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub findorb_error: Option<String>,
-
-    // find_orb propagation rows
-    /// find_orb's own fitted orbit propagated to the row's epoch: geocentric
-    /// equatorial J2000 velocity (au/day), the partner of the position that the
-    /// propagation rows already compare. Propagation rows.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub findorb_geo_vel_au_d: Option<[f64; 3]>,
 
     // GRSS
     /// GRSS position (au, ICRF, SSB-centred): at `t_mjd_tdb` on propagation rows,
@@ -2336,16 +2206,73 @@ pub struct FitVsJpl {
 /// writes is a failed candidate's on the primary interval, not a fit of the arc.
 pub const LAYUP_WHOLE_ARC_FIT_FLAGS: [i32; 4] = [0, 2, 6, 9];
 
-/// The two adam-core channels: the Python package (`adam-core`, fields
-/// `adam_core_*`) and the Rust API (`adam-core-rust`, fields
-/// `adam_core_rust_*`). One release, two public surfaces, one field shape.
-pub const ADAM_CORE_TOOLS: [(&str, &str); 2] = [
-    ("adam-core", "adam_core"),
-    ("adam-core-rust", "adam_core_rust"),
-];
+/// The adam-core channel: the public Rust API (tool id `adam-core-rust`, fields
+/// `adam_core_rust_*`; the page shows it as plain `adam-core`).
+pub const ADAM_CORE_TOOL: (&str, &str) = ("adam-core-rust", "adam_core_rust");
 
-/// Mutable access to one adam-core channel's folded fields, so the merge folds
-/// either channel through one code path.
+/// The tool id of the adam-core channel that was removed: the Python package. Result files saved
+/// while it existed carry its `adam_core_*` fields and an `adam-core` entry in the per-tool maps.
+pub const REMOVED_ADAM_CORE_TOOL: &str = "adam-core";
+
+/// Whether `key` is one of the removed Python-package channel's row fields: `adam_core_` and not
+/// the kept channel's `adam_core_rust_`.
+fn is_removed_adam_core_field(key: &str) -> bool {
+    key.starts_with("adam_core_") && !key.starts_with("adam_core_rust_")
+}
+
+/// find_orb's geocentric velocity from the runs in which it propagated its own fit: a field no row
+/// carries now.
+const REMOVED_FINDORB_FIELD: &str = "findorb_geo_vel_au_d";
+
+/// Remove the removed adam-core (Python package) channel from result rows read as JSON: every
+/// `adam_core_*` field that is not `adam_core_rust_*`, and the `adam-core` entry of the per-tool
+/// maps (`tool_versions`, `tool_run`, `tool_settings`, `tool_unsupported`, `fit_vs_jpl`); and
+/// find_orb's removed geocentric velocity ([`REMOVED_FINDORB_FIELD`]). Returns
+/// the number of rows that changed. A key of any other name is left in place, so the typed read
+/// that follows still refuses it.
+pub fn drop_removed_fields(rows: &mut [serde_json::Value]) -> usize {
+    const PER_TOOL_MAPS: [&str; 5] = [
+        "tool_versions",
+        "tool_run",
+        "tool_settings",
+        "tool_unsupported",
+        "fit_vs_jpl",
+    ];
+    let mut changed = 0;
+    for row in rows {
+        let Some(obj) = row.as_object_mut() else {
+            continue;
+        };
+        let before = obj.len();
+        obj.retain(|k, _| !is_removed_adam_core_field(k) && k != REMOVED_FINDORB_FIELD);
+        let mut touched = obj.len() != before;
+        for map in PER_TOOL_MAPS {
+            if let Some(m) = obj.get_mut(map).and_then(|v| v.as_object_mut()) {
+                touched |= m.remove(REMOVED_ADAM_CORE_TOOL).is_some();
+            }
+        }
+        changed += usize::from(touched);
+    }
+    changed
+}
+
+/// Read a result file's rows. The one reader of `Vec<ValidationResult>` files: rows saved while the
+/// adam-core Python channel existed are read with that channel's keys dropped
+/// ([`drop_removed_fields`]), one line on stderr gives the number of rows it was done
+/// for, and a key of any other name that the schema does not know is an error.
+pub fn read_result_rows(raw: &str) -> Result<Vec<ValidationResult>, serde_json::Error> {
+    let mut rows: Vec<serde_json::Value> = serde_json::from_str(raw)?;
+    let n = drop_removed_fields(&mut rows);
+    if n > 0 {
+        eprintln!(
+            "  dropped fields this version no longer has (the adam-core Python package's channel, \
+             find_orb's geocentric velocity) from {n} rows"
+        );
+    }
+    serde_json::from_value(serde_json::Value::Array(rows))
+}
+
+/// Mutable access to the adam-core channel's folded fields.
 pub struct AdamCoreFieldsMut<'a> {
     pub vs_horizons_km: &'a mut Option<f64>,
     pub separation_arcsec: &'a mut Option<f64>,
@@ -2361,7 +2288,7 @@ pub struct AdamCoreFieldsMut<'a> {
     pub sigma_source: &'a mut Option<std::collections::BTreeMap<String, serde_json::Value>>,
 }
 
-/// A copy of one adam-core channel's scalar fields, for the report.
+/// A copy of the adam-core channel's scalar fields, for the report.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct AdamCoreFields {
     pub vs_horizons_km: Option<f64>,
@@ -2373,69 +2300,39 @@ pub struct AdamCoreFields {
     pub converged: Option<bool>,
 }
 
-/// Each object whose find_orb result is a placeholder orbit (under the observation-coverage
-/// floor), with the one reason [`ValidationResult::findorb_placeholder_reason`] gives. Read off
-/// the object's optical orbit-determination row of the reference channel, the row that carries
-/// find_orb's observation counts; find_orb propagates that fit.
-#[must_use]
-pub fn findorb_placeholder_objects(
-    rows: &[ValidationResult],
-) -> std::collections::BTreeMap<String, String> {
-    rows.iter()
-        .filter(|r| r.channel == "core" && r.test_type == "orbit_determination")
-        .filter_map(|r| Some((r.object.clone(), r.findorb_placeholder_reason()?)))
-        .collect()
-}
-
 /// The layup runner keeps the last three lines of orbitfit's output, joined with " | ", and cuts
 /// the whole to this many characters (`runners/layup/run_layup.py`).
 pub const LAYUP_ERROR_CAP_CHARS: usize = 400;
 
-/// find_orb propagates and observes from its own fit. For an object whose fit is a placeholder
-/// orbit ([`findorb_placeholder_objects`]) those propagations and ephemerides are the
-/// placeholder's, not a fit's, so every reference-channel propagation and ephemeris row of the
-/// object has them cleared: no grid, card, count or client table reads them. Timing is kept (time
-/// spent is real). Returns the number of rows changed. Idempotent.
-pub fn withhold_findorb_placeholder_propagations(rows: &mut [ValidationResult]) -> usize {
-    let placeholders = findorb_placeholder_objects(rows);
+/// What find_orb's runner records a propagation or an ephemeris row to start from, under
+/// `tool_settings["findorb"]["propagation_start"]` (`runners/findorb/findorb_common.py`,
+/// `PROPAGATION_START`).
+pub const FINDORB_PROPAGATION_START: &str = "the catalog state (fo -v), no fit";
+
+/// Clear find_orb's propagation and ephemeris offsets on every row that does not record that they
+/// start from the catalog state. Result files saved before 2026-12-25 carry offsets of an orbit
+/// find_orb had fitted itself, which is not what the other tools' offsets measure. Returns the number
+/// of rows changed; idempotent.
+pub fn withhold_findorb_fit_propagations(rows: &mut [ValidationResult]) -> usize {
     let mut n = 0;
     for r in rows.iter_mut() {
-        if !findorb_offsets_withheld_on(r, &placeholders) {
+        let from_state = r
+            .tool_settings
+            .as_ref()
+            .and_then(|t| t.get("findorb")?.get("propagation_start"))
+            .is_some_and(|s| s == FINDORB_PROPAGATION_START);
+        if from_state || !r.has_findorb_propagation_offsets() {
             continue;
         }
-        let had = r.has_findorb_propagation_offsets();
         r.findorb_vs_horizons_km = None;
         r.emp_vs_findorb_km = None;
         r.findorb_separation_arcsec = None;
         r.findorb_d_ra_arcsec = None;
         r.findorb_d_dec_arcsec = None;
         r.findorb_d_rho_km = None;
-        n += usize::from(had);
+        n += 1;
     }
     n
-}
-
-/// Whether `r` is a row whose find_orb offsets [`withhold_findorb_placeholder_propagations`]
-/// clears: a reference-channel propagation or ephemeris row of a placeholder object.
-fn findorb_offsets_withheld_on(
-    r: &ValidationResult,
-    placeholders: &std::collections::BTreeMap<String, String>,
-) -> bool {
-    r.channel == "core"
-        && matches!(r.test_type.as_str(), "propagation" | "ephemeris")
-        && placeholders.contains_key(&r.object)
-}
-
-/// The rows that still carry find_orb offsets of a placeholder orbit: zero once
-/// [`withhold_findorb_placeholder_propagations`] has run. The report generator refuses rows
-/// where this is not zero, so no caller can render a placeholder's offsets by skipping it.
-#[must_use]
-pub fn findorb_placeholder_offsets_left(rows: &[ValidationResult]) -> usize {
-    let placeholders = findorb_placeholder_objects(rows);
-    rows.iter()
-        .filter(|r| findorb_offsets_withheld_on(r, &placeholders))
-        .filter(|r| r.has_findorb_propagation_offsets())
-        .count()
 }
 
 impl ValidationResult {
@@ -2610,68 +2507,38 @@ impl ValidationResult {
             .filter(|_| self.layup_chi2_is_a_fit())
     }
 
-    /// One adam-core channel's fields by tool id (`adam-core` or
-    /// `adam-core-rust`); None for any other id.
-    pub fn adam_core_fields_mut(&mut self, tool: &str) -> Option<AdamCoreFieldsMut<'_>> {
-        Some(match tool {
-            "adam-core" => AdamCoreFieldsMut {
-                vs_horizons_km: &mut self.adam_core_vs_horizons_km,
-                separation_arcsec: &mut self.adam_core_separation_arcsec,
-                d_ra_arcsec: &mut self.adam_core_d_ra_arcsec,
-                d_dec_arcsec: &mut self.adam_core_d_dec_arcsec,
-                d_rho_km: &mut self.adam_core_d_rho_km,
-                time_ms: &mut self.adam_core_time_ms,
-                chi2: &mut self.adam_core_chi2,
-                reduced_chi2: &mut self.adam_core_reduced_chi2,
-                n_obs_used: &mut self.adam_core_n_obs_used,
-                n_obs_rejected: &mut self.adam_core_n_obs_rejected,
-                converged: &mut self.adam_core_converged,
-                sigma_source: &mut self.adam_core_sigma_source,
-            },
-            "adam-core-rust" => AdamCoreFieldsMut {
-                vs_horizons_km: &mut self.adam_core_rust_vs_horizons_km,
-                separation_arcsec: &mut self.adam_core_rust_separation_arcsec,
-                d_ra_arcsec: &mut self.adam_core_rust_d_ra_arcsec,
-                d_dec_arcsec: &mut self.adam_core_rust_d_dec_arcsec,
-                d_rho_km: &mut self.adam_core_rust_d_rho_km,
-                time_ms: &mut self.adam_core_rust_time_ms,
-                chi2: &mut self.adam_core_rust_chi2,
-                reduced_chi2: &mut self.adam_core_rust_reduced_chi2,
-                n_obs_used: &mut self.adam_core_rust_n_obs_used,
-                n_obs_rejected: &mut self.adam_core_rust_n_obs_rejected,
-                converged: &mut self.adam_core_rust_converged,
-                sigma_source: &mut self.adam_core_rust_sigma_source,
-            },
-            _ => return None,
-        })
+    /// The adam-core channel's folded fields, mutably.
+    pub fn adam_core_fields_mut(&mut self) -> AdamCoreFieldsMut<'_> {
+        AdamCoreFieldsMut {
+            vs_horizons_km: &mut self.adam_core_rust_vs_horizons_km,
+            separation_arcsec: &mut self.adam_core_rust_separation_arcsec,
+            d_ra_arcsec: &mut self.adam_core_rust_d_ra_arcsec,
+            d_dec_arcsec: &mut self.adam_core_rust_d_dec_arcsec,
+            d_rho_km: &mut self.adam_core_rust_d_rho_km,
+            time_ms: &mut self.adam_core_rust_time_ms,
+            chi2: &mut self.adam_core_rust_chi2,
+            reduced_chi2: &mut self.adam_core_rust_reduced_chi2,
+            n_obs_used: &mut self.adam_core_rust_n_obs_used,
+            n_obs_rejected: &mut self.adam_core_rust_n_obs_rejected,
+            converged: &mut self.adam_core_rust_converged,
+            sigma_source: &mut self.adam_core_rust_sigma_source,
+        }
     }
 
-    /// A copy of one adam-core channel's scalar fields by tool id.
-    pub fn adam_core_fields(&self, tool: &str) -> Option<AdamCoreFields> {
-        Some(match tool {
-            "adam-core" => AdamCoreFields {
-                vs_horizons_km: self.adam_core_vs_horizons_km,
-                separation_arcsec: self.adam_core_separation_arcsec,
-                time_ms: self.adam_core_time_ms,
-                chi2: self.adam_core_chi2,
-                reduced_chi2: self.adam_core_reduced_chi2,
-                n_obs_used: self.adam_core_n_obs_used,
-                converged: self.adam_core_converged,
-            },
-            "adam-core-rust" => AdamCoreFields {
-                vs_horizons_km: self.adam_core_rust_vs_horizons_km,
-                separation_arcsec: self.adam_core_rust_separation_arcsec,
-                time_ms: self.adam_core_rust_time_ms,
-                chi2: self.adam_core_rust_chi2,
-                reduced_chi2: self.adam_core_rust_reduced_chi2,
-                n_obs_used: self.adam_core_rust_n_obs_used,
-                converged: self.adam_core_rust_converged,
-            },
-            _ => return None,
-        })
+    /// A copy of the adam-core channel's scalar fields.
+    pub fn adam_core_fields(&self) -> AdamCoreFields {
+        AdamCoreFields {
+            vs_horizons_km: self.adam_core_rust_vs_horizons_km,
+            separation_arcsec: self.adam_core_rust_separation_arcsec,
+            time_ms: self.adam_core_rust_time_ms,
+            chi2: self.adam_core_rust_chi2,
+            reduced_chi2: self.adam_core_rust_reduced_chi2,
+            n_obs_used: self.adam_core_rust_n_obs_used,
+            converged: self.adam_core_rust_converged,
+        }
     }
 
-    /// The reason `tool` (its id, e.g. `kete`, `adam-core`) recorded for not
+    /// The reason `tool` (its id, e.g. `kete`, `adam-core-rust`) recorded for not
     /// producing a result on this row, if it recorded one.
     pub fn unsupported_by(&self, tool: &str) -> Option<&str> {
         self.tool_unsupported
@@ -2831,18 +2698,6 @@ impl ValidationResult {
             layup_flag_name: None,
             layup_flag_meaning: None,
             layup_time_ms: None,
-            adam_core_vs_horizons_km: None,
-            adam_core_separation_arcsec: None,
-            adam_core_d_ra_arcsec: None,
-            adam_core_d_dec_arcsec: None,
-            adam_core_d_rho_km: None,
-            adam_core_time_ms: None,
-            adam_core_chi2: None,
-            adam_core_reduced_chi2: None,
-            adam_core_n_obs_used: None,
-            adam_core_n_obs_rejected: None,
-            adam_core_converged: None,
-            adam_core_sigma_source: None,
             adam_core_rust_vs_horizons_km: None,
             adam_core_rust_separation_arcsec: None,
             adam_core_rust_d_ra_arcsec: None,
@@ -2908,24 +2763,6 @@ impl ValidationResult {
             grss_state_frame: None,
             layup_state_frame: None,
             fit_vs_jpl: None,
-            adam_core_pos_au: None,
-            adam_core_force_model: None,
-            adam_core_propagator: None,
-            adam_core_epsilon: None,
-            adam_core_adaptive_mode: None,
-            adam_core_models: None,
-            adam_core_profile: None,
-            adam_core_sigma_fill: None,
-            adam_core_n_obs_dropped_spacebased: None,
-            adam_core_dropped_stations: None,
-            adam_core_status_code: None,
-            adam_core_iterations: None,
-            adam_core_arc_length_days: None,
-            adam_core_state_bcart_eq: None,
-            adam_core_epoch_mjd_tdb: None,
-            adam_core_cov: None,
-            adam_core_timed_out: None,
-            adam_core_wall_s: None,
             adam_core_rust_pos_au: None,
             adam_core_rust_force_model: None,
             adam_core_rust_propagator: None,
@@ -2960,7 +2797,6 @@ impl ValidationResult {
             findorb_n_obs_total: None,
             findorb_weighted_rms_residual: None,
             findorb_error: None,
-            findorb_geo_vel_au_d: None,
             grss_pos_au: None,
             grss_vel_au_d: None,
             grss_epoch_mjd_tdb: None,
@@ -3720,6 +3556,70 @@ mod tests {
         assert!(result.is_err(), "unknown field should be rejected");
     }
 
+    /// A result row saved while the adam-core Python channel existed carries its `adam_core_*`
+    /// fields and an `adam-core` entry in the per-tool maps. Reading it drops them, counts the rows
+    /// it did that for, and keeps the Rust channel's own fields and entries.
+    #[test]
+    fn rows_with_the_removed_adam_core_channel_are_read_with_its_keys_dropped_and_counted() {
+        let mut kept = ValidationResult::empty();
+        kept.adam_core_rust_chi2 = Some(1.5);
+        kept.tool_versions = Some(
+            [
+                ("adam-core-rust".to_string(), "0.8.0".to_string()),
+                ("kete".to_string(), "3.3.0".to_string()),
+            ]
+            .into(),
+        );
+        let mut old = serde_json::to_value(&kept).unwrap();
+        let o = old.as_object_mut().unwrap();
+        o.insert("adam_core_vs_horizons_km".into(), serde_json::json!(0.27));
+        o.insert(
+            "adam_core_cov".into(),
+            serde_json::json!(vec![vec![1.0; 6]; 6]),
+        );
+        o.insert("adam_core_models".into(), serde_json::json!(["C51"]));
+        o["tool_versions"]["adam-core"] = serde_json::json!("0.8.0");
+        o.insert(
+            "tool_unsupported".into(),
+            serde_json::json!({"adam-core": "self-perturber", "layup": "self-perturber"}),
+        );
+        let clean = serde_json::to_value(&kept).unwrap();
+        let raw = serde_json::to_string(&[old.clone(), clean.clone(), old]).unwrap();
+
+        let rows = read_result_rows(&raw).expect("old keys are dropped, not refused");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].adam_core_rust_chi2, Some(1.5));
+        let versions = rows[0].tool_versions.as_ref().unwrap();
+        assert_eq!(
+            versions.keys().collect::<Vec<_>>(),
+            ["adam-core-rust", "kete"]
+        );
+        assert_eq!(rows[0].unsupported_by("layup"), Some("self-perturber"));
+        assert_eq!(rows[0].unsupported_by(REMOVED_ADAM_CORE_TOOL), None);
+        assert_eq!(
+            rows[1], kept,
+            "a row without the old keys is read unchanged"
+        );
+
+        let mut values: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(drop_removed_fields(&mut values), 2);
+        assert_eq!(drop_removed_fields(&mut values), 0, "idempotent");
+    }
+
+    /// Only the removed channel's keys are dropped: an unknown key of any other name, the Rust
+    /// channel's prefix included, is still refused by the typed read.
+    #[test]
+    fn a_row_with_some_other_unknown_key_is_still_refused_beside_the_old_adam_core_keys() {
+        for key in ["frobnicate", "adam_core_rust_no_such_field", "adamcore_x"] {
+            let mut row = serde_json::to_value(ValidationResult::empty()).unwrap();
+            row["adam_core_vs_horizons_km"] = serde_json::json!(0.27);
+            row[key] = serde_json::json!(1);
+            let raw = serde_json::to_string(&[row]).unwrap();
+            let err = read_result_rows(&raw).expect_err(key);
+            assert!(err.to_string().contains(key), "{key}: {err}");
+        }
+    }
+
     #[test]
     fn channel_constants_match_existing_jsons() {
         // Cross-check the constants against the values written by the
@@ -4048,68 +3948,42 @@ mod tests {
         assert!(r.findorb_is_a_fit());
     }
 
-    /// find_orb's propagations and ephemerides of a placeholder orbit are cleared on every
-    /// reference-channel propagation and ephemeris row of that object, and only that object's;
-    /// its time is kept; a second pass changes nothing. Mutation: make the function a no-op and
-    /// the first assert fails.
+    /// A file saved when find_orb propagated its own fit has those offsets cleared; a row that
+    /// records the catalog state as its start keeps them; time and fit fields are never touched.
+    /// Mutation: make the function a no-op and the first assert fails.
     #[test]
-    fn a_placeholder_orbits_propagations_are_withheld_and_nothing_else() {
-        let mk = |obj: &str, tt: &str, channel: &str| {
+    fn find_orbs_offsets_count_only_where_the_row_starts_from_the_catalog_state() {
+        let mk = |start: Option<&str>| {
             let mut r = ValidationResult::empty();
-            r.object = obj.to_string();
-            r.test_type = tt.to_string();
-            r.channel = channel.to_string();
-            r
-        };
-        let mut od = mk("2008 TC3", "orbit_determination", "core");
-        od.findorb_rms_residual = Some(0.012);
-        od.findorb_n_obs_used = Some(2);
-        od.findorb_n_obs_rejected = Some(881);
-        let mut ok = mk("Apophis", "orbit_determination", "core");
-        ok.findorb_rms_residual = Some(0.3);
-        ok.findorb_n_obs_used = Some(90);
-        ok.findorb_n_obs_rejected = Some(10);
-        let loaded = |obj: &str, tt: &str, channel: &str| {
-            let mut r = mk(obj, tt, channel);
+            r.test_type = "propagation".into();
             r.findorb_vs_horizons_km = Some(3.5e8);
             r.emp_vs_findorb_km = Some(1.0);
             r.findorb_separation_arcsec = Some(2.0);
-            r.findorb_d_ra_arcsec = Some(1.0);
-            r.findorb_d_dec_arcsec = Some(1.0);
-            r.findorb_d_rho_km = Some(5.0);
             r.findorb_time_ms = Some(12.0);
+            r.findorb_rms_residual = Some(0.3);
+            if let Some(s) = start {
+                let kv = [("propagation_start".to_string(), s.to_string())].into();
+                r.tool_settings = Some([("findorb".to_string(), kv)].into());
+            }
             r
         };
         let mut rows = vec![
-            od,
-            ok,
-            loaded("2008 TC3", "propagation", "core"),
-            loaded("2008 TC3", "ephemeris", "core"),
-            loaded("2008 TC3", "propagation", "rust"),
-            loaded("Apophis", "propagation", "core"),
+            mk(None),
+            mk(Some("its own fit")),
+            mk(Some(FINDORB_PROPAGATION_START)),
         ];
-        // Before the withholding, the two placeholder rows are what the generator refuses.
-        assert_eq!(findorb_placeholder_offsets_left(&rows), 2);
-        assert_eq!(withhold_findorb_placeholder_propagations(&mut rows), 2);
-        assert_eq!(findorb_placeholder_offsets_left(&rows), 0);
-        for r in &rows[2..4] {
-            assert!(
-                r.findorb_vs_horizons_km.is_none()
-                    && r.emp_vs_findorb_km.is_none()
-                    && r.findorb_separation_arcsec.is_none()
-                    && r.findorb_d_ra_arcsec.is_none()
-                    && r.findorb_d_dec_arcsec.is_none()
-                    && r.findorb_d_rho_km.is_none(),
-                "{r:?}"
-            );
+        assert_eq!(withhold_findorb_fit_propagations(&mut rows), 2);
+        for r in &rows[..2] {
+            assert!(!r.has_findorb_propagation_offsets(), "{r:?}");
             assert_eq!(r.findorb_time_ms, Some(12.0), "time spent is real");
+            assert_eq!(r.findorb_rms_residual, Some(0.3));
         }
-        // Another channel's row and another object's row are untouched.
-        assert!(rows[4].findorb_vs_horizons_km.is_some());
-        assert!(rows[5].findorb_vs_horizons_km.is_some());
-        assert_eq!(withhold_findorb_placeholder_propagations(&mut rows), 0);
-        let objs = findorb_placeholder_objects(&rows);
-        assert_eq!(objs.len(), 1);
-        assert!(objs["2008 TC3"].contains("2/883"));
+        assert!(rows[2].has_findorb_propagation_offsets());
+        assert_eq!(withhold_findorb_fit_propagations(&mut rows), 0);
+        // The runner writes the same words.
+        let src = include_str!("../runners/findorb/findorb_common.py");
+        assert!(src.contains(&format!(
+            "PROPAGATION_START = \"{FINDORB_PROPAGATION_START}\""
+        )));
     }
 }

@@ -93,7 +93,7 @@ def test_external_legs_come_from_the_schedule_with_their_own_timeouts():
 
 def test_the_tool_inputs_sidecar_travels_wherever_the_plan_artifact_goes():
     """`strip-plan` writes validation_tool_inputs.json beside the plan: the inputs oorb, OrbFit
-    and adam-core take, prepared by empyrean. A runner that cannot find it fails, so every
+    and adam-core-rust take, prepared by empyrean. A runner that cannot find it fails, so every
     upload of the plan carries it, and every job that reads the plan downloads the artifact
     whole (by name), never the plan file alone."""
     sidecar = "empyrean-validation/results/validation_tool_inputs.json"

@@ -260,10 +260,8 @@ JORBIT_OUT := $(RESULTS_DIR)/validation_jorbit.json
 # `orbit_determination` OD rows in the merge, alongside find_orb + OrbFit.
 LAYUP_OUT := $(RESULTS_DIR)/validation_layup.json
 # adam-core external reference (propagation + ephemeris + OD): the released
-# adam-core 0.8.0 / adam-assist 0.7.0. Its rows attach to the prop / eph / OD rows.
-ADAM_CORE_OUT := $(RESULTS_DIR)/validation_adam-core.json
-# The same adam-core release through its public Rust API (adam_core 0.8.0 +
-# adam_assist 0.7.0); its rows attach to the same rows under tool id adam-core-rust.
+# adam-core 0.8.0 / adam-assist 0.7.0 through its public Rust API (adam_core 0.8.0 +
+# adam_assist 0.7.0); its rows attach to the prop / eph / OD rows under tool id adam-core-rust.
 ADAM_CORE_RUST_OUT := $(RESULTS_DIR)/validation_adam-core-rust.json
 # Merged-with-external version of the rust unified file. ASSIST and find_orb
 # references attach onto the rust prop+eph and OD rows in a single pass.
@@ -317,11 +315,11 @@ check-data-dir:
 	@test -d "$(EMPYREAN_DATA_DIR)" || { echo "ERROR: EMPYREAN_DATA_DIR=$(EMPYREAN_DATA_DIR) is not a directory."; exit 1; }
 
 .PHONY: all setup build run report clean clean-results clean-all archive help fixtures check-fixtures od-fixtures \
-        setup-assist setup-findorb setup-oorb setup-orbfit setup-kete setup-jorbit setup-layup setup-adam-core setup-adam-core-rust \
+        setup-assist setup-findorb setup-oorb setup-orbfit setup-kete setup-jorbit setup-layup setup-adam-core-rust \
         setup-grss run-grss \
         build-empyrean-c build-rust build-c build-cli build-wheel build-core build-empyrean-validation \
         run-rust run-python run-c run-cli run-assist run-findorb run-oorb run-orbfit \
-        run-core run-kete run-jorbit run-layup run-adam-core run-adam-core-rust \
+        run-core run-kete run-jorbit run-layup run-adam-core-rust \
         merge-external plan check-plan reduce
 
 help:
@@ -397,7 +395,7 @@ endif
 # when it will actually run — otherwise `make setup` pulls a Docker image
 # for a comparator that never executes (and fails the setup if Docker is
 # unavailable).
-setup: setup-assist setup-findorb setup-kete setup-jorbit setup-grss $(if $(WITH_OORB),setup-oorb,) $(if $(WITH_ORBFIT),setup-orbfit,) $(if $(WITH_LAYUP),setup-layup,) $(if $(WITH_ADAM_CORE),setup-adam-core,) $(if $(WITH_ADAM_CORE_RUST),setup-adam-core-rust,)
+setup: setup-assist setup-findorb setup-kete setup-jorbit setup-grss $(if $(WITH_OORB),setup-oorb,) $(if $(WITH_ORBFIT),setup-orbfit,) $(if $(WITH_LAYUP),setup-layup,) $(if $(WITH_ADAM_CORE_RUST),setup-adam-core-rust,)
 	@echo
 	@echo "External dependencies installed."
 
@@ -621,11 +619,8 @@ WITH_ORBFIT ?= 1
 # Default-on; set WITH_LAYUP= (empty) to skip on hosts where its heavy
 # C-extension venv is unavailable.
 WITH_LAYUP ?= 1
-# adam-core: the released adam-core / adam-assist (PyPI wheels, no private data).
-# Default-on; set WITH_ADAM_CORE= (empty) to skip.
-WITH_ADAM_CORE ?= 1
-# adam-core-rust: the same release through its public Rust crates (one cargo
-# build, no private data). Default-on; set WITH_ADAM_CORE_RUST= (empty) to skip.
+# adam-core-rust: the released adam-core / adam-assist through its public Rust crates (one
+# cargo build, no private data). Default-on; set WITH_ADAM_CORE_RUST= (empty) to skip.
 WITH_ADAM_CORE_RUST ?= 1
 # OpenOrb is gated on WITH_OORB, defined above (on by default).
 run: run-rust run-python run-c run-cli run-assist run-findorb \
@@ -633,7 +628,6 @@ run: run-rust run-python run-c run-cli run-assist run-findorb \
      $(if $(WITH_OORB),run-oorb,) \
      $(if $(WITH_ORBFIT),run-orbfit,) \
      $(if $(WITH_LAYUP),run-layup,) \
-     $(if $(WITH_ADAM_CORE),run-adam-core,) \
      $(if $(WITH_ADAM_CORE_RUST),run-adam-core-rust,) \
      $(if $(WITH_CORE),run-core,)
 
@@ -1196,7 +1190,7 @@ schedule: $(PLAN) check-plan
 	    --out $(SCHEDULE) --matrix $(LEG_MATRIX)
 
 # The external legs (S7): one leg per tool, or, for a tool the external cost
-# table prices per object (jorbit, OrbFit, kete, adam-core, adam-core-rust), object legs packed longest object
+# table prices per object (jorbit, OrbFit, kete, adam-core-rust), object legs packed longest object
 # first so no leg replays the whole catalog, each with a timeout sized to its
 # predicted wall (scripts/schedule.py pack-external). EXTERNAL_TOOLS names the
 # tools that run; EXTERNAL_LEG_TARGET_MIN overrides the table's target leg wall
@@ -1267,7 +1261,7 @@ run-assist: $(PLAN) check-plan $(ASSIST_PY) check-data-dir
 # folder of the third-party tool set; it refuses to start without any of them.
 FINDORB_DATA_DIR ?= $(DATA_DIR)/third-party/findorb
 
-run-findorb: $(ASSIST_PY) check-plan fixtures od-fixtures check-data-dir
+run-findorb: $(ASSIST_PY) $(PLAN) $(TOOL_INPUTS) check-plan fixtures od-fixtures check-data-dir
 	@test -f "$(HOME)/.find_orb/cospar.txt" || { \
 	    echo "──── Installing find_orb config directory (cached build) ───"; \
 	    cd $(EMP_VAL_RUNNERS)/findorb && ./setup.sh --config-only; }
@@ -1283,10 +1277,10 @@ run-findorb: $(ASSIST_PY) check-plan fixtures od-fixtures check-data-dir
 	    echo "ERROR: $(FINDORB_DATA_DIR)/linux_p1550p2650.440 is missing: find_orb's DE440 comes from"; \
 	    echo "       the findorb/ folder of the third-party tool set (synced under $(DATA_DIR)/third-party)."; \
 	    exit 1; }
-	@echo "──── find_orb: external OD reference ───────────────────"
+	@echo "──── find_orb: external OD + prop + eph reference ──────"
 	@$(ASSIST_PY) $(EMP_VAL_RUNNERS)/findorb/run_findorb.py $(FIXTURES_PSV) \
 	    --output $(FINDORB_OUT) --fo-binary $(FO_BIN) \
-	    --data-dir $(FINDORB_DATA_DIR) --plan $(PLAN)
+	    --data-dir $(FINDORB_DATA_DIR) --plan $(PLAN) --tool-inputs $(TOOL_INPUTS)
 	@echo "──── find_orb: radar-augmented OD reference (psv-radar) ─"
 	@$(ASSIST_PY) $(EMP_VAL_RUNNERS)/findorb/run_findorb.py $(FIXTURES_PSV_RADAR) \
 	    --output $(FINDORB_RADAR_OUT) --fo-binary $(FO_BIN) \
@@ -1323,8 +1317,7 @@ $(OORB_OUT): $(PLAN) $(TOOL_INPUTS) | check-plan fixtures od-fixtures check-data
 	@echo "──── OpenOrb: external prop + ephemeris reference ──────"
 	@$(OORB_PY) $(EMP_VAL_RUNNERS)/oorb/run_oorb.py \
 	    --input $(PLAN) --tool-inputs $(TOOL_INPUTS) --output $(OORB_OUT) \
-	    --prefix $(EMP_VAL_RUNNERS)/oorb/install --data-dir $(OORB_DATA_DIR) \
-	    --fixtures-dir $(FIXTURES_PSV)
+	    --prefix $(EMP_VAL_RUNNERS)/oorb/install --data-dir $(OORB_DATA_DIR)
 
 # ── OrbFit external comparison — orbit determination ─────────────
 # OrbFit Consortium (University of Pisa) / IAU Minor Planet Center.
@@ -1497,10 +1490,9 @@ $(JORBIT_PY):
 	@cd $(EMP_VAL_RUNNERS)/jorbit && DATA_DIR="$(JORBIT_DATA_DIR)" ./setup.sh
 
 run-jorbit: $(JORBIT_OUT)
-# EXT_LEG runs one object leg of the external schedule (`--only` its objects);
-# jorbit still reads the whole plan, so its geocentre ephemeris spans every
-# geocentric row exactly as an unchunked run's does.
-$(JORBIT_OUT): $(PLAN) $(JORBIT_PY) | check-plan check-data-dir
+# EXT_LEG runs one object leg of the external schedule (`--only` its objects).
+# Every ephemeris row takes the observer position the harness prepared (the sidecar).
+$(JORBIT_OUT): $(PLAN) $(TOOL_INPUTS) $(JORBIT_PY) | check-plan check-data-dir
 	@echo "──── jorbit: external (opt-in) reference ───────────────"
 	@set --; \
 	if [ -n "$(EXT_LEG)" ]; then \
@@ -1509,7 +1501,8 @@ $(JORBIT_OUT): $(PLAN) $(JORBIT_PY) | check-plan check-data-dir
 	    if [ -n "$$only" ]; then echo "  leg $(EXT_LEG): $$only"; set -- --only "$$only"; fi; \
 	fi; \
 	$(JORBIT_PY) $(EMP_VAL_RUNNERS)/jorbit/run_jorbit.py \
-	    --input $(PLAN) --output $(JORBIT_OUT) --data-dir $(JORBIT_DATA_DIR) "$$@"
+	    --input $(PLAN) --tool-inputs $(TOOL_INPUTS) --output $(JORBIT_OUT) \
+	    --data-dir $(JORBIT_DATA_DIR) "$$@"
 
 # ── layup (external OD reference) ───────────────────────────
 # MIT-licensed, ASSIST-backed orbit fitter (Smithsonian / CfA; Matthew
@@ -1560,51 +1553,11 @@ $(LAYUP_OUT): | fixtures od-fixtures check-data-dir
 	    --ar-data-path "$(LAYUP_DATA)" --output $(LAYUP_OUT) \
 	    $(if $(OBJECTS),--only "$$OBJECTS",)
 
-# ── adam-core (external propagation + ephemeris + OD reference) ─
-# The released adam-core 0.8.0 with adam-assist 0.7.0 (PyPI wheels, own venv).
-# OD runs the public CORE_OD_V1 profile; its missing per-observation sigma comes
-# from the suite's shared public Veres 2017 model (runners/sigmafill). It reads
-# DE440 and SB441-N16 from the adam-core folder of the third-party tool set
-# (dataset third-party-tools-2026-11-11, synced under $(DATA_DIR)/third-party)
-# and passes them to adam-assist explicitly; it never falls back to the
-# install-time PyPI kernels and fetches nothing at run time. EXT_LEG runs one
-# object leg of the external schedule: OD dominates the cost and is priced per
-# object (fixtures/external-costs.json). Each fit runs in its own child process
-# under a wall cap; a capped object is a named row.
-ADAM_CORE_VENV := $(EMP_VAL_RUNNERS)/adam-core/.venv
-ADAM_CORE_PY := $(ADAM_CORE_VENV)/bin/python
-ADAM_CORE_DATA_DIR ?= $(DATA_DIR)/third-party/adam-core
-# The per-object OD wall cap of both adam-core channels (adam-core and
-# adam-core-rust): one value, recorded by each as od_timeout_min.
+# The per-object OD wall cap of the adam-core channel (adam-core-rust): recorded as od_timeout_min.
 ADAM_CORE_TIMEOUT_MIN ?= 30
 
-setup-adam-core: $(ADAM_CORE_PY)
-$(ADAM_CORE_PY):
-	@echo "──── Setting up adam-core venv (adam-core 0.8.0 + adam-assist 0.7.0) ─"
-	@cd $(EMP_VAL_RUNNERS)/adam-core && ./setup.sh
-
-run-adam-core: $(ADAM_CORE_OUT)
-$(ADAM_CORE_OUT): $(PLAN) $(TOOL_INPUTS) | check-plan fixtures od-fixtures check-data-dir
-	@test -x "$(ADAM_CORE_PY)" || { \
-	    echo "ERROR: adam-core venv not built: $(ADAM_CORE_PY)"; \
-	    echo "       Build it with: make setup-adam-core, or opt out with WITH_ADAM_CORE="; \
-	    exit 1; }
-	@echo "──── adam-core: external prop + eph + OD reference ─────"
-	@mkdir -p $(RESULTS_DIR)
-	@set --; \
-	if [ -n "$(EXT_LEG)" ]; then \
-	    only="$$(python3 $(ROOT)/scripts/channel-chunks.py external-objects --plan $(PLAN) \
-	        --schedule $(EXTERNAL_SCHEDULE) --tool adam-core --leg "$(EXT_LEG)")" || exit 1; \
-	    if [ -n "$$only" ]; then echo "  leg $(EXT_LEG): $$only"; set -- --objects "$$only"; fi; \
-	elif [ -n "$$OBJECTS" ]; then set -- --objects "$$OBJECTS"; fi; \
-	$(ADAM_CORE_PY) $(EMP_VAL_RUNNERS)/adam-core/run_adam_core.py \
-	    --input $(PLAN) --tool-inputs $(TOOL_INPUTS) --output $(ADAM_CORE_OUT) \
-	    --fixtures-dir $(FIXTURES_PSV) --data-dir "$(ADAM_CORE_DATA_DIR)" \
-	    --registered-obscodes "$(DATA_DIR)/obscodes_extended.json" \
-	    --timeout-min $(ADAM_CORE_TIMEOUT_MIN) "$$@"
-
 # ── adam-core-rust (external prop + eph + OD reference, Rust API) ─
-# The same adam-core release through its public Rust crates: adam_core 0.8.0
+# The released adam-core through its public Rust crates: adam_core 0.8.0
 # for OD, observers, SPICE and time, adam_assist 0.7.0 (GPL-3.0, linked into
 # this runner's binary only, never into empyrean) for ASSIST propagation. One
 # cargo build from crates.io at setup, with its own Cargo.lock. It reads every
@@ -1662,17 +1615,16 @@ ORBFIT_PY ?= python3
 
 # A tool's runner unit tests, run with the tool installed (its venv interpreter) and the
 # registered data, where the tool-dependent tests run instead of skipping: a skipped or empty
-# suite is a failure by name. `make test-runner TOOL=<findorb|oorb|orbfit|kete|jorbit|grss|layup|assist|adam-core>`.
+# suite is a failure by name. `make test-runner TOOL=<findorb|oorb|orbfit|kete|jorbit|grss|layup|assist>`.
 # A passing suite prints its last lines; a failing one prints everything, with every failed and
 # errored test named (-rfEs), since a truncated log hid kete's five failures in hosted run 3.
-# (adam-core was left out of its leg; its suite and grss's offline test need their data folders,
-# which are passed here.)
+# (grss's offline test needs its data folder, which is passed here.)
 test-runner: check-data-dir
 	@test -n "$(TOOL)" || { echo "ERROR: TOOL=<tool> names the runner suite"; exit 1; }
-	@py="$(if $(filter kete,$(TOOL)),$(KETE_PY),$(if $(filter jorbit,$(TOOL)),$(JORBIT_PY),$(if $(filter grss,$(TOOL)),$(GRSS_PY),$(if $(filter layup,$(TOOL)),$(LAYUP_PY),$(if $(filter adam-core,$(TOOL)),$(ADAM_CORE_PY),$(if $(filter orbfit,$(TOOL)),$(ORBFIT_PY),$(if $(filter oorb,$(TOOL)),$(OORB_PY),$(ASSIST_PY))))))))"; \
+	@py="$(if $(filter kete,$(TOOL)),$(KETE_PY),$(if $(filter jorbit,$(TOOL)),$(JORBIT_PY),$(if $(filter grss,$(TOOL)),$(GRSS_PY),$(if $(filter layup,$(TOOL)),$(LAYUP_PY),$(if $(filter orbfit,$(TOOL)),$(ORBFIT_PY),$(if $(filter oorb,$(TOOL)),$(OORB_PY),$(ASSIST_PY)))))))"; \
 	command -v "$$py" >/dev/null 2>&1 || { echo "ERROR: the $(TOOL) interpreter $$py is not built: make setup-$(TOOL)"; exit 1; }; \
 	$(ENSURE_TEST_DEPS) "$$py" || exit 1; \
-	out=$$(KETE_DATA_DIR=$(KETE_DATA_DIR) JORBIT_DATA_DIR=$(JORBIT_DATA_DIR) GRSS_DATA_DIR="$(GRSS_DATA_DIR)" ADAM_CORE_DATA_DIR="$(ADAM_CORE_DATA_DIR)" OORB_DATA_DIR="$(OORB_DATA_DIR)" FIXTURES_PSV="$(FIXTURES_PSV)" $$py -m pytest -q -rfEs $(EMP_VAL_RUNNERS)/$(TOOL)/tests 2>&1); rc=$$?; if [ $$rc -eq 0 ]; then echo "$$out" | tail -15; else echo "$$out"; fi; \
+	out=$$(KETE_DATA_DIR=$(KETE_DATA_DIR) JORBIT_DATA_DIR=$(JORBIT_DATA_DIR) GRSS_DATA_DIR="$(GRSS_DATA_DIR)" OORB_DATA_DIR="$(OORB_DATA_DIR)" FINDORB_DATA_DIR="$(FINDORB_DATA_DIR)" FIXTURES_PSV="$(FIXTURES_PSV)" $$py -m pytest -q -rfEs $(EMP_VAL_RUNNERS)/$(TOOL)/tests 2>&1); rc=$$?; if [ $$rc -eq 0 ]; then echo "$$out" | tail -15; else echo "$$out"; fi; \
 	test $$rc -eq 0 || exit $$rc; \
 	if echo "$$out" | grep -qE "[0-9]+ skipped"; then echo "ERROR: the $(TOOL) runner suite skipped tests with the tool installed (reasons above)"; exit 1; fi
 
@@ -1708,8 +1660,8 @@ INCLUDE_OPTIONAL ?=
 merge-external: $(if $(WITH_CORE),$(CORE_MERGED),$(RUST_MERGED))
 $(CORE_MERGED): $(CORE_OUT) $(RUST) $(RUST_OD_ORBITS) $(ASSIST_OUT) $(FINDORB_OUT) $(FINDORB_RADAR_OUT) $(if $(WITH_OORB),$(OORB_OUT),) \
                 $(KETE_OUT) $(JORBIT_OUT) $(GRSS_OUT) \
-                $(if $(WITH_ORBFIT),$(ORBFIT_OUT),) $(if $(WITH_LAYUP),$(LAYUP_OUT),) $(if $(WITH_ADAM_CORE),$(ADAM_CORE_OUT),) $(if $(WITH_ADAM_CORE_RUST),$(ADAM_CORE_RUST_OUT),) $(EMP_VAL_BIN)
-	@echo "──── Merge ASSIST + find_orb$(if $(WITH_OORB), + OpenOrb,) + kete + jorbit + GRSS$(if $(WITH_ORBFIT), + OrbFit,)$(if $(WITH_LAYUP), + layup,)$(if $(WITH_ADAM_CORE), + adam-core,)$(if $(WITH_ADAM_CORE_RUST), + adam-core-rust,) into core ──"
+                $(if $(WITH_ORBFIT),$(ORBFIT_OUT),) $(if $(WITH_LAYUP),$(LAYUP_OUT),) $(if $(WITH_ADAM_CORE_RUST),$(ADAM_CORE_RUST_OUT),) $(EMP_VAL_BIN)
+	@echo "──── Merge ASSIST + find_orb$(if $(WITH_OORB), + OpenOrb,) + kete + jorbit + GRSS$(if $(WITH_ORBFIT), + OrbFit,)$(if $(WITH_LAYUP), + layup,)$(if $(WITH_ADAM_CORE_RUST), + adam-core-rust,) into core ──"
 	@$(EMP_VAL_BIN) merge-external -i $(CORE_OUT) -o $(CORE_MERGED) \
 	    --assist $(ASSIST_OUT) --findorb $(FINDORB_OUT) \
 	    --findorb-radar $(FINDORB_RADAR_OUT) \
@@ -1719,13 +1671,12 @@ $(CORE_MERGED): $(CORE_OUT) $(RUST) $(RUST_OD_ORBITS) $(ASSIST_OUT) $(FINDORB_OU
 	    --jpl-sbdb-cache $(CACHE_DIR)/sbdb \
 	    $(if $(WITH_ORBFIT),--orbfit $(ORBFIT_OUT),) \
 	    $(if $(WITH_LAYUP),--layup $(LAYUP_OUT),) \
-	    $(if $(WITH_ADAM_CORE),--adam-core $(ADAM_CORE_OUT),) \
 	    $(if $(WITH_ADAM_CORE_RUST),--adam-core-rust $(ADAM_CORE_RUST_OUT),) \
 	    $(FIT_VS_JPL_FLAGS)
 $(RUST_MERGED): $(RUST) $(ASSIST_OUT) $(FINDORB_OUT) $(FINDORB_RADAR_OUT) $(if $(WITH_OORB),$(OORB_OUT),) \
                 $(KETE_OUT) $(JORBIT_OUT) $(GRSS_OUT) \
-                $(if $(WITH_ORBFIT),$(ORBFIT_OUT),) $(if $(WITH_LAYUP),$(LAYUP_OUT),) $(if $(WITH_ADAM_CORE),$(ADAM_CORE_OUT),) $(if $(WITH_ADAM_CORE_RUST),$(ADAM_CORE_RUST_OUT),) $(EMP_VAL_BIN)
-	@echo "──── Merge ASSIST + find_orb$(if $(WITH_OORB), + OpenOrb,) + kete + jorbit + GRSS$(if $(WITH_ORBFIT), + OrbFit,)$(if $(WITH_LAYUP), + layup,)$(if $(WITH_ADAM_CORE), + adam-core,)$(if $(WITH_ADAM_CORE_RUST), + adam-core-rust,) into rust (fallback) ──"
+                $(if $(WITH_ORBFIT),$(ORBFIT_OUT),) $(if $(WITH_LAYUP),$(LAYUP_OUT),) $(if $(WITH_ADAM_CORE_RUST),$(ADAM_CORE_RUST_OUT),) $(EMP_VAL_BIN)
+	@echo "──── Merge ASSIST + find_orb$(if $(WITH_OORB), + OpenOrb,) + kete + jorbit + GRSS$(if $(WITH_ORBFIT), + OrbFit,)$(if $(WITH_LAYUP), + layup,)$(if $(WITH_ADAM_CORE_RUST), + adam-core-rust,) into rust (fallback) ──"
 	@$(EMP_VAL_BIN) merge-external -i $(RUST) -o $(RUST_MERGED) \
 	    --assist $(ASSIST_OUT) --findorb $(FINDORB_OUT) \
 	    --findorb-radar $(FINDORB_RADAR_OUT) \
@@ -1735,7 +1686,6 @@ $(RUST_MERGED): $(RUST) $(ASSIST_OUT) $(FINDORB_OUT) $(FINDORB_RADAR_OUT) $(if $
 	    --jpl-sbdb-cache $(CACHE_DIR)/sbdb \
 	    $(if $(WITH_ORBFIT),--orbfit $(ORBFIT_OUT),) \
 	    $(if $(WITH_LAYUP),--layup $(LAYUP_OUT),) \
-	    $(if $(WITH_ADAM_CORE),--adam-core $(ADAM_CORE_OUT),) \
 	    $(if $(WITH_ADAM_CORE_RUST),--adam-core-rust $(ADAM_CORE_RUST_OUT),) \
 	    $(FIT_VS_JPL_FLAGS)
 
@@ -1808,7 +1758,6 @@ reduce: build-empyrean-validation check-data-dir
 	add --grss-radar    "$(GRSS_RADAR_OUT)"       ""; \
 	add --orbfit        "$(ORBFIT_OUT)"          ""; \
 	add --layup         "$(LAYUP_OUT)"           ""; \
-	add --adam-core      "$(ADAM_CORE_OUT)"        ""; \
 	add --adam-core-rust "$(ADAM_CORE_RUST_OUT)"   ""; \
 	if [ -d "$(CACHE_DIR)/sbdb" ]; then flags="$$flags --jpl-sbdb-cache $(CACHE_DIR)/sbdb $(FIT_VS_JPL_FLAGS)"; fi; \
 	if [ -s "$(RESULTS_DIR)/comparators-absent.txt" ]; then flags="$$flags --comparator-absent-file $(RESULTS_DIR)/comparators-absent.txt"; fi; \

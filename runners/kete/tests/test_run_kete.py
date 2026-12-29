@@ -74,18 +74,96 @@ def test_the_sixteen_masses_are_kete_five_plus_eleven_registered(runner):
 
 
 @pytest.mark.parametrize(
-    "excluded, unsupported",
-    [([2000007], True), ([2000004], True), ([2000002], True), ([2000010], True),
-     ([2000511], True), ([], False), ([2000005], False), (None, False)],
+    "excluded, kete_ids",
+    [([2000007], [2000007]),            # Iris: one of the eleven the runner registers, id 2000000+n
+     ([2000004], [20000004]),           # Vesta: kete's own five ride Horizons ids 20000000+n
+     ([2000002], [20000002]), ([2000010], [20000010]),
+     ([2000511], [2000511]), ([], []), ([2000005], []), (None, [])],
 )
-def test_a_self_perturber_row_is_named_unsupported(runner, excluded, unsupported):
+def test_the_plan_names_the_mass_to_leave_out_by_its_own_kete_id(runner, excluded, kete_ids):
     row = {"object": "X", "test_type": "propagation"}
     if excluded is not None:
         row["excluded_perturbers_naif"] = excluded
-    why = runner.kete_unsupported_reason(row)
-    assert (why is not None) == unsupported
-    if unsupported:
-        assert "self-perturber" in why and "sixteen" in why
+    assert runner.left_out_ids(row) == kete_ids
+    assert set(kete_ids) <= runner.KETE_MASS_IDS
+    assert not hasattr(runner, "kete_unsupported_reason"), "the self-perturber refusal is gone"
+
+
+class _MassTable:
+    """kete's process-wide mass table, as the runner reads and writes it."""
+
+    def __init__(self, ids):
+        self.rows = {i: (1e-10, 1e-6) for i in ids}
+        self.writes = []
+        table = self
+
+        class _Core:
+            @staticmethod
+            def registered_masses():
+                return [(f"b{i}", i, m, r) for i, (m, r) in table.rows.items()]
+
+        class _Prop:
+            @staticmethod
+            def register_custom_mass(naif, mass, radius):
+                table.writes.append((naif, mass, radius))
+                table.rows[naif] = (mass, radius)
+
+        self._core, self.propagation = _Core, _Prop
+
+
+def test_a_mass_left_out_is_zero_inside_the_block_and_restored_after_even_on_error(runner, monkeypatch):
+    """The table is process-wide: Vesta's own mass is zero for Vesta's rows and exactly what it was
+    for every row after, whether the block ends or raises. Mutation: skip the restore and the table
+    stays zero for the next object; skip the zeroing and the in-block mass is unchanged."""
+    table = _MassTable(runner.KETE_MASS_IDS)
+    table.rows[20000004] = (1.3e-10, 2.6e-6)
+    monkeypatch.setattr(runner, "kete", table)
+    with runner.masses_left_out([20000004]):
+        assert table.rows[20000004] == (0.0, 0.0)
+        assert table.rows[20000001] == (1e-10, 1e-6), "no other body is touched"
+    assert table.rows[20000004] == (1.3e-10, 2.6e-6)
+    with pytest.raises(RuntimeError):
+        with runner.masses_left_out([20000004]):
+            raise RuntimeError("an impact")
+    assert table.rows[20000004] == (1.3e-10, 2.6e-6)
+    # Nothing to leave out writes nothing at all.
+    table.writes.clear()
+    with runner.masses_left_out([]):
+        pass
+    assert table.writes == []
+
+
+def test_a_mass_kete_does_not_hold_is_refused_by_name(runner, monkeypatch):
+    monkeypatch.setattr(runner, "kete", _MassTable([20000001]))
+    with pytest.raises(runner.KeteDataError, match="20000004"):
+        with runner.masses_left_out([20000004]):
+            pass
+
+
+def test_pluto_is_registered_and_kete_must_then_hold_it(runner):
+    class Pluto(_MassTable):
+        def __init__(self, hold):
+            super().__init__([20000001])
+            self.asked = []
+            table = self
+            real = self.propagation.register_custom_mass
+
+            class _Prop:
+                register_custom_mass = staticmethod(real)
+
+                @staticmethod
+                def register_mass(naif):
+                    table.asked.append(naif)
+                    if hold:
+                        table.rows[naif] = (7.3e-9, 0.0)
+
+            self.propagation = _Prop
+
+    ok = Pluto(True)
+    runner.register_pluto(ok)
+    assert ok.asked == [9] and runner.PLUTO_NAIF == 9
+    with pytest.raises(runner.KeteDataError, match="Pluto"):
+        runner.register_pluto(Pluto(False))
 
 
 class _FakeKete:
@@ -138,15 +216,43 @@ def test_a_registry_short_of_sixteen_is_refused(runner):
         runner.register_sb441_n16(fake)
 
 
+# Vesta from the plan (dt = +30 d; the plan excludes its own NAIF id 2000004) and its Horizons
+# position, ICRF about the barycentre, au.
+VESTA = {
+    "object": "Vesta", "test_type": "propagation", "epoch_mjd_tdb": 58849.0, "t_mjd_tdb": 58879.0,
+    "dt_days": 30.0, "propagation_uncertainty": "none_detection_on",
+    "ic_pos_au": [1.2398061302988215, 2.1406869314716226, 0.6904672131231104],
+    "ic_vel_au_d": [-0.008787643183723836, 0.004460680990757415, 0.0029270729787676947],
+    "excluded_perturbers_naif": [2000004],
+}
+VESTA_REF = [0.9670768412237744, 2.257354390195268, 0.7726356828642159]
+# 2008 LC18 at -15 y: 413.8 km from Horizons without Pluto, 0.38 km with it (measured).
+LC18 = {
+    "object": "2008 LC18", "test_type": "propagation", "epoch_mjd_tdb": 60200.0,
+    "t_mjd_tdb": 60200.0 - 5475.0, "dt_days": -5475.0, "propagation_uncertainty": "none_detection_on",
+}
+
+
+def _ecliptic_to_icrf(p):
+    import math
+
+    s, c = math.sin(84381.448 * math.pi / 648000.0), math.cos(84381.448 * math.pi / 648000.0)
+    return [p[0], c * p[1] - s * p[2], s * p[1] + c * p[2]]
+
+
 @pytest.mark.skipif(not DATA, reason="set KETE_DATA_DIR to the kete folder (kete venv)")
-def test_kete_runs_sixteen_masses_and_names_iris_unsupported(runner, tmp_path):
-    """A plain heliocentric orbit propagates finite with the sixteen masses; Iris,
-    which the plan excludes from its own forces, is named unsupported and not run."""
+def test_kete_runs_sixteen_masses_pluto_and_leaves_vesta_out_of_its_own_forces(runner, tmp_path):
+    """A plain orbit propagates finite with the sixteen masses and Pluto. Vesta, which the plan
+    excludes from its own forces, now runs: with its own mass zeroed it lands 1 km or less from
+    Horizons at +30 d (with its mass on, kete stops at "impact with 20000004"), and the plain row
+    after it is bit-for-bit the plain row before it, so the mass table was put back.
+    Mutation: skip the zeroing and the Vesta row has no result; skip the restore and the third
+    row differs from the first."""
     base = {"epoch_mjd_tdb": 61200.0, "dt_days": -365.0, "t_mjd_tdb": 60835.0,
             "ic_pos_au": [2.5, 0.0, 0.0], "ic_vel_au_d": [0.0, 0.0108, 0.0005],
             "propagation_uncertainty": "none_detection_on", "test_type": "propagation"}
-    plain, iris = _run_main(tmp_path, [{**base, "object": "Plain"},
-                                       {**base, "object": "Iris", "excluded_perturbers_naif": [2000007]}])
+    plain, vesta, plain_after = _run_main(
+        tmp_path, [{**base, "object": "Plain"}, VESTA, {**base, "object": "Plain after"}])
     native = plain["kete_native"]
     assert all(abs(x) < 10 for x in native["pos"]), plain
     # labelled as kete holds it; no converted position and no comparison is written
@@ -156,10 +262,12 @@ def test_kete_runs_sixteen_masses_and_names_iris_unsupported(runner, tmp_path):
     assert native["frame"] == "ecliptic_j2000" and native["origin"] == "ssb"
     assert native["time_scale"] == "tdb" and native["distance_unit"] == "au"
     assert not any(k in plain for k in ("kete_pos_au", "kete_vs_horizons_km"))
-    assert "kete_unsupported" not in plain
-    assert iris["kete_unsupported"] == runner.SELF_PERTURBER_UNSUPPORTED
-    assert "kete_native" not in iris and "kete_time_ms" not in iris
-    assert iris["kete_settings"]["asteroid_masses"].startswith("16 (SB441-N16)")
+    assert "kete_unsupported" not in vesta and "kete_native" in vesta
+    km = sum((a - b) ** 2 for a, b in zip(_ecliptic_to_icrf(vesta["kete_native"]["pos"]), VESTA_REF)) ** 0.5 * 149597870.7
+    assert km < 1.0, km
+    assert plain_after["kete_native"]["pos"] == plain["kete_native"]["pos"]
+    assert vesta["kete_settings"]["asteroid_masses"].startswith("16 (SB441-N16)")
+    assert "Pluto" in vesta["kete_settings"]["force_model"]
 
 
 # Fields that differ between any two runs of the same rows: the run's clock.
@@ -243,12 +351,32 @@ def test_a_state_in_an_unknown_frame_or_about_an_unknown_origin_is_not_written(r
     assert runner._fitted_state(_Fit(center=399)) == {}
 
 
-def test_no_covariance_is_written_and_the_unread_attribute_is_gone(runner):
-    """kete 3.3.0's covariance is `uncertain_state.cov_matrix` in equinoctial elements, which
-    the runner does not convert, so none is written (the card names it). The `covariance`
-    attribute this runner once read never existed: even a result that has one writes nothing."""
-    out = runner._fitted_state(_Fit([[1.0] * 6] * 6))
-    assert "kete_od_fit_cov" not in out
+def _cov_fit(frame, rows=8, nan=False):
+    """A fit whose `uncertain_state.cartesian_cov_matrix` is `rows` square (rows beyond 6 are
+    fitted force terms), entry (i, j) = 10*i + j + 1 so a wrong block is visible."""
+    full = [[float(10 * i + j + 1) for j in range(rows)] for i in range(rows)]
+    if nan:
+        full[2][3] = float("nan")
+    fit = _Fit(frame=frame)
+    fit.uncertain_state = type("U", (), {"cartesian_cov_matrix": full})()
+    return fit
+
+
+def test_the_covariance_is_kete_own_6x6_block_in_the_state_frame_and_nothing_else(runner):
+    """kete writes the fit covariance in the same frame as its state (Sun-centred ecliptic, au and
+    au/day) and the runner carries the position-velocity block untouched. Mutation: take the
+    wrong block (the last six rows), convert it, or write it with another state's label and the
+    block below no longer matches."""
+    out = runner._fitted_state(_cov_fit("ecliptic"))
+    assert out["kete_od_fit_cov"] == [[float(10 * i + j + 1) for j in range(6)] for i in range(6)]
+    assert out["kete_od_fit_frame"] == runner.KETE_COV_FRAME
+    # Six rows only (no force terms) is the same block.
+    assert runner._fitted_state(_cov_fit("ecliptic", rows=6))["kete_od_fit_cov"] == out["kete_od_fit_cov"]
+    # A covariance in a frame other than the state's own label is never written.
+    assert "kete_od_fit_cov" not in runner._fitted_state(_cov_fit("equatorial"))
+    # A covariance kete does not give, or gives non-finite, is not written.
+    assert "kete_od_fit_cov" not in runner._fitted_state(_Fit())
+    assert "kete_od_fit_cov" not in runner._fitted_state(_cov_fit("ecliptic", nan=True))
     assert not hasattr(runner, "_cov_block6")
 
 
@@ -335,17 +463,12 @@ def test_the_native_epoch_is_the_states_own_jd_not_a_requested_one(runner):
     assert runner._native_state(st)["epoch_mjd"] == 60000.125
 
 
-def test_kete_writes_no_covariance_as_its_contract_declares(runner, tmp_path, monkeypatch):
-    """Contract (src/adapter.rs `Kete`): fit_covariance = false. The fitted-state record carries a
-    state and its labels and never a covariance."""
-    class R:
-        state = type("S", (), {"frame": "equatorial", "center_id": 0, "jd": 2460000.5,
-                               "pos": [1.0, 0.0, 0.0], "vel": [0.0, 0.01, 0.0]})()
-        covariance = [[1.0] * 6] * 6  # even if the object offered one, nothing is written
-
-    out = runner._fitted_state(R())
-    assert out["kete_od_fit_pos_au"] == [1.0, 0.0, 0.0]
-    assert "kete_od_fit_cov" not in out
+def test_kete_writes_a_covariance_as_its_contract_declares(runner):
+    """Contract (src/adapter.rs `Kete`): fit_covariance = true. The fitted-state record carries the
+    covariance kete itself computed at its own fit epoch, with the state's labels."""
+    out = runner._fitted_state(_cov_fit("ecliptic"))
+    assert len(out["kete_od_fit_cov"]) == 6 and all(len(r) == 6 for r in out["kete_od_fit_cov"])
+    assert (out["kete_od_fit_frame"], out["kete_od_fit_origin"]) == ("ecliptic_j2000", "sun")
 
 
 def test_kete_n_body_returns_the_ecliptic_frame_whatever_it_is_given(runner, kete):

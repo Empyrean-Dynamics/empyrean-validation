@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measure how far a real initial orbit determination lands from JPL's orbit, once, and seal it.
 
-GRSS and OrbFit cannot start a fit from observations alone, and the 0.11.0 engine cannot hand
+GRSS and OrbFit are given an orbit to start from, and the 0.11.0 engine cannot hand
 out the initial orbit empyrean starts from (bead empyrean-g5w9c; `tests/od_iod_route.rs`). They are
 started from an IOD-sized random offset of JPL's orbit instead (`src/od_start.rs`). This script
 measures the size.

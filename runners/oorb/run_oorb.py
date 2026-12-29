@@ -9,14 +9,13 @@ find_orb, kete, and jorbit.
 Schema mirrors the ValidationResult shape used by every other channel.
 oorb-specific fields:
     oorb_native             - oorb's propagated state as the module returned it (heliocentric,
-                              ecliptic J2000, au, epoch MJD TT), with its labels
-                              (propagation rows)
+                              ecliptic J2000, au, epoch MJD in OpenOrb's clock: TDB, see below),
+                              with its labels (propagation rows)
     oorb_native_sky         - oorb's RA/Dec (degrees, equatorial J2000) and range (au)
                               (ephemeris rows)
     The runner converts nothing and compares nothing with Horizons: the plan row carries oorb's
-    input already prepared by the harness (heliocentric ECLIPTIC J2000, epochs in TT and UTC: the
-    basis pyoorb takes and the one the OrbFit input already uses), and the harness converts the
-    native result with empyrean and derives every difference.
+    input already prepared by the harness (heliocentric ECLIPTIC J2000, epochs in TDB and UTC), and
+    the harness converts the native result with empyrean and derives every difference.
     oorb_time_ms            - wall-clock of the propagate call, or of the ephemeris call, alone
 
 OD rows are skipped - oorb's orbit-fitting workflow (Ranging / LSL) is a multi-stage pipeline that
@@ -29,6 +28,17 @@ call, and nothing else (the arrays are built outside the timer). Rows run one at
 process (`--jobs 1`, the default), so no timed call competes with another for a core. More jobs
 run in worker processes, each with its own ephemeris and warm-ups: the same states, contended times.
 
+OpenOrb's clock. The module labels its time scale TT and TDB with the same number
+(classes/Time_class.f90:494-499) and reads DE440 at the number it holds unconverted
+(modules/planetary_data.f90:572-613; the integrator calls `planetary_ephemeris(mjd_tdt, ...)`,
+modules/integrators.f90:2185). Its clock is TDB. The harness therefore hands it TDB epochs, and the
+runner passes pyoorb's code for the scale its label calls TT (3) unchanged: the number is TDB, the
+label is OpenOrb's. The result's epoch is read back the same way. An ephemeris takes the observation
+time in UTC (`SCALE_UTC`); pyoorb converts it to TT and uses that number as TDB, so the true UTC of the
+target puts the planets and the object up to 1.657 ms (TDB - TT) early. From a relative speed of at most
+30 km/s that is at most 50 m, 0.07 mas of sky at 1 au (computed, not measured); the Earth's orientation,
+which wants the true UTC, is right.
+
 Force model. Stock pyoorb never sets `asteroid_perturbers` and hard-codes `integration_step = 5.0`,
 while the OpenOrb CLI the suite specifies runs the BC430 asteroids on at step 1.0. `setup.sh`
 builds pyoorb from a COPY of the pinned source with that two-line change applied
@@ -39,16 +49,19 @@ pyoorb. The CLI built beside it is the reference of the agreement check (tests/t
 Data and model (each tool at its own best practice on the suite's data products). Everything oorb
 reads comes from the oorb/ folder of the third-party tool set (`--data-dir`), linked into a private
 OORB_DATA directory: de440.dat (OpenOrb's binary form of DE440), OBSCODE.dat, ET-UT.dat,
-TAI-UTC.dat, and the BC430 asteroid files asteroid_indices.txt, asteroid_ephemeris.txt and
-asteroid_masses.txt (Baer & Chesley 2017, "BC430 Asteroid Ephemerides",
-doi:10.5281/zenodo.3558850, CC-BY-4.0). The force model is n-body: planets, Moon, Pluto,
-relativity, and every BC430 asteroid the indices file lists (all 300).
-An object that is itself a BC430 perturber (its number, the fixture's permID, is in the indices
-file: Eros, Lutetia, Nysa, Iris, Vesta, Pallas and Hygiea in this catalog) would perturb itself,
-and OpenOrb cannot leave one out of its force model, so each of its rows is a named unsupported
-row carrying the reason in `oorb_unsupported` and is never run: the rule the adam-core and layup
-runners follow, and no row runs a different force model.
-OpenOrb models no non-gravitational acceleration; rows whose plan carries A1/A2/A3 say so.
+TAI-UTC.dat, and the BC430 asteroid files asteroid_ephemeris.txt and asteroid_masses.txt (Baer &
+Chesley 2017, "BC430 Asteroid Ephemerides", doi:10.5281/zenodo.3558850, CC-BY-4.0). The force
+model is n-body: planets, Moon, Pluto, relativity and the sixteen SB441-N16 asteroids JPL's model
+carries. OpenOrb reads which BC430 asteroids to integrate from asteroid_indices.txt (a line that
+starts with `#` is switched off, modules/planetary_data.f90:1595-1636), so the runner writes a
+private copy of that file beside the links with only the sixteen active (the registered file is not
+changed; a missing number is refused by name). BC430 carries its own masses and ephemerides for the
+sixteen, not SB441-N16's.
+An object that is itself one of the sixteen is left out of its own forces the way OpenOrb allows: its
+own line is commented out of the private file. The file is read once, at `oorb_init`, so such an
+object's rows run in a process of their own with that file; every other row runs in this process.
+OpenOrb models no non-gravitational acceleration; rows whose plan carries A1/A2/A3 are named
+unsupported and never run.
 
 oorb is GPL-3.0 licensed and never linked into empyrean. The runner loads the upstream module
 built by `setup.sh` at a pinned commit.
@@ -83,15 +96,16 @@ OORB_DATA_FILES = (
     "asteroid_ephemeris.txt",
     "asteroid_masses.txt",
 )
-# A BC430 body integrated with the BC430 perturbers on is pulled toward its own
-# ephemeris (a 1/r^2 self-singularity: Eros 1.8e8 km from Horizons at p50), and
-# OpenOrb's conf switches the asteroids for every body at once. Such an object's
-# rows are named unsupported rows, never run, the rule the adam-core and layup
-# runners follow (owner ruling 2026-11-10: no per-object switch of force model).
-SELF_PERTURBER_UNSUPPORTED = (
-    "self-perturber: BC430 includes the object and OpenOrb's n-body force model "
-    "cannot leave a body out, so the object would perturb itself"
-)
+# JPL's sixteen asteroid perturbers (SB441-N16), by asteroid number, the only BC430 lines kept active.
+SB441_N16 = (1, 2, 3, 4, 7, 10, 15, 16, 31, 52, 65, 87, 88, 107, 511, 704)
+# The plan names an object that is one of the sixteen by 2000000+n in excluded_perturbers_naif.
+PLAN_NAIF_BASE = 2_000_000
+
+
+class OorbDataError(RuntimeError):
+    """The oorb folder cannot give OpenOrb the sixteen; names the gap."""
+
+
 # OpenOrb's force model is gravity only (classes/Orbit_class.f90 has no non-gravitational term).
 # A row whose plan IC carries any A term would run under another force model than JPL's, so it
 # is named unsupported and never run: no term is dropped silently. The words lead with the
@@ -107,46 +121,40 @@ def has_nongrav(row: dict) -> bool:
     return any(row.get(k) for k in ("ic_a1", "ic_a2", "ic_a3"))
 
 
-def bc430_numbers(data_dir: Path) -> set[int]:
-    """The asteroid numbers OpenOrb integrates as perturbers: the active
-    (uncommented) lines of the folder's asteroid_indices.txt."""
-    nums = set()
-    for line in (data_dir / "asteroid_indices.txt").read_text().splitlines():
-        tok = line.split()
-        if tok and not line.lstrip().startswith("#") and tok[0].isdigit():
-            nums.add(int(tok[0]))
-    return nums
+def left_out_numbers(row: dict) -> tuple[int, ...]:
+    """The asteroid numbers to leave out of this plan row's forces: the object's own, when the plan
+    names it among the sixteen in `excluded_perturbers_naif`. An id that is not one of the sixteen is
+    not in OpenOrb's model here and is not its to leave out."""
+    ids = row.get("excluded_perturbers_naif") or ()
+    return tuple(sorted(i - PLAN_NAIF_BASE for i in ids if i - PLAN_NAIF_BASE in SB441_N16))
 
 
-def fixture_number(fixtures_dir: Path, name: str) -> int | None:
-    """The object's asteroid number from its fixture's permID, or None (unnumbered)."""
-    psv = fixtures_dir / f"{name.replace('/', '_')}.psv"
-    if not psv.is_file():
-        return None
-    header = None
-    for line in psv.read_text().splitlines():
-        if line.startswith(("#", "!")) or not line.strip():
-            continue
-        cols = [c.strip() for c in line.split("|")]
-        if header is None:
-            header = cols
-            if "permID" not in header:
-                return None
-            continue
-        perm = cols[header.index("permID")] if len(cols) > header.index("permID") else ""
-        return int(perm) if perm.isdigit() else None
-    return None
-
-
-def self_perturbers(objects, fixtures_dir: Path, data_dir: Path) -> set[str]:
-    """The objects that are themselves BC430 perturbers: the fixture's permID is
-    an active number of the folder's asteroid_indices.txt."""
-    perturbers = bc430_numbers(data_dir)
-    return {o for o in objects if fixture_number(fixtures_dir, o) in perturbers}
+def private_indices(registered: str, left_out: tuple[int, ...] = ()) -> str:
+    """The text of the private asteroid_indices.txt: the registered file's lines, in their order
+    (OpenOrb pairs line i with line i of the ephemeris and mass files), each active only when its
+    asteroid is one of the sixteen and not one of ``left_out``. A line starting with `#` is
+    OpenOrb's own switch-off. Raises, naming them, when a number of the sixteen is not in the file."""
+    nums = []
+    for line in registered.splitlines():
+        tok = line.strip().lstrip("#").split()
+        if tok and tok[0].isdigit():
+            nums.append(int(tok[0]))
+    missing = [n for n in SB441_N16 if n not in nums]
+    if missing:
+        raise OorbDataError(
+            f"the registered asteroid_indices.txt lacks asteroid numbers {missing} of the sixteen"
+        )
+    off = [n for n in left_out if n not in SB441_N16]
+    if off:
+        raise OorbDataError(f"asteroid numbers {off} are not among the sixteen: nothing to leave out")
+    keep = set(SB441_N16) - set(left_out)
+    return "".join((f"{n}\n" if n in keep else f"#{n}\n") for n in nums)
 
 
 
 # pyoorb's own codes (python/pyoorb/pyoorb.f90): orbit element type CART, time scales TT and UTC.
+# OpenOrb's "TT" is the label of its clock, which is TDB: it reads DE440 at the number unconverted
+# (see the module docstring), so a number passed with SCALE_TT is a TDB number.
 ELEMENTS_CART = 1.0
 SCALE_UTC = 1.0
 SCALE_TT = 3.0
@@ -173,21 +181,21 @@ def init_process(data_dir: str) -> None:
 
 def _oorb_input(row: dict) -> dict | None:
     """The input the harness prepared for oorb: the catalog state heliocentric, ECLIPTIC J2000
-    (pyoorb's own basis), au and au/day, with the IC and target epochs as MJD in TT and the target
-    as MJD in UTC. None when the plan row carries none (no initial condition)."""
+    (pyoorb's own basis), au and au/day, with the IC and target epochs as MJD in TDB (OpenOrb's
+    clock) and the target as MJD in UTC. None when the plan row carries none (no initial condition)."""
     inp = (row.get("tool_inputs") or {}).get("oorb")
     if inp is None:
         return None
-    want = {"frame": "ecliptic_j2000", "origin": "sun", "time_scale": "tt", "distance_unit": "au"}
+    want = {"frame": "ecliptic_j2000", "origin": "sun", "time_scale": "tdb", "distance_unit": "au"}
     got = {k: inp.get(k) for k in want}
     if got != want:
-        raise ValueError(f"the plan row's oorb input is not heliocentric ecliptic au in TT: {got}")
+        raise ValueError(f"the plan row's oorb input is not heliocentric ecliptic au in TDB: {got}")
     return inp
 
 
 def _orbit_array(inp: dict) -> list:
     """The one-orbit input pyoorb takes (12 columns): id, the six Cartesian elements, the element
-    type, the epoch and its scale (TT), H and G. A plain nested list (f2py makes the Fortran array
+    type, the epoch and its scale code (OpenOrb's TT label, a TDB number), H and G. A plain nested list (f2py makes the Fortran array
     from it); built outside the timer."""
     return [[1.0, *inp["pos"], *inp["vel"], ELEMENTS_CART, inp["epoch_mjd"], SCALE_TT, H_MAG, G_SLOPE]]
 
@@ -213,14 +221,14 @@ def _propagate(row: dict) -> dict | None:
             file=sys.stderr,
         )
         return None
-    # What oorb returned, labelled: heliocentric, ecliptic J2000, au, at the MJD TT the module
-    # reports for its output orbit. The harness rotates it, moves it to the barycentre and
+    # What oorb returned, labelled: heliocentric, ecliptic J2000, au, at the MJD the module
+    # reports for its output orbit, which is a TDB number (OpenOrb's clock). The harness rotates it, moves it to the barycentre and
     # compares it.
     return {
         "oorb_native": {
             "frame": "ecliptic_j2000",
             "origin": "sun",
-            "time_scale": "tt",
+            "time_scale": "tdb",
             "distance_unit": "au",
             # The epoch the module wrote, never the one asked for: the harness refuses a result
             # whose own epoch is not the reference epoch.
@@ -317,32 +325,41 @@ OORB_SETTINGS = {
     "commit": "",  # filled from the build (setup.sh's pin) in main()
     "timer": "the pyoorb propagate call or ephemeris call, in process; the ephemeris is loaded "
     "once and each call kind is warmed up once per process, untimed",
-    "patch": "pyoorb.f90 patched at build time: BC430 asteroid perturbers on, integration step 1.0 d",
+    "patch": "pyoorb.f90 patched at build time: asteroid perturbers on, integration step 1.0 d",
     "dynamical_model": "n-body, Bulirsch-Stoer as shipped",
-    "perturbers": "planets, Moon, Pluto and every BC430 asteroid the indices file "
-    "lists (300; Baer & Chesley 2017)",
-    "self_perturbers": "",  # the plan's BC430 bodies, named unsupported; set in main()
+    "perturbers": "planets, Moon, Pluto and the sixteen SB441-N16 asteroids from BC430 (Baer & "
+    "Chesley 2017; BC430's own masses and ephemerides), through a private asteroid_indices.txt "
+    "with only those sixteen active",
+    "self_perturbers": "",  # the plan's objects among the sixteen; set in main()
     "non_grav": "none: gravity only; an object with a non-gravitational term is a named unsupported row",
     "relativity": "on (as shipped)",
     "planetary_ephemeris": "de440.dat from the oorb/ folder",
-    "frame": "the catalog state made heliocentric ecliptic (epochs in TT) by empyrean "
+    "clock": "TDB: OpenOrb reads DE440 at the number it holds, whatever it labels it; the "
+    "epochs are handed to it as TDB numbers under its TT label",
+    "frame": "the catalog state made heliocentric ecliptic (epochs in TDB) by empyrean "
     "before the run; oorb's ecliptic heliocentric result converted back by empyrean",
     "uncertainty": "state only (covariance rows are not replayed)",
 }
 
-def stage_data(data_dir: Path, dest: Path) -> list[str]:
-    """Link every file oorb opens from the oorb/ folder into ``dest`` (its
-    OORB_DATA). Returns the files the folder lacks (empty: ready)."""
+def stage_data(data_dir: Path, dest: Path, left_out: tuple[int, ...] = ()) -> list[str]:
+    """Link every file oorb opens from the oorb/ folder into ``dest`` (its OORB_DATA), except
+    asteroid_indices.txt, which is written there as the private copy with only the sixteen active
+    and ``left_out`` commented out. Returns the files the folder lacks (empty: ready); raises
+    OorbDataError when the registered indices file lacks one of the sixteen."""
     missing = [n for n in OORB_DATA_FILES if not (data_dir / n).is_file()
                or (data_dir / n).stat().st_size == 0]
     if missing:
         return missing
+    text = private_indices((data_dir / "asteroid_indices.txt").read_text(), left_out)
     dest.mkdir(parents=True, exist_ok=True)
     for n in OORB_DATA_FILES:
         link = dest / n
         if link.is_symlink() or link.exists():
             link.unlink()
-        link.symlink_to((data_dir / n).resolve())
+        if n == "asteroid_indices.txt":
+            link.write_text(text)
+        else:
+            link.symlink_to((data_dir / n).resolve())
     return []
 
 
@@ -354,6 +371,21 @@ def _oorb_source_version(prefix: Path) -> str:
     if not commit_file.is_file():
         return "oorb unknown (no COMMIT from setup.sh)"
     return f"oorb {commit_file.read_text().strip()[:7]}"
+
+
+def run_in_own_process(staged: str, items: list) -> list:
+    """Run ``items`` in one spawned process loaded from ``staged`` (its own OORB_DATA): the
+    asteroid indices are read at `oorb_init`, once per process, so a row that leaves a body out
+    cannot share a process with one that does not. Each such process warms each call kind up once."""
+    import multiprocessing  # noqa: PLC0415
+
+    with ProcessPoolExecutor(
+        max_workers=1,
+        mp_context=multiprocessing.get_context("spawn"),
+        initializer=init_process,
+        initargs=(staged,),
+    ) as pool:
+        return list(pool.map(compute, items))
 
 
 def main() -> int:
@@ -370,12 +402,6 @@ def main() -> int:
         type=Path,
         default=Path(__file__).parent / "install",
         help="oorb install prefix (defaults to setup.sh's output dir); holds COMMIT",
-    )
-    p.add_argument(
-        "--fixtures-dir",
-        type=Path,
-        required=True,
-        help="ADES PSV fixtures: each object's permID says whether it is itself a BC430 perturber",
     )
     p.add_argument(
         "--tool-inputs",
@@ -408,7 +434,23 @@ def main() -> int:
         )
         return 1
     work = Path(tempfile.mkdtemp(prefix="oorb_data_"))
-    missing = stage_data(args.data_dir, work / "data")
+    plan = json.loads(args.input.read_text())
+    if not plan:
+        print("input plan empty", file=sys.stderr)
+        return 1
+    # The sets of asteroids left out, one per distinct object among the sixteen; each set has its
+    # own staged folder (the indices file is read once per process, at `oorb_init`).
+    left_sets = sorted({left_out_numbers(r) for r in plan} - {()})
+    try:
+        missing = stage_data(args.data_dir, work / "data")
+        staged_by_set = {}
+        for k, left in enumerate(left_sets):
+            if not missing:
+                staged_by_set[left] = work / f"data-left-out-{k}"
+                stage_data(args.data_dir, staged_by_set[left], left)
+    except OorbDataError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 1
     if missing:
         print(
             f"ERROR: the oorb folder {args.data_dir} lacks {', '.join(missing)}; "
@@ -416,11 +458,10 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
-    plan_objects = {r.get("object") for r in json.loads(args.input.read_text()) if r.get("object")}
-    unsupported = self_perturbers(plan_objects, args.fixtures_dir, args.data_dir)
+    left_objects = sorted({r["object"] for r in plan if left_out_numbers(r)})
     OORB_SETTINGS["self_perturbers"] = (
-        f"{', '.join(sorted(unsupported)) or 'none'}: named unsupported (BC430 includes "
-        "each; OpenOrb cannot leave a body out of its force model)"
+        f"{', '.join(left_objects) or 'none'}: each runs in a process of its own with its own "
+        "line of asteroid_indices.txt commented out"
     )
     commit_file = args.prefix / "COMMIT"
     OORB_SETTINGS["commit"] = (
@@ -428,15 +469,11 @@ def main() -> int:
     )
     staged = str(work / "data")
     print(f"oorb data: {args.data_dir} -> {staged}", file=sys.stderr)
-    print("oorb dynamics (in process, patched pyoorb): n-body, planets + Moon + Pluto + BC430 "
-          "asteroids, relativity on; "
-          f"named unsupported (self-perturbers): {', '.join(sorted(unsupported)) or 'none'}",
+    print("oorb dynamics (in process, patched pyoorb): n-body, planets + Moon + Pluto + the sixteen "
+          "SB441-N16 asteroids (BC430), relativity on; "
+          f"own mass left out in a process of its own: {', '.join(left_objects) or 'none'}",
           file=sys.stderr)
 
-    plan = json.loads(args.input.read_text())
-    if not plan:
-        print("input plan empty", file=sys.stderr)
-        return 1
     n_inputs = tool_inputs.attach(plan, args.tool_inputs)
 
     print(
@@ -478,11 +515,6 @@ def main() -> int:
         new["oorb_version"] = source_version
         new["oorb_settings"] = OORB_SETTINGS
         out_rows.append(new)
-        if r.get("object") in unsupported:
-            # A named unsupported row: never run, never dropped.
-            new["oorb_unsupported"] = SELF_PERTURBER_UNSUPPORTED
-            n_unsupported += 1
-            continue
         if has_nongrav(r):
             # A named unsupported row: never run under a gravity-only model, never dropped.
             new["oorb_unsupported"] = NONGRAV_UNSUPPORTED
@@ -492,11 +524,16 @@ def main() -> int:
     for reason, n in Counter(r["oorb_unsupported"] for r in out_rows if r.get("oorb_unsupported")).items():
         print(f"{n} rows named unsupported: {reason}", file=sys.stderr)
 
-    work_items = [(r.get("test_type"), r) for r, _new in jobs]
+    # Rows are grouped by the asteroids left out of their forces: the empty set runs in this
+    # process (or its workers), every other set in a process of its own.
+    updates: list = [None] * len(jobs)
+    plain = [i for i, (r, _new) in enumerate(jobs) if not left_out_numbers(r)]
+    plain_items = [(jobs[i][0].get("test_type"), jobs[i][0]) for i in plain]
     if args.jobs <= 1:
         # In this process: one ephemeris load, one warm-up per call kind.
-        init_process(staged)
-        updates = [compute(item) for item in work_items]
+        if plain_items:
+            init_process(staged)
+        plain_updates = [compute(item) for item in plain_items]
     else:
         # Worker processes, each loading the ephemeris once and warming each kind up once. Spawned,
         # never forked: pyoorb's Fortran state is not fork-safe once loaded.
@@ -508,7 +545,14 @@ def main() -> int:
             initializer=init_process,
             initargs=(staged,),
         ) as pool:
-            updates = list(pool.map(compute, work_items))
+            plain_updates = list(pool.map(compute, plain_items))
+    for i, u in zip(plain, plain_updates):
+        updates[i] = u
+    for left in left_sets:
+        idx = [i for i, (r, _new) in enumerate(jobs) if left_out_numbers(r) == left]
+        items = [(jobs[i][0].get("test_type"), jobs[i][0]) for i in idx]
+        for i, u in zip(idx, run_in_own_process(str(staged_by_set[left]), items)):
+            updates[i] = u
     for (_r, new), update in zip(jobs, updates):
         if update is None:
             n_skipped += 1

@@ -372,16 +372,11 @@ struct MergeExternalArgs {
     /// convergence) onto matching rows.
     #[arg(long)]
     layup: Option<PathBuf>,
-    /// adam-core per-channel JSON (from `runners/adam-core/run_adam_core.py`).
-    /// Folds propagation + ephemeris + OD fields (the released adam-core
-    /// 0.8.0 / adam-assist 0.7.0, CORE_OD_V1) onto matching rows, with its
-    /// version and settings.
-    #[arg(long)]
-    adam_core: Option<PathBuf>,
-    /// adam-core Rust-API per-channel JSON (from `runners/adam-core-rust`).
-    /// The same adam-core release through its public Rust crates (adam_core
-    /// 0.8.0 + adam_assist 0.7.0); folds the same fields as `--adam-core`
-    /// under its own tool id, `adam-core-rust`.
+    /// adam-core per-channel JSON (from `runners/adam-core-rust`). The
+    /// released adam-core through its public Rust crates (adam_core 0.8.0 +
+    /// adam_assist 0.7.0, CORE_OD_V1); folds propagation + ephemeris + OD
+    /// fields onto matching rows, with its version and settings, under its
+    /// tool id, `adam-core-rust`.
     #[arg(long)]
     adam_core_rust: Option<PathBuf>,
     /// kete per-channel JSON (from `runners/kete/run_kete.py`). Currently
@@ -1741,7 +1736,7 @@ fn merge_external(args: MergeExternalArgs) -> Result<(), Box<dyn std::error::Err
 fn merge_external_inner(args: MergeExternalArgs) -> Result<(), Box<dyn std::error::Error>> {
     let raw = std::fs::read_to_string(&args.input)
         .map_err(|e| format!("read {}: {e}", args.input.display()))?;
-    let mut rows: Vec<ValidationResult> = serde_json::from_str(&raw)?;
+    let mut rows: Vec<ValidationResult> = empyrean_validation::schema::read_result_rows(&raw)?;
     let mut outcomes: Vec<ComparatorOutcome> = Vec::new();
     for r in &mut rows {
         empyrean_validation::convert::fill_empyrean_comparisons(r);
@@ -1814,7 +1809,7 @@ fn merge_external_inner(args: MergeExternalArgs) -> Result<(), Box<dyn std::erro
         isolated_merge("findorb", &mut rows, &mut outcomes, |rows| {
             let n = merge_findorb(rows, path)?;
             eprintln!("Merged {n} find_orb rows");
-            let (np, ne) = merge_findorb_ephem(rows, path)?;
+            let (np, ne) = merge_findorb_states(rows, path)?;
             if np + ne > 0 {
                 eprintln!("Merged {np} find_orb propagation + {ne} ephemeris reference rows");
             }
@@ -1868,13 +1863,6 @@ fn merge_external_inner(args: MergeExternalArgs) -> Result<(), Box<dyn std::erro
             Ok(Folded::single("rows", n))
         });
     }
-    if let Some(path) = &args.adam_core {
-        isolated_merge("adam-core", &mut rows, &mut outcomes, |rows| {
-            let n = merge_adam_core(rows, path)?;
-            eprintln!("Merged {n} adam-core rows");
-            Ok(Folded::single("rows", n))
-        });
-    }
     if let Some(path) = &args.adam_core_rust {
         isolated_merge("adam-core-rust", &mut rows, &mut outcomes, |rows| {
             let n = merge_adam_core_rust(rows, path)?;
@@ -1907,8 +1895,6 @@ fn merge_external_inner(args: MergeExternalArgs) -> Result<(), Box<dyn std::erro
                 fold_jorbit_fields,
             )?;
             eprintln!("Merged {n} jorbit timing rows");
-            let n_skipped = merge_jorbit_not_attempted(rows, path)?;
-            eprintln!("Named {n_skipped} jorbit ground-observer ephemeris rows as not attempted");
             Ok(Folded::single("timing", n))
         });
     }
@@ -2936,7 +2922,7 @@ fn merge_findorb(
                 .as_str()
                 .unwrap_or("orbit_determination")
                 .to_string();
-            // find_orb's propagation and ephemeris records belong to `merge_findorb_ephem`; keyed
+            // find_orb's propagation and ephemeris records belong to `merge_findorb_states`; keyed
             // here by (object, test type) they would collapse every horizon onto the last.
             if !empyrean_validation::schema::test_types::is_orbit_determination(&tt) {
                 continue;
@@ -3199,40 +3185,7 @@ fn merge_layup(
     Ok(n)
 }
 
-/// Fold the adam-core (Python package) runner fields the schema carries onto a row (generated from the
-/// runner-field table; every key is read, null or not, so the ledger sees it).
-fn fold_adam_core_fields(r: &mut ValidationResult, o: &ToolRecord) {
-    o.mark_folded();
-    carry_run_stamps(r, "adam-core", o);
-    r.adam_core_pos_au = array_of::<3>(&o["adam_core_pos_au"], "adam_core_pos_au");
-    r.adam_core_force_model = string_of(&o["adam_core_force_model"], "adam_core_force_model");
-    r.adam_core_propagator = string_of(&o["adam_core_propagator"], "adam_core_propagator");
-    r.adam_core_epsilon = f64_of(&o["adam_core_epsilon"], "adam_core_epsilon");
-    r.adam_core_adaptive_mode = u32_of(&o["adam_core_adaptive_mode"], "adam_core_adaptive_mode");
-    r.adam_core_models = strings_of(&o["adam_core_models"], "adam_core_models");
-    r.adam_core_profile = string_of(&o["adam_core_profile"], "adam_core_profile");
-    r.adam_core_sigma_fill = string_of(&o["adam_core_sigma_fill"], "adam_core_sigma_fill");
-    r.adam_core_n_obs_dropped_spacebased = u32_of(
-        &o["adam_core_n_obs_dropped_spacebased"],
-        "adam_core_n_obs_dropped_spacebased",
-    );
-    r.adam_core_dropped_stations = strings_of(
-        &o["adam_core_dropped_stations"],
-        "adam_core_dropped_stations",
-    );
-    r.adam_core_status_code = string_of(&o["adam_core_status_code"], "adam_core_status_code");
-    r.adam_core_iterations = u32_of(&o["adam_core_iterations"], "adam_core_iterations");
-    r.adam_core_arc_length_days =
-        f64_of(&o["adam_core_arc_length_days"], "adam_core_arc_length_days");
-    r.adam_core_state_bcart_eq =
-        array_of::<6>(&o["adam_core_state_bcart_eq"], "adam_core_state_bcart_eq");
-    r.adam_core_epoch_mjd_tdb = f64_of(&o["adam_core_epoch_mjd_tdb"], "adam_core_epoch_mjd_tdb");
-    r.adam_core_cov = matrix6_of(&o["adam_core_cov"], "adam_core_cov");
-    r.adam_core_timed_out = bool_of(&o["adam_core_timed_out"], "adam_core_timed_out");
-    r.adam_core_wall_s = f64_of(&o["adam_core_wall_s"], "adam_core_wall_s");
-}
-
-/// Fold the adam-core (Rust API) runner fields the schema carries onto a row (generated from the
+/// Fold the adam-core runner fields the schema carries onto a row (generated from the
 /// runner-field table; every key is read, null or not, so the ledger sees it).
 fn fold_adam_core_rust_fields(r: &mut ValidationResult, o: &ToolRecord) {
     o.mark_folded();
@@ -3317,14 +3270,6 @@ fn fold_findorb_fields(r: &mut ValidationResult, o: &ToolRecord) {
     r.findorb_weighted_rms_residual =
         f64_of(&o["fo_weighted_rms_residual"], "fo_weighted_rms_residual");
     r.findorb_error = string_of(&o["fo_error"], "fo_error");
-}
-
-/// Fold the find_orb propagation rows runner fields the schema carries onto a row (generated from the
-/// runner-field table; every key is read, null or not, so the ledger sees it).
-fn fold_findorb_geo_fields(r: &mut ValidationResult, o: &ToolRecord) {
-    o.mark_folded();
-    carry_run_stamps(r, "findorb", o);
-    r.findorb_geo_vel_au_d = array_of::<3>(&o["fo_geo_vel_au_d"], "fo_geo_vel_au_d");
 }
 
 /// Fold the GRSS runner fields the schema carries onto a row (generated from the
@@ -3459,7 +3404,7 @@ fn fold_orbfit_fields(r: &mut ValidationResult, o: &ToolRecord) {
 /// Record a tool's version, settings and unsupported reason on a row, from the tool
 /// runner's own record.
 ///
-/// Every runner names its fields with one prefix (`fo`, `oorb`, `adam_core`, ...):
+/// Every runner names its fields with one prefix (`fo`, `oorb`, `adam_core_rust`, ...):
 /// `<prefix>_version` is a string, `<prefix>_settings` an object of settings, and
 /// `<prefix>_unsupported` the named reason the tool produced no result for the row.
 /// Values are stored exactly as the runner recorded them (non-string JSON setting
@@ -3562,43 +3507,21 @@ fn convert_native_epochs(
     Ok(())
 }
 
-/// Fold adam-core per-channel JSON (the Python package) onto the reference rows.
-fn merge_adam_core(
-    rows: &mut [ValidationResult],
-    path: &std::path::Path,
-) -> Result<usize, Box<dyn std::error::Error>> {
-    merge_adam_core_channel(rows, path, "adam-core")
-}
-
-/// Fold adam-core Rust-API per-channel JSON onto the reference rows.
-fn merge_adam_core_rust(
-    rows: &mut [ValidationResult],
-    path: &std::path::Path,
-) -> Result<usize, Box<dyn std::error::Error>> {
-    merge_adam_core_channel(rows, path, "adam-core-rust")
-}
-
-/// Fold one adam-core channel's JSON onto the reference rows.
+/// Fold adam-core's per-channel JSON (the Rust API, tool id `adam-core-rust`) onto
+/// the reference rows.
 ///
 /// adam-core (the released 0.8.0 with ASSIST through adam-assist 0.7.0) covers all
-/// three axes, and its two channels (the Python package, `adam-core`, and the Rust
-/// API, `adam-core-rust`) write the same fields under their own prefixes, so one
-/// merge serves both. It routes by test type like [`merge_oorb`] and
+/// three axes. The merge routes by test type like [`merge_oorb`] and
 /// [`merge_grss`]: propagation by (object, dt), ephemeris by (object, dt,
 /// observer), OD by object. A row the runner could not compute (a self-perturber,
 /// a refused or failed fit) carries `<prefix>_unsupported` with the tool's own
 /// reason; it is folded into `tool_unsupported`, never dropped. The runner's
 /// version and settings ride along on every folded row.
-fn merge_adam_core_channel(
+fn merge_adam_core_rust(
     rows: &mut [ValidationResult],
     path: &std::path::Path,
-    tool: &str,
 ) -> Result<usize, Box<dyn std::error::Error>> {
-    let prefix = empyrean_validation::schema::ADAM_CORE_TOOLS
-        .iter()
-        .find(|(t, _)| *t == tool)
-        .map(|(_, p)| *p)
-        .ok_or_else(|| format!("{tool} is not an adam-core channel"))?;
+    let (tool, prefix) = empyrean_validation::schema::ADAM_CORE_TOOL;
     let key = |name: &str| format!("{prefix}_{name}");
     let mut ac = read_tool_records(path)?;
     convert_native_results(prefix, rows, &mut ac)?;
@@ -3618,7 +3541,7 @@ fn merge_adam_core_channel(
                         &mut prop_idx,
                         (name.to_string(), dt as i64),
                         o,
-                        "merge_adam_core_channel",
+                        "merge_adam_core_rust",
                     )?;
                 }
             }
@@ -3630,12 +3553,12 @@ fn merge_adam_core_channel(
                         &mut eph_idx,
                         (name.to_string(), dt as i64, obs.to_string()),
                         o,
-                        "merge_adam_core_channel",
+                        "merge_adam_core_rust",
                     )?;
                 }
             }
             Some("orbit_determination") => {
-                put_unique(&mut od_idx, name.to_string(), o, "merge_adam_core_channel")?;
+                put_unique(&mut od_idx, name.to_string(), o, "merge_adam_core_rust")?;
             }
             _ => {}
         }
@@ -3654,9 +3577,7 @@ fn merge_adam_core_channel(
         };
         let Some(o) = o else { continue };
         let test_type = r.test_type.clone();
-        let f = r
-            .adam_core_fields_mut(tool)
-            .expect("an adam-core channel id has fields");
+        let f = r.adam_core_fields_mut();
         *f.time_ms = o[key("time_ms").as_str()].as_f64();
         match test_type.as_str() {
             "propagation" => {
@@ -3682,10 +3603,7 @@ fn merge_adam_core_channel(
             }
         }
         record_tool_config(r, tool, o, prefix);
-        match tool {
-            "adam-core" => fold_adam_core_fields(r, o),
-            _ => fold_adam_core_rust_fields(r, o),
-        }
+        fold_adam_core_rust_fields(r, o);
         n += 1;
     }
     Ok(n)
@@ -3886,9 +3804,30 @@ fn merge_tool_times(
     let mut ext = read_tool_records(path)?;
     convert_native_results(tool, rows, &mut ext)?;
     let prefix = tool.replace('-', "_");
+    Ok(fold_tool_records(
+        rows,
+        &ext,
+        (tool, &prefix),
+        field,
+        set,
+        fold,
+    ))
+}
+
+/// The folding half of [`merge_tool_times`], over records already read and converted: `(tool,
+/// prefix)` are the tool's id and the prefix its runner names its fields with. Returns the rows
+/// that took a measured record or a named non-run.
+fn fold_tool_records(
+    rows: &mut [ValidationResult],
+    recs: &[ToolRecord],
+    (tool, prefix): (&str, &str),
+    field: &str,
+    set: impl Fn(&mut ValidationResult, Option<f64>),
+    mut fold: impl FnMut(&mut ValidationResult, &ToolRecord),
+) -> usize {
     let unsupported_key = format!("{prefix}_unsupported");
     let mut idx: ToolRecordIndex = Default::default();
-    for o in &ext {
+    for o in recs {
         let (Some(name), Some(tt)) = (o["object"].as_str(), o["test_type"].as_str()) else {
             continue;
         };
@@ -3921,7 +3860,7 @@ fn merge_tool_times(
             if t.is_some() {
                 set(r, t);
             }
-            record_tool_config(r, tool, o, &prefix);
+            record_tool_config(r, tool, o, prefix);
             fold(r, o);
             counted |= measured;
         }
@@ -3929,7 +3868,7 @@ fn merge_tool_times(
             n += 1;
         }
     }
-    Ok(n)
+    n
 }
 
 /// kete's runner fields, plus the combined post-fit RMS derived from its RA and
@@ -3943,240 +3882,47 @@ fn fold_kete(r: &mut ValidationResult, o: &ToolRecord) {
     };
 }
 
-/// Fold jorbit's per-object "not attempted" records onto the ephemeris rows they
-/// name. jorbit's only ground-site observer model is a live JPL Horizons query,
-/// which the suite's seal forbids, so it runs the geocentric observer only and
-/// writes ONE record per object naming the observers it skipped and why. Each
-/// reference ephemeris row of that object at one of those observers receives the
-/// reason in `tool_unsupported`, like any tool's named non-run. A record is taken only
-/// when a row took it (an unmatched one is reported UNMATCHED). Returns the rows
-/// folded; a count that disagrees with the runner's own `jorbit_not_attempted_rows`
-/// is said out loud, never adjusted.
-fn merge_jorbit_not_attempted(
-    rows: &mut [ValidationResult],
-    path: &std::path::Path,
-) -> Result<usize, Box<dyn std::error::Error>> {
-    let recs = read_tool_records(path)?;
-    let mut n_total = 0;
-    for o in &recs {
-        let (Some(object), Some(reason)) = (
-            o["object"].as_str(),
-            string_of(&o["jorbit_not_attempted"], "jorbit_not_attempted"),
-        ) else {
-            continue;
-        };
-        let observers = strings_of(
-            &o["jorbit_not_attempted_observers"],
-            "jorbit_not_attempted_observers",
-        )
-        .unwrap_or_default();
-        let declared = u32_of(&o["jorbit_not_attempted_rows"], "jorbit_not_attempted_rows");
-        // The runner counts (horizon, observer) pairs; the reference repeats each on
-        // every uncertainty-method row, so count the distinct pairs, fold every row.
-        let mut pairs: std::collections::BTreeSet<(i64, String)> = Default::default();
-        let mut n = 0usize;
-        for r in rows.iter_mut() {
-            if r.test_type == "ephemeris"
-                && r.object == object
-                && let Some(obs) = r.observer.as_ref().filter(|ob| observers.contains(ob))
-            {
-                pairs.insert((r.dt_days as i64, obs.clone()));
-                r.tool_unsupported
-                    .get_or_insert_with(Default::default)
-                    .insert("jorbit".to_string(), reason.clone());
-                // The record's run stamps (timestamp, release, epoch) travel with its reason,
-                // as on every other tool's named non-run.
-                carry_run_stamps(r, "jorbit", o);
-                n += 1;
-            }
-        }
-        if declared.is_some_and(|d| d as usize != pairs.len()) {
-            eprintln!(
-                "  NOTE: jorbit named {} ephemeris rows of {object} as not attempted; the reference carries {}.",
-                declared.unwrap_or_default(),
-                pairs.len()
-            );
-        }
-        // Taken only when a row took it: a record that matched no reference row stays unmatched,
-        // and the ledger names it, never counts it folded.
-        if n > 0 {
-            o.mark_folded();
-        }
-        n_total += n;
-    }
-    Ok(n_total)
-}
-
-/// Fold find_orb's ephemeris-stage rows (its own fitted orbit propagated by
-/// find_orb to the plan's epochs) onto matching propagation / ephemeris rows.
-///
-/// Propagation: fo emits GEOCENTRIC equatorial-J2000 geometric vectors
-/// (AU / AU/day); convert to SSB with Earth's DE440 state (the wrapper's
-/// geocentric "500" observer) and diff against the row's Horizons reference
-/// and Empyrean position. Ephemeris: fo emits astrometric RA/Dec + range per
-/// site; diff against the row's Horizons reference angles.
-///
-/// Semantics note: these are fit-then-propagate comparisons — find_orb
-/// propagates its own fit, NOT the plan's initial conditions, so the diffs
-/// include the fit-vs-JPL-orbit difference (unlike ASSIST / OpenOrb).
-fn merge_findorb_ephem(
+/// Fold find_orb's propagation and ephemeris records: each is the plan's own starting state
+/// propagated by `fo -v` with no fit (`runners/findorb/findorb_state.py`), written natively and
+/// converted by the harness like every other tool's. Returns `(propagation, ephemeris)` rows folded.
+fn merge_findorb_states(
     rows: &mut [ValidationResult],
     path: &std::path::Path,
 ) -> Result<(usize, usize), Box<dyn std::error::Error>> {
-    let fo = read_tool_records(path)?;
-    let vec3 = |v: &serde_json::Value| -> Option<[f64; 3]> {
-        let a = v.as_array()?;
-        if a.len() != 3 {
-            return None;
-        }
-        Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?])
-    };
-    let mut prop_idx: std::collections::HashMap<(String, i64), ([f64; 3], &ToolRecord)> =
-        Default::default();
-    type EphIdx<'a> =
-        std::collections::HashMap<(String, i64, String), ((f64, f64, f64), &'a ToolRecord)>;
-    let mut eph_idx: EphIdx = Default::default();
-    for o in &fo {
-        let (Some(name), Some(dt)) = (o["object"].as_str(), o["dt_days"].as_f64()) else {
-            continue;
-        };
-        match o["test_type"].as_str() {
-            Some("propagation") => {
-                if let Some(p) = vec3(&o["fo_geo_pos_au"]) {
-                    put_unique(
-                        &mut prop_idx,
-                        (name.to_string(), dt as i64),
-                        (p, o),
-                        "merge_findorb_ephem",
-                    )?;
-                }
-            }
-            Some("ephemeris") => {
-                if let (Some(obs), Some(ra), Some(dec), Some(delta)) = (
-                    o["observer"].as_str(),
-                    o["fo_ra_deg"].as_f64(),
-                    o["fo_dec_deg"].as_f64(),
-                    o["fo_delta_au"].as_f64(),
-                ) {
-                    put_unique(
-                        &mut eph_idx,
-                        (name.to_string(), dt as i64, obs.to_string()),
-                        ((ra, dec, delta), o),
-                        "merge_findorb_ephem",
-                    )?;
-                }
-            }
-            _ => {}
-        }
-    }
-    if prop_idx.is_empty() && eph_idx.is_empty() {
-        return Ok((0, 0));
-    }
-
-    // Earth's SSB position at every matched propagation epoch, batched
-    // through the wrapper's geocentric ("500") observer. A failure here is
-    // loud: silently skipping the conversion would fabricate a comparison.
-    let mut earth_at: std::collections::HashMap<u64, [f64; 3]> = Default::default();
-    if !prop_idx.is_empty() {
-        let mut epochs: Vec<f64> = rows
-            .iter()
-            .filter(|r| {
-                r.test_type == "propagation"
-                    && prop_idx.contains_key(&(r.object.clone(), r.dt_days as i64))
-            })
-            .map(|r| r.t_mjd_tdb)
-            .collect();
-        epochs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        epochs.dedup();
-        if !epochs.is_empty() {
-            let ctx = offline_context()
-                .map_err(|e| format!("merge --findorb: engine context for Earth SSB state: {e}"))?;
-            let eps: Vec<empyrean::Epoch> = epochs
-                .iter()
-                .map(|&t| empyrean::Epoch::from_mjd_tdb(t))
-                .collect();
-            // (ICRF, SSB) is the wrapper's construction basis: the observers
-            // come back exactly as constructed, with no transform applied.
-            // That is what this conversion needs — find_orb's geocentric
-            // vectors are added to Earth's SSB position in the same frame the
-            // plan's `ref_pos_au` lives in — and it keeps the 0.9.0 numbers
-            // bit-for-bit, where the basis was implicit.
-            let observers = ctx
-                .get_observers(&["500"], &eps, empyrean::Frame::ICRF, empyrean::Origin::SSB)
-                .map_err(|e| format!("merge --findorb: Earth (500) observer states: {e}"))?;
-            for o in &observers {
-                let t = o
-                    .epoch
-                    .mjd_tdb()
-                    .map_err(|e| format!("merge --findorb: observer epoch: {e}"))?;
-                earth_at.insert(t.to_bits(), o.position);
-            }
-        }
-    }
-
+    let mut recs = read_tool_records(path)?;
+    // The fits in the same file belong to `merge_findorb`.
+    recs.retain(|o| matches!(o["test_type"].as_str(), Some("propagation" | "ephemeris")));
+    convert_native_results("fo", rows, &mut recs)?;
     let (mut n_prop, mut n_eph) = (0, 0);
-    for r in rows.iter_mut() {
-        match r.test_type.as_str() {
-            "propagation" => {
-                let Some((geo, rec)) = prop_idx.get(&(r.object.clone(), r.dt_days as i64)) else {
-                    continue;
-                };
-                let Some(earth) = earth_at.get(&r.t_mjd_tdb.to_bits()) else {
-                    continue;
-                };
-                let fo_ssb = [geo[0] + earth[0], geo[1] + earth[1], geo[2] + earth[2]];
-                if let Some(rf) = &r.ref_pos_au {
-                    let d = ((fo_ssb[0] - rf[0]).powi(2)
-                        + (fo_ssb[1] - rf[1]).powi(2)
-                        + (fo_ssb[2] - rf[2]).powi(2))
-                    .sqrt();
-                    r.findorb_vs_horizons_km = Some(d * empyrean_validation::compare::AU_KM);
-                }
-                if let Some(emp) = &r.emp_pos_au {
-                    let d = ((fo_ssb[0] - emp[0]).powi(2)
-                        + (fo_ssb[1] - emp[1]).powi(2)
-                        + (fo_ssb[2] - emp[2]).powi(2))
-                    .sqrt();
-                    r.emp_vs_findorb_km = Some(d * empyrean_validation::compare::AU_KM);
-                }
-                record_tool_config(r, "findorb", rec, "fo");
-                fold_findorb_geo_fields(r, rec);
+    fold_tool_records(
+        rows,
+        &recs,
+        ("findorb", "fo"),
+        "fo_time_ms",
+        |r, t| r.findorb_time_ms = t,
+        |r, o| {
+            o.mark_folded();
+            carry_run_stamps(r, "findorb", o);
+            if r.test_type == "propagation" {
+                r.findorb_vs_horizons_km = f64_of(&o["fo_vs_horizons_km"], "fo_vs_horizons_km");
+                r.emp_vs_findorb_km =
+                    match (r.emp_pos_au, array_of::<3>(&o["fo_pos_au"], "fo_pos_au")) {
+                        (Some(emp), Some(fo)) => {
+                            Some(empyrean_validation::convert::position_offset_km(&fo, &emp))
+                        }
+                        _ => None,
+                    };
                 n_prop += 1;
-            }
-            "ephemeris" => {
-                let Some(obs) = r.observer.as_deref() else {
-                    continue;
-                };
-                let key = (r.object.clone(), r.dt_days as i64, obs.to_string());
-                let Some(&((ra_deg, dec_deg, delta_au), rec)) = eph_idx.get(&key) else {
-                    continue;
-                };
-                let (Some(ref_ra), Some(ref_dec)) = (r.ref_ra_rad, r.ref_dec_rad) else {
-                    continue;
-                };
-                rec.mark_folded();
-                let fo_ra = ra_deg.to_radians();
-                let fo_dec = dec_deg.to_radians();
-                let mut d_ra = (fo_ra - ref_ra).rem_euclid(std::f64::consts::TAU);
-                if d_ra > std::f64::consts::PI {
-                    d_ra -= std::f64::consts::TAU;
-                }
-                r.findorb_d_ra_arcsec = Some((d_ra * fo_dec.cos()).to_degrees() * 3600.0);
-                r.findorb_d_dec_arcsec = Some((fo_dec - ref_dec).to_degrees() * 3600.0);
+            } else {
                 r.findorb_separation_arcsec =
-                    Some(empyrean_validation::compare::angular_separation_arcsec(
-                        fo_ra, fo_dec, ref_ra, ref_dec,
-                    ));
-                if let Some(rho) = r.ref_rho_au {
-                    r.findorb_d_rho_km =
-                        Some((delta_au - rho) * empyrean_validation::compare::AU_KM);
-                }
-                record_tool_config(r, "findorb", rec, "fo");
+                    f64_of(&o["fo_separation_arcsec"], "fo_separation_arcsec");
+                r.findorb_d_ra_arcsec = f64_of(&o["fo_d_ra_arcsec"], "fo_d_ra_arcsec");
+                r.findorb_d_dec_arcsec = f64_of(&o["fo_d_dec_arcsec"], "fo_d_dec_arcsec");
+                r.findorb_d_rho_km = f64_of(&o["fo_d_rho_km"], "fo_d_rho_km");
                 n_eph += 1;
             }
-            _ => {}
-        }
-    }
+        },
+    );
     Ok((n_prop, n_eph))
 }
 
@@ -4330,7 +4076,8 @@ fn report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
         let raw =
             std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
         let mut rows: Vec<ValidationResult> =
-            serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
+            empyrean_validation::schema::read_result_rows(&raw)
+                .map_err(|e| format!("parse {}: {e}", path.display()))?;
         for r in &mut rows {
             empyrean_validation::convert::fill_empyrean_comparisons(r);
         }
@@ -4342,13 +4089,12 @@ fn report(args: ReportArgs) -> Result<(), Box<dyn std::error::Error>> {
         );
         all.extend(rows);
     }
-    // find_orb's propagations and ephemerides of its placeholder orbits are not a fit's: clear
-    // them once, here, so no grid, card or client table reads them.
-    let n_withheld =
-        empyrean_validation::schema::withhold_findorb_placeholder_propagations(&mut all);
+    // Files saved while find_orb propagated its own fit: those offsets are not the other tools'
+    // quantity. Cleared once, here, so no grid, card or client table reads them.
+    let n_withheld = empyrean_validation::schema::withhold_findorb_fit_propagations(&mut all);
     if n_withheld > 0 {
         eprintln!(
-            "{n_withheld} find_orb propagation and ephemeris rows of placeholder orbits are not compared"
+            "{n_withheld} rows carry find_orb offsets of an orbit it fitted itself: not compared"
         );
     }
     // Every card reads the reference channel's rows; without them the report would render cards
@@ -4757,7 +4503,7 @@ fn catalog_row_floors() -> Vec<RowFloor> {
 /// orbit-determination card's accuracy and uncertainty panels, and a full-catalog run requires it
 /// non-empty and without an isolated error (review E4: it used to fail or come back empty with the
 /// gate green, because only the tools were required).
-const COMPARATOR_MERGE_PATHS: [(&str, &str, &str); 17] = [
+const COMPARATOR_MERGE_PATHS: [(&str, &str, &str); 16] = [
     ("assist", "assist", "folded"),
     ("assist", "assist", "standalone"),
     ("findorb", "findorb", "od"),
@@ -4769,7 +4515,6 @@ const COMPARATOR_MERGE_PATHS: [(&str, &str, &str); 17] = [
     ("oorb", "oorb", "rows"),
     ("orbfit", "orbfit", "rows"),
     ("layup", "layup", "rows"),
-    ("adam-core", "adam-core", "rows"),
     ("adam-core-rust", "adam-core-rust", "rows"),
     ("kete", "kete", "timing"),
     ("jorbit", "jorbit", "timing"),
@@ -4882,7 +4627,7 @@ fn comparator_requirement_outcome(
 /// The `channels` module constants plus the externally-merged comparators that
 /// only ever appear as their own result JSON. Validated against so a typo is
 /// "you typed it wrong", not "that channel produced nothing".
-const KNOWN_CHANNELS: [&str; 15] = [
+const KNOWN_CHANNELS: [&str; 14] = [
     channels::RUST,
     channels::PYTHON,
     channels::C,
@@ -4894,7 +4639,6 @@ const KNOWN_CHANNELS: [&str; 15] = [
     "oorb",
     "jorbit",
     "layup",
-    "adam-core",
     "adam-core-rust",
     "orbfit",
     "grss",
@@ -7454,13 +7198,6 @@ mod tests {
                 vec![0, 1, 2],
             ),
             (
-                "adam-core",
-                "adam_core",
-                vec![prop, eph, od],
-                merge_adam_core,
-                vec![0, 1, 2],
-            ),
-            (
                 "adam-core-rust",
                 "adam_core_rust",
                 vec![prop, eph, od],
@@ -7769,24 +7506,13 @@ mod tests {
         assert!(dropped.is_empty(), "{dropped:?}");
     }
 
-    /// The Rust-API channel folds into its own fields and its own tool id, and
-    /// leaves the Python package's untouched (and the reverse): the two channels
-    /// of one release sit side by side on the same reference row.
+    /// The adam-core channel folds into its own fields and its own tool id.
     #[test]
-    fn merge_adam_core_rust_folds_into_its_own_fields_beside_the_python_channel() {
+    fn merge_adam_core_rust_folds_into_its_own_fields() {
         let prop = prop_ref(30.0, [1.0, 0.0, 0.0]);
         let mut eph = eph_ref(30.0, "W84", 0.5, 0.25, 2.0);
         eph.t_mjd_tdb = 60030.0;
         let mut rows = vec![prop, eph, od_row("Eros")];
-        let mut py = tempfile::NamedTempFile::new().unwrap();
-        write!(
-            py,
-            r#"[{{"object":"Eros","test_type":"propagation","dt_days":30.0,
-                "adam_core_native":{},"adam_core_version":"0.8.0",
-                "adam_core_settings":{{"obscodes_source":"mpc-obscodes 2026.11.7"}}}}]"#,
-            native_pos([1.0, 0.0, 1e-7], 60030.0)
-        )
-        .unwrap();
         let mut rs = tempfile::NamedTempFile::new().unwrap();
         write!(
             rs,
@@ -7799,40 +7525,23 @@ mod tests {
               {{"object":"Eros","test_type":"orbit_determination",
                 "adam_core_rust_converged":true,"adam_core_rust_reduced_chi2":0.4,
                 "adam_core_rust_n_obs_used":100,"adam_core_rust_n_obs_rejected":2,
-                "adam_core_rust_sigma_source":{{"reported":3,"filled":97}},
-                "adam_core_converged":false}}]"#,
+                "adam_core_rust_sigma_source":{{"reported":3,"filled":97}}}}]"#,
             native_pos([1.0, 0.0, 2e-7], 60030.0),
             native_sky(0.5, 0.25, 2.0 + 1e-6)
         )
         .unwrap();
-        assert_eq!(merge_adam_core(&mut rows, py.path()).unwrap(), 1);
         assert_eq!(merge_adam_core_rust(&mut rows, rs.path()).unwrap(), 3);
         // The harness derived each offset from the native results and the row's reference.
         let au = empyrean_validation::compare::AU_KM;
-        assert!((rows[0].adam_core_vs_horizons_km.unwrap() - 1e-7 * au).abs() < 1e-6);
         assert!((rows[0].adam_core_rust_vs_horizons_km.unwrap() - 2e-7 * au).abs() < 1e-6);
         assert!((rows[1].adam_core_rust_d_rho_km.unwrap() - 1e-6 * au).abs() < 1e-5);
-        assert_eq!(rows[1].adam_core_d_rho_km, None);
-        assert_eq!(
-            rows[0].adam_core_pos_au,
-            Some([1.0, 0.0, 1e-7]),
-            "the converted position"
-        );
         assert_eq!(rows[2].adam_core_rust_converged, Some(true));
         assert_eq!(rows[2].adam_core_rust_n_obs_rejected, Some(2));
-        assert_eq!(
-            rows[2].adam_core_converged, None,
-            "a Python-prefixed field in the Rust file is not read"
-        );
         assert_eq!(
             rows[2].adam_core_rust_sigma_source.as_ref().unwrap()["filled"],
             97
         );
         let settings = rows[0].tool_settings.as_ref().unwrap();
-        assert_eq!(
-            settings["adam-core"]["obscodes_source"],
-            "mpc-obscodes 2026.11.7"
-        );
         assert_eq!(
             settings["adam-core-rust"]["obscodes"],
             "mpc-obscodes 2026.4.23"
@@ -7844,7 +7553,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_adam_core_routes_by_test_type_and_carries_reasons_and_settings() {
+    fn merge_adam_core_rust_routes_by_test_type_and_carries_reasons_and_settings() {
         let prop = prop_ref(30.0, [1.0, 0.0, 0.0]);
         let mut eph = eph_ref(30.0, "W84", 0.5, 0.0, 2.0);
         eph.t_mjd_tdb = 60030.0;
@@ -7854,19 +7563,19 @@ mod tests {
             f,
             r#"[
               {{"object":"Eros","test_type":"propagation","dt_days":30.0,
-                "adam_core_native":{},"adam_core_time_ms":3.0,
-                "adam_core_version":"0.8.0",
-                "adam_core_settings":{{"epsilon":"1e-06","planets_kernel":"de440.bsp (sha256 a4ce)"}}}},
+                "adam_core_rust_native":{},"adam_core_rust_time_ms":3.0,
+                "adam_core_rust_version":"0.8.0",
+                "adam_core_rust_settings":{{"epsilon":"1e-06","planets_kernel":"de440.bsp (sha256 a4ce)"}}}},
               {{"object":"Eros","test_type":"ephemeris","dt_days":30.0,"observer":"W84",
-                "adam_core_native_sky":{}}},
+                "adam_core_rust_native_sky":{}}},
               {{"object":"Eros","test_type":"orbit_determination",
-                "adam_core_chi2":10.5,"adam_core_reduced_chi2":0.9,"adam_core_n_obs_used":512,
-                "adam_core_n_obs_rejected":3,"adam_core_converged":true,
-                "adam_core_sigma_source":{{"reported":10,"filled":2,
+                "adam_core_rust_chi2":10.5,"adam_core_rust_reduced_chi2":0.9,"adam_core_rust_n_obs_used":512,
+                "adam_core_rust_n_obs_rejected":3,"adam_core_rust_converged":true,
+                "adam_core_rust_sigma_source":{{"reported":10,"filled":2,
                   "filled_by_level":{{"station":1,"catalog":1}}}},
-                "adam_core_version":"0.8.0","adam_core_settings":{{"profile":"CORE_OD_V1"}}}},
-              {{"object":"Vesta","test_type":"orbit_determination","adam_core_converged":false,
-                "adam_core_unsupported":"self-perturber: adam-assist 0.7.0 offers no planets-only force model"}}
+                "adam_core_rust_version":"0.8.0","adam_core_rust_settings":{{"profile":"CORE_OD_V1"}}}},
+              {{"object":"Vesta","test_type":"orbit_determination","adam_core_rust_converged":false,
+                "adam_core_rust_unsupported":"self-perturber: adam-assist 0.7.0 offers no planets-only force model"}}
             ]"#,
             native_pos([1.0, 0.0, 3e-7], 60030.0),
             // 0.0002 arcsec east of Horizons at the equator, 0.1 km closer.
@@ -7877,59 +7586,59 @@ mod tests {
             )
         )
         .unwrap();
-        let n = merge_adam_core(&mut rows, f.path()).unwrap();
+        let n = merge_adam_core_rust(&mut rows, f.path()).unwrap();
         assert_eq!(n, 4, "prop + eph + two OD rows fold; Bennu has no record");
         let au = empyrean_validation::compare::AU_KM;
-        assert!((rows[0].adam_core_vs_horizons_km.unwrap() - 3e-7 * au).abs() < 1e-6);
+        assert!((rows[0].adam_core_rust_vs_horizons_km.unwrap() - 3e-7 * au).abs() < 1e-6);
         assert_eq!(
-            rows[0].adam_core_separation_arcsec, None,
+            rows[0].adam_core_rust_separation_arcsec, None,
             "prop row takes no eph field"
         );
-        assert!((rows[1].adam_core_separation_arcsec.unwrap() - 0.0002).abs() < 1e-9);
-        assert!((rows[1].adam_core_d_ra_arcsec.unwrap() - 0.0002).abs() < 1e-9);
-        assert!(rows[1].adam_core_d_dec_arcsec.unwrap().abs() < 1e-12);
-        assert!((rows[1].adam_core_d_rho_km.unwrap() + 0.1).abs() < 1e-5);
-        assert_eq!(rows[2].adam_core_reduced_chi2, Some(0.9));
-        assert_eq!(rows[2].adam_core_n_obs_rejected, Some(3));
-        assert_eq!(rows[2].adam_core_converged, Some(true));
-        let ss = rows[2].adam_core_sigma_source.as_ref().unwrap();
+        assert!((rows[1].adam_core_rust_separation_arcsec.unwrap() - 0.0002).abs() < 1e-9);
+        assert!((rows[1].adam_core_rust_d_ra_arcsec.unwrap() - 0.0002).abs() < 1e-9);
+        assert!(rows[1].adam_core_rust_d_dec_arcsec.unwrap().abs() < 1e-12);
+        assert!((rows[1].adam_core_rust_d_rho_km.unwrap() + 0.1).abs() < 1e-5);
+        assert_eq!(rows[2].adam_core_rust_reduced_chi2, Some(0.9));
+        assert_eq!(rows[2].adam_core_rust_n_obs_rejected, Some(3));
+        assert_eq!(rows[2].adam_core_rust_converged, Some(true));
+        let ss = rows[2].adam_core_rust_sigma_source.as_ref().unwrap();
         assert_eq!(ss["reported"], serde_json::json!(10));
         // The unsupported reason survives with the tool's own words.
-        assert_eq!(rows[3].adam_core_converged, Some(false));
+        assert_eq!(rows[3].adam_core_rust_converged, Some(false));
         assert!(
             rows[3]
-                .unsupported_by("adam-core")
+                .unsupported_by("adam-core-rust")
                 .unwrap()
                 .contains("planets-only")
         );
         // Versions and settings ride along, exactly as recorded.
         assert_eq!(
-            rows[0].tool_versions.as_ref().unwrap()["adam-core"],
+            rows[0].tool_versions.as_ref().unwrap()["adam-core-rust"],
             "0.8.0"
         );
         assert_eq!(
-            rows[0].tool_settings.as_ref().unwrap()["adam-core"]["epsilon"],
+            rows[0].tool_settings.as_ref().unwrap()["adam-core-rust"]["epsilon"],
             "1e-06"
         );
         // An object with no adam-core record stays untouched.
-        assert_eq!(rows[4].adam_core_reduced_chi2, None);
+        assert_eq!(rows[4].adam_core_rust_reduced_chi2, None);
         assert!(rows[4].tool_versions.is_none() && rows[4].tool_settings.is_none());
     }
 
     #[test]
-    fn merge_adam_core_rows_round_trip_through_the_schema() {
+    fn merge_adam_core_rust_rows_round_trip_through_the_schema() {
         let mut r = od_row("Eros");
-        r.adam_core_reduced_chi2 = Some(0.9);
-        r.tool_versions = Some([("adam-core".to_string(), "0.8.0".to_string())].into());
+        r.adam_core_rust_reduced_chi2 = Some(0.9);
+        r.tool_versions = Some([("adam-core-rust".to_string(), "0.8.0".to_string())].into());
         let s = serde_json::to_string(&r).unwrap();
-        assert!(s.contains("adam_core_reduced_chi2") && s.contains("tool_versions"));
+        assert!(s.contains("adam_core_rust_reduced_chi2") && s.contains("tool_versions"));
         let back: ValidationResult = serde_json::from_str(&s).unwrap();
         assert_eq!(back, r);
         // None fields stay out of the JSON (the schema omits them).
         assert!(
             !serde_json::to_string(&od_row("Bennu"))
                 .unwrap()
-                .contains("adam-core")
+                .contains("adam-core-rust")
         );
     }
 
@@ -8417,44 +8126,60 @@ mod tests {
         assert_eq!(rows[1].grss_vs_horizons_km, None);
     }
 
+    /// find_orb's sky rows go through the harness's labelled conversion like every tool's, its
+    /// time is kept, a run that failed carries its reason, and the fits in the same file are left to
+    /// `merge_findorb`. Mutation: fold the native values unconverted and the offsets fail.
     #[test]
-    fn merge_findorb_ephem_folds_sky_plane_offsets() {
-        // An ephemeris entry folds signed RA/Dec offsets vs the row's own
-        // Horizons reference; a propagation entry with no matching row is
-        // ignored (and must NOT force an engine context in CI).
-        let mut r = ValidationResult::empty();
-        r.object = "Apophis".into();
-        r.test_type = "ephemeris".into();
-        r.dt_days = 30.0;
-        r.observer = Some("W84".into());
-        r.ref_ra_rad = Some(100.0_f64.to_radians());
-        r.ref_dec_rad = Some(10.0_f64.to_radians());
-        r.ref_rho_au = Some(1.5);
-        let mut rows = vec![r];
-
+    fn find_orbs_ephemeris_from_the_catalog_state_is_converted_and_compared() {
+        let row = |dt: f64| {
+            let mut r = ValidationResult::empty();
+            r.object = "Apophis".into();
+            r.test_type = "ephemeris".into();
+            r.dt_days = dt;
+            r.t_mjd_tdb = 60000.0 + dt;
+            r.observer = Some("W84".into());
+            r.ref_ra_rad = Some(100.0_f64.to_radians());
+            r.ref_dec_rad = Some(10.0_f64.to_radians());
+            r.ref_rho_au = Some(1.5);
+            r
+        };
+        let mut rows = vec![row(30.0), row(60.0)];
         let mut f = tempfile::NamedTempFile::new().unwrap();
         write!(
             f,
-            r#"[{{"object":"Apophis","test_type":"ephemeris","dt_days":30.0,
-                 "observer":"W84","fo_ra_deg":100.001,"fo_dec_deg":10.0005,
-                 "fo_delta_au":1.5001}},
-                {{"object":"Nonexistent","test_type":"propagation","dt_days":0.0,
-                 "fo_geo_pos_au":[1.0,2.0,3.0],"fo_geo_vel_au_d":[0,0,0]}}]"#
+            r#"[{{"object":"Apophis","test_type":"orbit_determination","fo_rms_residual":0.3}},
+                {{"object":"Apophis","test_type":"ephemeris","dt_days":30.0,"observer":"W84",
+                 "fo_time_ms":31.0,"fo_settings":{{"propagation_start":"the catalog state (fo -v), no fit"}},
+                 "fo_native_sky":{{"frame":"icrf","angle_unit":"deg","ra":100.001,"dec":10.0005,
+                   "range":1.5001,"range_unit":"au","epoch_mjd":60030.0,"time_scale":"tdb"}}}},
+                {{"object":"Apophis","test_type":"ephemeris","dt_days":60.0,"observer":"W84",
+                 "fo_time_ms":5.0,"fo_unsupported":"fo was ended by signal 11"}}]"#
         )
         .unwrap();
-        let (np, ne) = merge_findorb_ephem(&mut rows, f.path()).unwrap();
-        assert_eq!((np, ne), (0, 1));
-
+        assert_eq!(merge_findorb_states(&mut rows, f.path()).unwrap(), (0, 2));
         let r = &rows[0];
-        // dRA·cosδ = 0.001° · cos(10.0005°) · 3600 ≈ 3.545″
+        // dRA cos(dec) = 0.001 deg x cos(10.0005 deg) x 3600.
         let d_ra = r.findorb_d_ra_arcsec.unwrap();
-        assert!((d_ra - 0.001 * 10.0005_f64.to_radians().cos() * 3600.0).abs() < 1e-6);
+        assert!((d_ra - 0.001 * 10.0005_f64.to_radians().cos() * 3600.0).abs() < 1e-5);
         let d_dec = r.findorb_d_dec_arcsec.unwrap();
         assert!((d_dec - 0.0005 * 3600.0).abs() < 1e-6);
         let sep = r.findorb_separation_arcsec.unwrap();
         assert!((sep - (d_ra * d_ra + d_dec * d_dec).sqrt()).abs() < 1e-4);
         let d_rho = r.findorb_d_rho_km.unwrap();
         assert!((d_rho - 0.0001 * empyrean_validation::compare::AU_KM).abs() < 1e-3);
+        assert_eq!(r.findorb_time_ms, Some(31.0));
+        assert_eq!(
+            r.tool_settings.as_ref().unwrap()["findorb"]["propagation_start"],
+            empyrean_validation::schema::FINDORB_PROPAGATION_START
+        );
+        assert_eq!(r.findorb_rms_residual, None, "a fit is not a sky row's");
+        // The failed run: its reason and its time, no value.
+        assert_eq!(rows[1].findorb_separation_arcsec, None);
+        assert_eq!(rows[1].findorb_time_ms, Some(5.0));
+        assert_eq!(
+            rows[1].tool_unsupported.as_ref().unwrap()["findorb"],
+            "fo was ended by signal 11"
+        );
     }
 
     /// Write a mock SBDB cache file under `dir/{query}.json` for `merge_jpl`.
@@ -8920,14 +8645,13 @@ mod tests {
 
     /// The run's `EXTERNAL_TOOLS` on the full-catalog hosted run 44355534056,
     /// plus `jpl-sbdb`, which the workflow adds.
-    const FULL_RUN_TOOLS: [&str; 12] = [
+    const FULL_RUN_TOOLS: [&str; 11] = [
         "assist",
         "findorb",
         "oorb",
         "kete",
         "jorbit",
         "layup",
-        "adam-core",
         "adam-core-rust",
         "orbfit",
         "grss",
@@ -9183,7 +8907,7 @@ mod tests {
             paths_of("assist"),
             [("assist", "folded"), ("assist", "standalone")]
         );
-        for id in ["oorb", "orbfit", "layup", "adam-core", "adam-core-rust"] {
+        for id in ["oorb", "orbfit", "layup", "adam-core-rust"] {
             assert_eq!(paths_of(id), [(id, "rows")], "{id}");
         }
         assert_eq!(paths_of("kete"), [("kete", "timing")]);
@@ -9253,7 +8977,6 @@ mod tests {
                 ("oorb", empty.as_path()),
                 ("orbfit", empty.as_path()),
                 ("layup", empty.as_path()),
-                ("adam-core", empty.as_path()),
                 ("adam-core-rust", empty.as_path()),
                 ("kete", empty.as_path()),
                 ("jorbit", empty.as_path()),
@@ -9483,108 +9206,6 @@ mod tests {
             r#"1.5"#,
         ),
         (
-            "adam_core",
-            "adam_core_force_model",
-            "adam_core_force_model",
-            r#""s""#,
-        ),
-        (
-            "adam_core",
-            "adam_core_propagator",
-            "adam_core_propagator",
-            r#""s""#,
-        ),
-        (
-            "adam_core",
-            "adam_core_epsilon",
-            "adam_core_epsilon",
-            r#"1.5"#,
-        ),
-        (
-            "adam_core",
-            "adam_core_adaptive_mode",
-            "adam_core_adaptive_mode",
-            r#"7"#,
-        ),
-        (
-            "adam_core",
-            "adam_core_models",
-            "adam_core_models",
-            r#"["C51","C53"]"#,
-        ),
-        (
-            "adam_core",
-            "adam_core_profile",
-            "adam_core_profile",
-            r#""s""#,
-        ),
-        (
-            "adam_core",
-            "adam_core_sigma_fill",
-            "adam_core_sigma_fill",
-            r#""s""#,
-        ),
-        (
-            "adam_core",
-            "adam_core_n_obs_dropped_spacebased",
-            "adam_core_n_obs_dropped_spacebased",
-            r#"7"#,
-        ),
-        (
-            "adam_core",
-            "adam_core_dropped_stations",
-            "adam_core_dropped_stations",
-            r#"["C51","C53"]"#,
-        ),
-        (
-            "adam_core",
-            "adam_core_status_code",
-            "adam_core_status_code",
-            r#""s""#,
-        ),
-        (
-            "adam_core",
-            "adam_core_iterations",
-            "adam_core_iterations",
-            r#"7"#,
-        ),
-        (
-            "adam_core",
-            "adam_core_arc_length_days",
-            "adam_core_arc_length_days",
-            r#"1.5"#,
-        ),
-        (
-            "adam_core",
-            "adam_core_state_bcart_eq",
-            "adam_core_state_bcart_eq",
-            r#"[1.0,2.0,3.0,4.0,5.0,6.0]"#,
-        ),
-        (
-            "adam_core",
-            "adam_core_epoch_mjd_tdb",
-            "adam_core_epoch_mjd_tdb",
-            r#"1.5"#,
-        ),
-        (
-            "adam_core",
-            "adam_core_cov",
-            "adam_core_cov",
-            r#"[[1.0,0.0,0.0,0.0,0.0,0.0],[0.0,2.0,0.0,0.0,0.0,0.0],[0.0,0.0,3.0,0.0,0.0,0.0],[0.0,0.0,0.0,4.0,0.0,0.0],[0.0,0.0,0.0,0.0,5.0,0.0],[0.0,0.0,0.0,0.0,0.0,6.0]]"#,
-        ),
-        (
-            "adam_core",
-            "adam_core_timed_out",
-            "adam_core_timed_out",
-            r#"true"#,
-        ),
-        (
-            "adam_core",
-            "adam_core_wall_s",
-            "adam_core_wall_s",
-            r#"1.5"#,
-        ),
-        (
             "adam_core_rust",
             "adam_core_rust_force_model",
             "adam_core_rust_force_model",
@@ -9726,12 +9347,6 @@ mod tests {
             r#"1.5"#,
         ),
         ("findorb", "fo_error", "findorb_error", r#""s""#),
-        (
-            "findorb_geo",
-            "fo_geo_vel_au_d",
-            "findorb_geo_vel_au_d",
-            r#"[1.0,2.0,3.0]"#,
-        ),
         (
             "grss",
             "grss_state_frame",
@@ -9988,9 +9603,6 @@ mod tests {
             "assist" => merge_assist(&mut rows, f.path())
                 .map(|_| ())
                 .map_err(|e| e.to_string()),
-            "adam-core" => merge_adam_core(&mut rows, f.path())
-                .map(|_| ())
-                .map_err(|e| e.to_string()),
             "adam-core-rust" => merge_adam_core_rust(&mut rows, f.path())
                 .map(|_| ())
                 .map_err(|e| e.to_string()),
@@ -10005,11 +9617,10 @@ mod tests {
     }
 
     #[cfg(feature = "kernel-tests")] // used only by kernel tests
-    const PROP_TOOLS: [(&str, &str); 7] = [
+    const PROP_TOOLS: [(&str, &str); 6] = [
         ("oorb", "oorb"),
         ("grss", "grss"),
         ("assist", "assist"),
-        ("adam-core", "adam_core"),
         ("adam-core-rust", "adam_core_rust"),
         ("kete", "kete"),
         ("jorbit", "jorbit"),
@@ -10106,7 +9717,6 @@ mod tests {
                 match tool {
                     "oorb" => merge_oorb(&mut rows, f.path()).map(|_| ()),
                     "grss" => merge_grss(&mut rows, f.path()).map(|_| ()),
-                    "adam-core" => merge_adam_core(&mut rows, f.path()).map(|_| ()),
                     "adam-core-rust" => merge_adam_core_rust(&mut rows, f.path()).map(|_| ()),
                     t => merge_tool_times(&mut rows, f.path(), t, "x", |_, _| {}, |_, _| {})
                         .map(|_| ()),
@@ -10392,7 +10002,6 @@ mod tests {
             ("oorb", "oorb"),
             ("grss", "grss"),
             ("assist", "assist"),
-            ("adam-core", "adam_core"),
             ("adam-core-rust", "adam_core_rust"),
         ];
         for (flag, p) in flags_and_prefixes {
@@ -10419,11 +10028,7 @@ mod tests {
             }
         }
         // And a raw position on a converting merge's propagation record.
-        for (flag, p) in [
-            ("oorb", "oorb"),
-            ("grss", "grss"),
-            ("adam-core", "adam_core"),
-        ] {
+        for (flag, p) in [("oorb", "oorb"), ("grss", "grss")] {
             let key = format!("{p}_pos_au");
             let body = format!(
                 r#"[{{"object":"Eros","test_type":"propagation","dt_days":30.0,"{key}":[1.0,0.0,0.0]}}]"#
@@ -10491,7 +10096,6 @@ mod tests {
             "oorb",
             "grss",
             "assist",
-            "adam-core",
             "adam-core-rust",
         ] {
             let rec = r#"{"object":"Eros","test_type":"orbit_determination","propagation_uncertainty":"none_detection_on"}"#;
@@ -10737,7 +10341,6 @@ mod tests {
         // reads a key but stores it nowhere, or under another name, fails the
         // equality; a merge that never reads it fails the guard.
         for (group, flag) in [
-            ("adam_core", "adam-core"),
             ("adam_core_rust", "adam-core-rust"),
             ("findorb", "findorb"),
             ("grss", "grss"),
@@ -10767,99 +10370,6 @@ mod tests {
             .find(|r| r["channel"] == "assist")
             .expect("the standalone arm row");
         assert_group_landed("assist", arm);
-    }
-
-    #[test]
-    fn find_orbs_propagation_velocity_lands_through_its_fold() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("fo.json");
-        std::fs::write(&p, group_record("findorb_geo", "propagation")).unwrap();
-        let recs = read_tool_records(&p).unwrap();
-        let mut row = ValidationResult::empty();
-        fold_findorb_geo_fields(&mut row, &recs[0]);
-        assert_group_landed("findorb_geo", &serde_json::to_value(&row).unwrap());
-        comparators::settle_ledgers("findorb", true);
-        assert!(comparators::take_dropped().is_empty());
-    }
-
-    #[test]
-    fn jorbits_not_attempted_observers_get_the_reason_on_their_ephemeris_rows() {
-        let dir = tempfile::tempdir().unwrap();
-        let mk = |obs: &str| {
-            let mut r = ValidationResult::empty();
-            r.object = "Eros".into();
-            r.test_type = "ephemeris".into();
-            r.observer = Some(obs.into());
-            r
-        };
-        let base = write_results_raw(dir.path(), "base.json", &[mk("500"), mk("F51"), mk("W84")]);
-        let jb = dir.path().join("jorbit.json");
-        std::fs::write(
-            &jb,
-            // The record as run_jorbit.py writes it, run stamps included (hosted run 4 dropped them).
-            r#"[{"object":"Eros","test_type":"ephemeris","epoch_mjd_tdb":60000.0,
-                 "timestamp":"2026-12-18T00:00:00Z","source_version":"jorbit 1.2.3",
-                 "jorbit_not_attempted":"no live Horizons",
-                 "jorbit_not_attempted_observers":["F51","W84"],
-                 "jorbit_not_attempted_rows":2}]"#,
-        )
-        .unwrap();
-        let mut argv: Vec<String> = vec!["merge-external".into(), "-i".into()];
-        argv.push(base.display().to_string());
-        argv.extend([
-            "-o".into(),
-            dir.path().join("merged.json").display().to_string(),
-            "--jorbit".into(),
-            jb.display().to_string(),
-        ]);
-        merge_external(MergeExternalArgs::parse_from(argv)).unwrap();
-        let rows = merged_rows(dir.path());
-        assert!(rows[0]["tool_unsupported"].is_null(), "observer 500 ran");
-        for r in &rows[1..] {
-            assert_eq!(r["tool_unsupported"]["jorbit"], "no live Horizons");
-            assert_eq!(r["tool_run"]["jorbit"]["source_version"], "jorbit 1.2.3");
-            assert_eq!(r["tool_run"]["jorbit"]["timestamp"], "2026-12-18T00:00:00Z");
-        }
-    }
-
-    /// A jorbit "not attempted" record is folded only when a reference ephemeris row took it. One
-    /// that names an object, or observers, no row carries is reported UNMATCHED, never counted
-    /// folded. Mutation: `mark_folded` before the loop (as it was) and the unmatched list is empty.
-    #[test]
-    fn a_jorbit_not_attempted_record_no_row_took_is_reported_unmatched() {
-        let mk = |object: &str, obs: &str| {
-            let mut r = ValidationResult::empty();
-            r.object = object.into();
-            r.test_type = "ephemeris".into();
-            r.observer = Some(obs.into());
-            r
-        };
-        let record = |object: &str, observers: &str| {
-            format!(
-                r#"[{{"object":"{object}","test_type":"ephemeris","epoch_mjd_tdb":60000.0,
-                     "jorbit_not_attempted":"no live Horizons",
-                     "jorbit_not_attempted_observers":{observers},
-                     "jorbit_not_attempted_rows":1}}]"#
-            )
-        };
-        let run = |object: &str, observers: &str| {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("jorbit.json");
-            std::fs::write(&path, record(object, observers)).unwrap();
-            let mut rows = vec![mk("Eros", "F51")];
-            let n = merge_jorbit_not_attempted(&mut rows, &path).unwrap();
-            comparators::settle_ledgers("jorbit", true);
-            (n, comparators::take_unmatched())
-        };
-        // A record a row took is folded, and nothing is unmatched.
-        let (n, unmatched) = run("Eros", r#"["F51"]"#);
-        assert_eq!((n, unmatched.len()), (1, 0), "{unmatched:?}");
-        // The object has no reference row, or no row at a named observer: UNMATCHED.
-        for (object, observers) in [("Bennu", r#"["F51"]"#), ("Eros", r#"["W84"]"#)] {
-            let (n, unmatched) = run(object, observers);
-            assert_eq!(n, 0);
-            assert_eq!(unmatched.len(), 1, "{object} {observers}: {unmatched:?}");
-        }
     }
 
     #[test]

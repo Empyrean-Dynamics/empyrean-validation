@@ -127,9 +127,11 @@
   .vr-catalog td:first-child, .vr-catalog th:first-child { text-align: left; }
   .agrid.list.run-cfg td:first-child { width: 190px; color: var(--ed-text-muted); }
   .run-cfg a { color: var(--ed-accent); }
+  .run-cfg .flags { list-style: none; margin: 3px 0 0; padding: 0; }
+  .run-cfg .flags li { display: inline-block; margin: 0 12px 2px 0; color: var(--ed-text-muted); }
   code.cut, .run-na .cut { cursor: help; text-decoration: underline dotted var(--ed-text-muted); text-underline-offset: 3px; }
   .run-caveats { margin: 0 0 14px; padding-left: 18px; font-size: 13px; line-height: 1.6; color: var(--ed-text-secondary); }
-  /* Needed help to start: a tool that cannot start a fit from observations alone (GRSS, OrbFit) was
+  /* Needed help to start: a tool given an orbit to start its fit from (GRSS, OrbFit) was
      started from an IOD-sized offset of JPL's orbit. Its marks use another tone AND hatching, with
      a text label and a legend, never the colour alone. */
   :root { --vq-help: #eba03f; --vq-help-fill: rgba(235, 160, 63, 0.22); }

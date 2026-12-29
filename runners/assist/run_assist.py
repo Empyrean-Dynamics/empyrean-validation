@@ -13,7 +13,9 @@ SB441-N16 asteroid perturbers of sb441-n16.bsp. An object that is itself one of
 the sixteen (the plan names it in `excluded_perturbers_naif`) is never run: each
 of its rows is written for every arm with the reason in `assist_unsupported`
 and no propagation, Horizons lookup or timing, because ASSIST has no per-body
-exclusion.
+exclusion (src/forces.c loops over every body of the asteroid SPK; no option masks one).
+Every object the plan names runs: there is no object list in this script. A run that raises is a
+named row with the time it took (`assist_unsupported` holds the error), never a row left out.
 
 Usage:
     python run_assist.py --data-dir ~/.empyrean/data --output assist_results.json
@@ -214,6 +216,33 @@ def unsupported_rows(name, data, dt, reason, timestamp, source_version, config_p
         }
         for config, with_stm, arm in ASSIST_ARMS
     ]
+
+
+def failed_row(name, data, dt, arm_spec, reason, elapsed_ms, timestamp, source_version, config_prov):
+    """One (object, dt, arm) ASSIST attempted and that raised: a named row with the reason in
+    `assist_unsupported` and the time the attempt took, never a row that is not written. Nothing
+    is compared: it carries no position."""
+    config, with_stm, arm = arm_spec
+    return {
+        "object": name,
+        "population": data["population"],
+        "epoch_mjd_tdb": data["epoch"],
+        "dt_days": dt,
+        "t_mjd_tdb": data["epoch"] + dt,
+        "force_model": "full",
+        "test_type": "assist",
+        "propagation_uncertainty": arm,
+        "assist_config": config,
+        "variational": with_stm,
+        "assist_unsupported": reason,
+        "assist_time_ms": elapsed_ms,
+        "timestamp": timestamp,
+        "notes": data["notes"],
+        "source_version": source_version,
+        "assist_version": assist.__version__,
+        "rebound_version": rebound.__version__,
+        "assist_config_settings": config_prov[config],
+    }
 
 
 def apply_config(sim, config):
@@ -450,115 +479,6 @@ def propagate_assist(
     return pos, vel, elapsed_ms, call_ms, stm, float(sim.t) - t0_sim
 
 
-# ── Object catalog ──────────────────────────────────────
-# Mirrors empyrean's validation object catalog.
-
-_SPANS = [30, 90, 180, 365, 3 * 365, 5 * 365, 10 * 365]
-DEFAULT_DT_DAYS = sorted([-dt for dt in _SPANS] + [+dt for dt in _SPANS])
-
-
-class Obj:
-    def __init__(self, name, horizons_command, population, dt_days=None, notes="",
-                 a1=0.0, a2=0.0, a3=0.0, gr_alpha=None, gr_nk=None, gr_nm=None,
-                 gr_nn=None, gr_r0=None):
-        self.name = name
-        self.horizons_command = horizons_command
-        self.population = population
-        self.dt_days = dt_days or DEFAULT_DT_DAYS
-        self.notes = notes
-        self.a1 = a1
-        self.a2 = a2
-        self.a3 = a3
-        self.gr_alpha = gr_alpha
-        self.gr_nk = gr_nk
-        self.gr_nm = gr_nm
-        self.gr_nn = gr_nn
-        self.gr_r0 = gr_r0
-
-    @property
-    def has_nongrav(self):
-        return self.a1 != 0.0 or self.a2 != 0.0 or self.a3 != 0.0
-
-
-# SBDB non-grav params must be fetched separately for comets.
-# These are placeholder values — the script fetches actual params from SBDB API.
-ALL_OBJECTS = [
-    # NEOs
-    Obj("Apophis", "99942;", "NEO",
-        dt_days=[-3650, -1825, -365, -90, -30, 1239, 1300, 1600],
-        notes="2029 Earth CA"),
-    Obj("Bennu", "101955;", "NEO", notes="OSIRIS-REx target"),
-    Obj("Didymos", "65803;", "NEO", notes="DART target"),
-    Obj("Duende", "367943;", "NEO", notes="2013 Earth CA"),
-    Obj("Eros", "433;", "NEO", notes="NEAR target"),
-    Obj("Farnocchia", "84100;", "NEO", notes="ASSIST validation object"),
-
-    # MBAs
-    Obj("Lutetia", "21;", "MBA"),
-    Obj("Nysa", "44;", "MBA"),
-    Obj("Holman", "3666;", "MBA"),
-
-    # Self-Perturbers
-    Obj("Iris", "7;", "Self-Perturber"),
-    Obj("Vesta", "4;", "Self-Perturber"),
-    Obj("Pallas", "2;", "Self-Perturber"),
-    Obj("Hygiea", "10;", "Self-Perturber"),
-
-    # TNOs
-    Obj("Eris", "136199;", "TNO"),
-    Obj("Makemake", "136472;", "TNO"),
-    Obj("Varuna", "20000;", "TNO"),
-
-    # Comets (non-grav params fetched from SBDB at runtime)
-    Obj("67P", "DES=67P;CAP;NOFRAG", "Comet",
-        notes="Rosetta target, non-grav from SBDB"),
-    Obj("2P/Encke", "DES=2P;CAP;NOFRAG", "Comet",
-        notes="Shortest period comet"),
-    Obj("103P/Hartley 2", "DES=103P;CAP;NOFRAG", "Comet",
-        notes="EPOXI target"),
-    Obj("46P/Wirtanen", "DES=46P;CAP;NOFRAG", "Comet",
-        notes="2018 close approach"),
-
-    # Centaur
-    Obj("Chiron", "2060;", "Centaur"),
-
-    # Jupiter Trojans
-    Obj("Hektor", "624;", "Jupiter Trojan"),
-    Obj("Patroclus", "617;", "Jupiter Trojan"),
-    Obj("Achilles", "588;", "Jupiter Trojan"),
-
-    # Neptune Trojans
-    Obj("2001 QR322", "DES=2001 QR322;", "Neptune Trojan"),
-    Obj("2005 TN53", "DES=2005 TN53;", "Neptune Trojan"),
-    Obj("2008 LC18", "DES=2008 LC18;", "Neptune Trojan"),
-
-    # Earth Trojans
-    Obj("2010 TK7", "DES=2010 TK7;", "Earth Trojan"),
-    Obj("2020 XL5", "DES=2020 XL5;", "Earth Trojan"),
-
-    # ISOs
-    Obj("1I/'Oumuamua", "DES=1I;", "ISO", dt_days=[-365, -180, -90, -30],
-        notes="Custom g(r) non-grav"),
-    Obj("2I/Borisov", "DES=2I;", "ISO", dt_days=[-365, -180, -90, -30]),
-
-    # TCOs
-    Obj("2020 CD3", "DES=2020 CD3;", "TCO",
-        dt_days=[-2400, -2030, -1825, -365, -30]),
-    Obj("2024 PT5", "DES=2024 PT5;", "TCO",
-        dt_days=[-418, -365, -300, -30]),
-
-    # Impactors
-    Obj("2008 TC3", "DES=2008 TC3;", "Impactor"),
-    Obj("2023 CX1", "DES=2023 CX1;", "Impactor"),
-    Obj("2024 BX1", "DES=2024 BX1;", "Impactor"),
-    Obj("2014 AA", "DES=2014 AA;", "Impactor"),
-    Obj("2018 LA", "DES=2018 LA;", "Impactor"),
-
-    # Additional MBAs
-    Obj("Parijskij", "5303;", "MBA"),
-]
-
-
 # ── Main ────────────────────────────────────────────────
 
 
@@ -696,9 +616,6 @@ def main():
             obj_data[name]["gr_n"] = r.get("ic_g_n")
             obj_data[name]["gr_k"] = r.get("ic_g_k")
 
-    # Build Horizons command mapping from ALL_OBJECTS
-    cmd_map = {o.name: o for o in ALL_OBJECTS}
-
     print(f"Objects: {len(obj_data)}")
 
     timestamp = datetime.now(timezone.utc).isoformat()
@@ -749,11 +666,6 @@ def main():
     for name, data in sorted(obj_data.items()):
         epoch = data["epoch"]
         dt_days = sorted(set(data["dt_days"]))
-        obj_def = cmd_map.get(name)
-
-        if obj_def is None:
-            print(f"{name}: SKIP (not in ASSIST object catalog)")
-            continue
 
         print(f"{name} ({data['population']})")
         unsupported = data["unsupported"]
@@ -809,6 +721,7 @@ def main():
                 # timing for this (object, dt). It rides the timed call (and the
                 # process's one warm-up call): a row that hits it is timed at the cap.
                 cap = cap_for(name, dt)
+                t_call = time.perf_counter()  # the attempt's start; reset to the timed loop's
                 try:
                     call_kw = dict(
                         a1=a1, a2=a2, a3=a3,
@@ -829,6 +742,7 @@ def main():
                     ast_call_times = []
                     ast_pos = ast_vel = None
                     ast_stm = None
+                    t_call = time.perf_counter()
                     for _ in range(n_runs):
                         ast_pos, ast_vel, ms, call_ms, ast_stm, sim_elapsed_d = propagate_assist(
                             pos0, vel0, epoch, target, ephem, **call_kw,
@@ -923,8 +837,15 @@ def main():
                         "assist_fail_cap_s": e.cap_s,
                     })
 
-                except Exception as e:
-                    print(f"  dt={dt:>+6.0f}d  {arm:<44} ASSIST FAIL ({e})")
+                except Exception as e:  # noqa: BLE001
+                    # A named row with the time the attempt took, never a row left unwritten.
+                    reason = f"{type(e).__name__}: {e}"[:300]
+                    print(f"  dt={dt:>+6.0f}d  {arm:<44} ASSIST FAIL ({reason})")
+                    results.append(failed_row(
+                        name, data, dt, (config, with_stm, arm), reason,
+                        (time.perf_counter() - t_call) * 1000.0,
+                        timestamp, source_version, config_prov,
+                    ))
 
     # Save results
     output_path = Path(args.output)

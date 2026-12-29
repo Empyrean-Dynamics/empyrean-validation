@@ -107,12 +107,14 @@ rather than smoothed over:
   `NongravParameters` exposes A1/A2/A3 + alpha/r0/m/n/k and no DT term, so the
   plan's `ic_non_grav_dt` has nowhere to go. Five catalog objects carry one —
   67P (+45.689 d), 103P/Hartley 2 (+12.234), 46P/Wirtanen (−14.148),
-  2I/Borisov (−65.130), 3I/ATLAS (+9.479) — and their offsets against Horizons
-  therefore include a model difference, measured at 1377 / 3287 / 24036 /
-  4668 km (propagation p50) against 4 m for the rest of the catalog. Every
-  affected row carries `grss_model_note` saying so, the object is logged once,
-  and the executive summary re-states all of them; without that the four
-  orders of magnitude would read as an unexplained numerical outlier.
+  2I/Borisov (−65.130), 3I/ATLAS (+9.479). The runner still runs them and
+  every such row carries `grss_model_note`, with the object logged once and
+  restated in the executive summary, so the offset (measured at 1377 / 3287 /
+  24036 / 4668 km, propagation p50, against 4 m for the rest of the catalog)
+  reads as a model difference. The harness does not score them: GRSS's
+  contract holds A1, A2, A3 and g(r) and no delay, so these objects are
+  excluded from its propagation and ephemeris cells as "force model not
+  supported: DT".
 
 * **Self-perturbers.** GRSS's default body set is the Sun, planets, Moon,
   Pluto and the SB441-N16 asteroids — four of which the suite propagates AS

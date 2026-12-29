@@ -1,6 +1,7 @@
 //! The start GRSS and OrbFit fit from: an initial-orbit-sized random offset of JPL's orbit.
 //!
-//! GRSS and OrbFit cannot start a fit from observations alone: both need an initial orbit, and the
+//! GRSS has no initial orbit determination, and OrbFit's own starting program led to a fit for 20 of
+//! the suite's 46 objects against 36 from a given orbit. Both are given one, and the
 //! 0.11.0 engine cannot hand out the initial orbit empyrean starts from (`max_iterations: 0` is
 //! ignored; `tests/od_iod_route.rs`). They are therefore given a start that is neither JPL's
 //! answer nor an invented default:
@@ -45,9 +46,9 @@ pub const MIN_OFFSET_KM: f64 = 1e-3;
 pub const SCALE_TOLERANCE: f64 = 1e-9;
 
 /// The plain words the cards and the page use for the start of these two tools.
-pub const START_LABEL: &str = "cannot start from observations without an initial orbit; started from an IOD-sized offset of JPL's orbit";
+pub const START_LABEL: &str = "started from an IOD-sized offset of JPL's orbit";
 /// The legend of the marked bars.
-pub const LEGEND: &str = "needed help to start: cannot start from observations without an initial orbit; started from an IOD-sized offset of JPL's orbit";
+pub const LEGEND: &str = "needed help to start: started from an IOD-sized offset of JPL's orbit";
 
 // ---------------------------------------------------------------------------------------------
 // The sealed fixture: kete's measured IOD error

@@ -1,8 +1,7 @@
 //! adam-core's released public Rust API as an external reference for the
 //! empyrean validation suite: tool id `adam-core-rust`.
 //!
-//! The same release as the Python channel (`runners/adam-core`), run through
-//! its Rust crates instead of its PyPI wheels: `adam_core` 0.8.0 for orbit
+//! The released adam-core, run through its Rust crates: `adam_core` 0.8.0 for orbit
 //! determination, observers, SPICE and time, and `adam_assist` 0.7.0 for
 //! ASSIST N-body propagation. adam-core's own crates carry no N-body
 //! integrator (only two-body, which this channel never uses).
@@ -212,7 +211,7 @@ fn init_spice(data: &DataDir) -> Result<usize, String> {
 }
 
 /// Can adam-core place this observatory code (a ground site in the registered
-/// table, or a SPICE body)? Probed at one epoch, as the Python channel does.
+/// table, or a SPICE body)? Probed at one epoch.
 fn resolvable(backend: &AdamCoreSpiceBackend, code: &str) -> bool {
     let Ok(t) = TimeArray::from_mjd(TimeScale::Tdb, &[60000.0]) else {
         return false;
@@ -653,6 +652,11 @@ fn settings(
             "adam_core {} (source {}) + adam_assist {}: the released crates, public Rust API, no Python",
             id.version, id.commit, b.version
         ),
+    );
+    put(
+        "observers",
+        "observations from stations adam-core cannot place are dropped and counted: space-based observers and roving stations"
+            .to_string(),
     );
     put(
         "profile",

@@ -184,6 +184,10 @@ pub struct LflRow {
     pub objects: usize,
     /// Cells (object by horizon; orbit determination: objects) behind `stat`.
     pub cells: usize,
+    /// Those cells, `((object, horizon), value)`: what Part 2's tables are drawn from, so a table
+    /// and the card cannot disagree. Not in the run summary.
+    #[serde(skip)]
+    pub values: Vec<((String, i64), f64)>,
     /// Cells on which empyrean is closer to JPL by more than the tie margin
     /// ([`TIE_FRACTION`]); accuracy cards only.
     pub closer_cells: Option<usize>,
@@ -461,12 +465,6 @@ fn not_run_html(r: &LflRow) -> String {
     }
     parts.join(", ")
 }
-
-/// Tools that propagate their own orbit fit instead of JPL's catalog state. find_orb's
-/// non-interactive `fo` has no supported way to start from a given state without fitting,
-/// so on the accuracy cards its rows are named and left out of the same-objects comparison.
-const OWN_FIT_TOOLS: [&str; 1] = ["findorb"];
-const OWN_FIT_WHY: &str = "propagates its own orbit fit, not JPL's state";
 
 /// Why a tool every one of whose rows is excluded is left out: the one reason when a single one
 /// covers every object it ran, else the reasons' leading kinds (the text before the first `: `),
@@ -773,8 +771,7 @@ struct ToolCells {
     excluded: BTreeMap<String, BTreeSet<String>>,
 }
 
-/// The registry externals a card shows, in registry order (the registry holds one
-/// adam-core, the Rust API).
+/// The registry externals a card shows, in registry order.
 fn registry_tools() -> impl Iterator<Item = &'static crate::tool_registry::ToolSpec> {
     crate::tool_registry::externals()
 }
@@ -825,6 +822,7 @@ fn build_card(
         emp_same: own,
         objects: emp_objects.len(),
         cells: emp_cells_all.len(),
+        values: emp_cells_all.clone(),
         closer_cells: None,
         tie_cells: None,
         farther_cells: None,
@@ -846,10 +844,6 @@ fn build_card(
     let mut rows = Vec::new();
     let mut not_compared = Vec::new();
     for t in tools {
-        if spec.closer && OWN_FIT_TOOLS.contains(&t.slug) {
-            not_compared.push((t.label, OWN_FIT_WHY.to_string()));
-            continue;
-        }
         let emp_for = t.emp_cells.as_ref().unwrap_or(emp);
         let pairs = paired(&t.cells, emp_for, spec.how);
         if pairs.is_empty() {
@@ -895,6 +889,7 @@ fn build_card(
             emp_same: stats(&ev, spec.unit),
             objects: objs.len(),
             cells: pairs.len(),
+            values: pairs.iter().map(|(k, t, _)| (k.clone(), *t)).collect(),
             closer_cells: spec
                 .closer
                 .then(|| count_cells(&pairs, CellVerdict::Closer)),
@@ -2288,9 +2283,9 @@ pub const GRAVITY_MODELS: [(&str, &str); 11] = [
     ("jorbit", "DE440 + SB441-N16"),
     ("grss", "DE440 + SB441-N16"),
     ("kete", "DE440s + SB441-N16"),
-    ("oorb", "DE440 + BC430 (300)"),
-    ("findorb", "DE440 + BC-405 (300)"),
-    ("orbfit", "planets + AST17"),
+    ("oorb", "DE440 + SB441-N16 (BC430)"),
+    ("findorb", "DE440 + JPL's 16 from BC-405 (fits: all 300)"),
+    ("orbfit", "DE431 + AST17"),
     ("jpl", JPL_GRAVITY),
 ];
 
@@ -2864,10 +2859,11 @@ mod tests {
         );
     }
 
-    /// find_orb propagates its own orbit fit, not JPL's state: on the accuracy cards its
-    /// rows are named and left out of the same-objects comparison. Mutation: drop the OWN_FIT_TOOLS check in `build_card` and find_orb gets a row.
+    /// find_orb propagates the catalog state (`fo -v`), so it has a row on the accuracy cards like any
+    /// tool. It was left out until 2026-12-25 on a false claim that `fo` could not. Mutation: leave the
+    /// slug out in `build_card` and this fails.
     #[test]
-    fn find_orb_is_named_not_compared_on_the_accuracy_cards() {
+    fn find_orb_is_compared_on_the_accuracy_cards() {
         let mut e = row(
             "rust",
             "propagation",
@@ -2885,24 +2881,13 @@ mod tests {
             0.0,
             Some(EMP_ACCURACY_ARM),
         );
-        c.findorb_vs_horizons_km = Some(500.0);
-        c.findorb_time_ms = Some(9.0);
+        c.findorb_vs_horizons_km = Some(3.0);
         c.kete_vs_horizons_km = Some(2.0);
         let rows = vec![e, c];
         let card = propagation_card(&rows, &pops(&rows));
-        assert!(card.tools.iter().all(|t| t.slug != "findorb"));
-        assert!(card.tools.iter().any(|t| t.slug == "kete"));
-        assert_eq!(card.not_compared.len(), 1);
-        assert!(
-            card.not_compared[0]
-                .1
-                .contains("its own orbit fit, not JPL's state")
-        );
-        // The card prints no footnote; the Known exceptions chip names the tool.
-        let html = lfl_card_html(&card);
-        assert!(!html.contains("propagates its own orbit fit"), "{html}");
-        assert!(!html.contains("not compared"), "{html}");
-        assert!(!html.contains("vq-null"), "{html}");
+        let fo = card.tools.iter().find(|t| t.slug == "findorb").unwrap();
+        assert_eq!(fo.stat.as_ref().unwrap().median, 3.0);
+        assert!(card.not_compared.is_empty(), "{:?}", card.not_compared);
     }
 
     /// Review E14: empyrean's cell was a mean over its rows and a tool's was the FIRST row, so two
@@ -3220,11 +3205,12 @@ mod tests {
             key.contains("class=\"skg help\""),
             "a hatched mark, not colour alone"
         );
-        assert!(html.contains(
-            "needed help to start: cannot start from observations without an initial orbit; started from an IOD-sized offset of JPL&#39;s orbit"
-        ) || html.contains(
-            "needed help to start: cannot start from observations without an initial orbit; started from an IOD-sized offset of JPL's orbit"
-        ));
+        assert!(
+            html.contains(
+                "needed help to start: started from an IOD-sized offset of JPL&#39;s orbit"
+            ) || html
+                .contains("needed help to start: started from an IOD-sized offset of JPL's orbit")
+        );
         // The findorb row is the plain grey mark.
         let find = html
             .split("<details")
@@ -3232,7 +3218,7 @@ mod tests {
             .unwrap();
         assert!(!find.contains("help"), "{find}");
         // The disclosure says what the start was.
-        assert!(html.contains("cannot start from observations without an initial orbit"));
+        assert!(html.contains("started from an IOD-sized offset of JPL"));
         // A card with no fit to mark carries no mark and no legend.
         let lfl = lfl_rows();
         let prop = propagation_card(&lfl, &pops(&lfl));
@@ -3504,7 +3490,7 @@ mod tests {
             accuracy: card.clone(),
             fits: Vec::new(),
             rms: card,
-            chi2_only: vec!["layup".into(), "adam-core (Rust)".into()],
+            chi2_only: vec!["layup".into(), "adam-core".into()],
         };
         let html = od_details_html(&od, &[]);
         // The reason is on each name's hover, in the row's disclosure.
@@ -3515,7 +3501,7 @@ mod tests {
         );
         assert!(!html.contains("not attempted: no start"), "{html}");
         // The tools that report a reduced chi-square only are named in Details, not on the card.
-        for tool in ["layup", "adam-core (Rust)"] {
+        for tool in ["layup", "adam-core"] {
             assert!(
                 html.contains(&dash_row(tool, "reports a reduced chi-square, no RMS", 6)),
                 "{tool}: {html}"
@@ -3610,10 +3596,9 @@ mod tests {
     }
 
     #[test]
-    fn there_is_one_adam_core_and_it_is_the_rust_api() {
+    fn there_is_one_adam_core_card_row() {
         let mut rows = lfl_rows();
         for r in rows.iter_mut().filter(|r| r.channel == "core") {
-            r.adam_core_vs_horizons_km = Some(7.0);
             r.adam_core_rust_vs_horizons_km = Some(8.0);
         }
         let c = propagation_card(&rows, &pops(&rows));

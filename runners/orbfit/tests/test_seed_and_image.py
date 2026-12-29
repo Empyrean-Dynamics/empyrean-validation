@@ -155,3 +155,28 @@ def test_the_orbfit_timer_is_neofit2s_own_clock_inside_the_container_and_a_failu
     assert timing["neofit_ms"] == 7.0  # ... and it is timed
     inner = seen["cmd"][-1]
     assert "date +%s%N" in inner and inner.index("date +%s%N") < inner.index("./neofit2.x < input")
+
+
+def test_a_timed_out_fit_stops_its_container(runner, tmp_path, monkeypatch):
+    """The docker client's death leaves the container running, on a core, after the row is recorded.
+    Mutation: drop the kill and this fails."""
+    calls = []
+
+    def run(cmd, **_kw):
+        calls.append(cmd)
+        if cmd[1] == "run":
+            raise runner.subprocess.TimeoutExpired(cmd, 1.0)
+        return runner.subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(runner.subprocess, "run", run)
+    parsed, error = runner.run_neofit_container("433", "psv", "eq0", False, "img", "linux/amd64", 1.0)
+    assert parsed is None and "timed out after 1s" in error
+    assert calls[1] == ["docker", "kill", calls[0][calls[0].index("--name") + 1]]
+
+
+def test_the_settings_say_what_orbfit_runs(runner):
+    s = runner.ORBFIT_SETTINGS
+    assert s["planetary_ephemeris"].startswith("DE431")
+    # The image can start a fit and propagate: the words are "are not run", never "cannot".
+    assert "neocp_prelim.x" in s["seed"] and "are not run" in s["not_run"]
+    assert not [k for k, v in s.items() if "cannot" in v]

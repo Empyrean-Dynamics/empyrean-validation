@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Run find_orb orbit determination on MPC observations for validation comparison.
+"""Run find_orb for the validation suite: orbit determination, propagation and ephemeris.
 
-Fetches observations from MPC, writes PSV files, runs find_orb, and
-produces a JSON file that `empyrean validate --findorb-results` can merge
-into the validation report.
+Orbit determination fits the registered ADES fixtures, one `fo` process per object. With
+`--plan`, the optical pass also runs `fo` on the plan's propagation and ephemeris rows, each
+from the catalog state every other tool starts from and with no fit (`findorb_state.py`).
+The result is one JSON file `empyrean-validation merge-external --findorb` reads.
 
 find_orb is GPL-licensed and never linked into empyrean. This script runs
 it as an external tool.
@@ -49,6 +50,10 @@ from radar_mpc80 import RadarConversionError, convert_radar_psv
 # Settings and staged data shared with the walk runner, so the two cannot drift.
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import findorb_common as FC  # noqa: E402
+import findorb_state as FS  # noqa: E402
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "toolinputs"))
+import tool_inputs  # noqa: E402
 
 # ── Constants ───────────────────────────────────────────
 
@@ -226,57 +231,10 @@ def sanitize_psv(psv: str) -> str:
     return "\n".join(out) + "\n"
 
 
-def _parse_fo_vectors(path: str) -> list:
-    """Parse fo's computer-friendly state-vector ephemeris.
-
-    Line format: ``JD_TT  x y z vx vy vz`` — geocentric (code 500),
-    equatorial J2000, AU and AU/day, GEOMETRIC (fo applies light-time lag
-    only to observables, not state vectors). The first line is a header.
-    """
-    rows = []
-    for ln in open(path).read().strip().split("\n")[1:]:
-        parts = ln.split()
-        if len(parts) >= 7:
-            try:
-                rows.append({
-                    "jd_tt": float(parts[0]),
-                    "pos": [float(parts[1]), float(parts[2]), float(parts[3])],
-                    "vel": [float(parts[4]), float(parts[5]), float(parts[6])],
-                })
-            except ValueError:
-                continue
-    return rows
-
-
-def _parse_fo_observables(path: str) -> list:
-    """Parse fo's computer-friendly observables ephemeris.
-
-    Line format: ``JD  RA_deg  Dec_deg  delta_AU  r_AU  elong  mag`` with a
-    ``#(code) name`` header line. Astrometric (light-time-lagged) RA/Dec.
-    """
-    rows = []
-    for ln in open(path).read().strip().split("\n"):
-        if ln.startswith("#"):
-            continue
-        parts = ln.split()
-        if len(parts) >= 5:
-            try:
-                rows.append({
-                    "jd": float(parts[0]),
-                    "ra_deg": float(parts[1]),
-                    "dec_deg": float(parts[2]),
-                    "delta_au": float(parts[3]),
-                })
-            except ValueError:
-                continue
-    return rows
-
-
 def run_findorb(
     psv_string: str,
     data_dir: Optional[pathlib.Path] = None,
     fo_binary: Optional[pathlib.Path] = None,
-    ephem_spec: Optional[Dict[str, Any]] = None,
     cfg_dir: Optional[pathlib.Path] = None,
 ) -> Optional[Dict[str, Any]]:
     """Run find_orb on ADES PSV observations.
@@ -305,7 +263,9 @@ def run_findorb(
             raise ValueError("run_findorb needs the staged private config dir (findorb_common.stage_cfg_dir)")
         # -x: private config dir (registered bc405.dat and bias.dat); the trailing
         # separator is required because fopen_ext concatenates with no separator.
-        cmd = f"{fo_bin} {obs_file} -c -d 2 -x {cfg_dir}{os.sep} -D {tmp_dir}/environ.dat -O {tmp_dir}"
+        # -i: never start from an orbit stored in an orbits.sof, which fopen_ext would also find in
+        # a home config directory.
+        cmd = f"{fo_bin} {obs_file} -c -i -x {cfg_dir}{os.sep} -D {tmp_dir}/environ.dat -O {tmp_dir}"
         t_fit0 = time.perf_counter()
         result = subprocess.run(
             cmd, shell=True, cwd=tmp_dir,
@@ -363,63 +323,7 @@ def run_findorb(
         elements = objects[obj_id].get("elements", {})
         residuals = objects[obj_id].get("observations", {}).get("residuals", [])
 
-        # ── Optional ephemeris stage: state vectors + per-site RA/Dec of the
-        # fitted orbit at the plan's exact epochs, in two more fo runs against
-        # the already-computed solution (same tmp dir). Note fo's time list is
-        # TT while plan epochs are TDB; |TT−TDB| ≤ 1.7 ms (≤ ~70 m at NEO
-        # speeds), far below fit-vs-reference differences.
-        vectors, observables = None, None
-        if ephem_spec:
-            # fo's EPHEM_STEPS value is sscanf'd with %79s — an absolute tmp
-            # path silently truncates. The fo subprocess runs with
-            # cwd=tmp_dir, so a bare relative filename is both short and
-            # unambiguous.
-            times_path = os.path.join(tmp_dir, "ephem_times.txt")
-            with open(times_path, "w") as f:
-                f.write("OPTION T\n")
-                for dt in ephem_spec["dt_days"]:
-                    f.write(f"JD {ephem_spec['epoch_mjd_tdb'] + dt + 2400000.5:.6f}\n")
-            with open(os.path.join(tmp_dir, "environ.dat"), "a") as f:
-                # find_orb dates vectors in TT and observables in UTC (see
-                # findorb_common on EPHEMERIS_TIMESCALE); match_dt's tolerance
-                # spans TT - UTC, and each row is evaluated at its TT instant.
-                f.write("EPHEM_STEPS=1 tephem_times.txt\n")
-            base = f"{fo_bin} {obs_file} -c -d 2 -D {tmp_dir}/environ.dat -O {tmp_dir}"
-            # State vectors (-E 0,17: type 1 = state vectors + computer
-            # friendly), geocentric (500) — geometric, equatorial J2000,
-            # AU / AU/day. The merge converts to SSB via Earth's state.
-            # fo's exit code after an ephemeris pass is unreliable (255 seen
-            # with a fully-written output file) — judge by the file contents.
-            vec_path = os.path.join(tmp_dir, "ephem_vec.txt")
-            rv = subprocess.run(
-                f"{base} -e {vec_path} -E 0,17 -C 500",
-                shell=True, cwd=tmp_dir, text=True, capture_output=True, timeout=300,
-            )
-            if os.path.exists(vec_path):
-                vectors = _parse_fo_vectors(vec_path)
-            if not vectors:
-                print(f"    find_orb vector ephemeris produced no rows (rc={rv.returncode})")
-            # Observables (-E 17: type 0 + computer friendly) per site.
-            codes = ",".join(ephem_spec["obs_codes"])
-            obs_tmpl = os.path.join(tmp_dir, "ephem_obs_%c.txt")
-            ro = subprocess.run(
-                f"{base} -e {obs_tmpl} -E 17 -C {codes}",
-                shell=True, cwd=tmp_dir, text=True, capture_output=True, timeout=300,
-            )
-            observables = {}
-            for code in ephem_spec["obs_codes"]:
-                p = os.path.join(tmp_dir, f"ephem_obs_{code}.txt")
-                if os.path.exists(p):
-                    parsed = _parse_fo_observables(p)
-                    if parsed:
-                        observables[code] = parsed
-            if not observables:
-                observables = None
-                print(f"    find_orb observables ephemeris produced no rows (rc={ro.returncode})")
-
         return {
-            "vectors": vectors,
-            "observables": observables,
             "fo_time_ms": fit_ms,
             "elements": elements,
             "covariance_6x6": covar_json.get("covar"),
@@ -447,42 +351,17 @@ def run_findorb(
 FO_STATE_FRAME = "ecliptic_j2000/sun"  # the frame and origin, as the harness's contract spells them
 
 
-def planned_record(planned, test_type: str, obj: str, dt, observer=None) -> bool:
-    """Whether the plan carries this row, so find_orb's value for it may be written.
-
-    find_orb is asked for every epoch of an object at every observer at once, and so returns
-    values for pairs the plan does not carry: a row empyrean's engine refused is dropped from the
-    plan for every tool alike (hosted run 4: 1I, 2I and 3I at -15 and -10 years), and find_orb's
-    value for it has no row to land on, which ci-check names UNMATCHED. ``planned`` is None when
-    no plan was given: then every value is written.
-    """
-    return planned is None or (test_type, obj, dt, observer) in planned
-
-
-def plan_spec(plan_rows: list) -> tuple:
-    """What the plan asks of find_orb: ``(planned, epochs, dts, observers)``.
-
-    ``planned`` is the set of row identities the plan carries, ``(test_type, object, dt_days,
-    observer)``: the observer is in the key of an ephemeris row (find_orb is asked per site) and
-    is None for a propagation row (a geocentric state has no observer). ``epochs`` is each
-    object's plan epoch (MJD TDB), ``dts`` its sorted horizons, ``observers`` the sorted distinct
-    observatory codes of the plan's ephemeris rows.
-    """
-    epochs: Dict[str, float] = {}
-    dts: Dict[str, set] = {}
-    codes = set()
-    planned = set()
-    for r in plan_rows:
-        obj = r.get("object")
-        if r.get("test_type") == "propagation":
-            epochs[obj] = r.get("epoch_mjd_tdb")
-            dts.setdefault(obj, set()).add(r.get("dt_days"))
-            planned.add(("propagation", obj, r.get("dt_days"), None))
-        elif r.get("test_type") == "ephemeris" and r.get("observer"):
-            codes.add(r["observer"])
-            dts.setdefault(obj, set()).add(r.get("dt_days"))
-            planned.add(("ephemeris", obj, r.get("dt_days"), r["observer"]))
-    return planned, epochs, {k: sorted(v) for k, v in dts.items()}, sorted(codes)
+def state_records(plan_rows: list, fo_bin, cfg_dir, data_dir, psv_dir) -> tuple:
+    """``(rows computed, records)`` of the plan's propagation and ephemeris rows, each run by
+    find_orb from the row's own starting state (``findorb_state``), under the settings of the fit
+    but with JPL's sixteen asteroids (``findorb_common.JPL_SIXTEEN``)."""
+    with tempfile.TemporaryDirectory(prefix="fo_state_") as tmp:
+        work = pathlib.Path(tmp)
+        os.symlink((data_dir / FC.JPL_DE_FILE).absolute(), work / "jpl_de.440")
+        lines = FC.environ_lines(debiasing=True, pert_list=FC.JPL_SIXTEEN, extra=FS.ENVIRON_EXTRA)
+        (work / "environ.dat").write_text("\n".join(lines) + "\n")
+        records = FS.run_rows(plan_rows, pathlib.Path(fo_bin).absolute(), cfg_dir, work, psv_dir)
+    return sum(1 for r in records if not r.get("fo_unsupported")), records
 
 
 def fixtures_the_plan_asks_for(psv_files: list, plan_rows: list, test_type: str) -> list:
@@ -522,25 +401,31 @@ def main() -> int:
     parser.add_argument(
         "--plan", type=str, default=None,
         help="Validation plan JSON. When given, only the objects the plan has a "
-             "--test-type row for are fitted, and in the optical pass each fitted "
-             "orbit is also propagated by find_orb to the plan's epochs: geocentric "
-             "state vectors (propagation axis) and per-site RA/Dec (ephemeris axis) "
-             "are emitted alongside the OD row.",
+             "--test-type row for are fitted. The optical pass also runs find_orb on "
+             "the plan's propagation and ephemeris rows, from the catalog state each "
+             "row starts from and with no fit (findorb_state.py).",
+    )
+    parser.add_argument(
+        "--tool-inputs", type=str, default=None,
+        help="The sidecar `empyrean-validation strip-plan` writes beside the plan: the "
+             "catalog state prepared for find_orb by empyrean (heliocentric equatorial, "
+             "TDB). Required with --plan in the optical pass.",
     )
     args = parser.parse_args()
 
-    # Plan-driven ephemeris spec: per-object epoch + dt grid, plus the
-    # distinct observatory codes the plan's ephemeris rows use.
-    plan_epoch: Dict[str, float] = {}
-    plan_dts: Dict[str, list] = {}
-    plan_obs_codes: list = []
-    # The rows the plan carries, by identity: a value is written only for one of them.
-    planned: set | None = None
+    plan_rows: list = []
+    # The optical pass also answers the plan's propagation and ephemeris rows.
+    states = bool(args.plan) and args.test_type == "orbit_determination"
     if args.plan:
         with open(args.plan) as f:
             plan_rows = json.load(f)
-        planned, plan_epoch, plan_dts, plan_obs_codes = plan_spec(plan_rows)
-        print(f"  Plan: {len(plan_dts)} objects, observers: {plan_obs_codes}")
+        print(f"  Plan: {len(plan_rows)} rows")
+    if states:
+        if not args.tool_inputs:
+            print("ERROR: --plan needs --tool-inputs: find_orb's propagation and ephemeris start from "
+                  "the catalog state empyrean prepared.", file=sys.stderr)
+            return 1
+        tool_inputs.attach(plan_rows, args.tool_inputs)
 
     data_dir = pathlib.Path(args.data_dir) if args.data_dir else None
     # Refuse to start without the registered bc405.dat and bias.dat (and the DE
@@ -551,7 +436,8 @@ def main() -> int:
         "fo_version": None,  # filled below once source_version is known
         "fo_settings": FC.settings_record(data_dir, debiasing=True),
     }
-    fo_binary = pathlib.Path(args.fo_binary) if args.fo_binary else FO_BINARY
+    # Absolute: every `fo` runs in a working directory of its own.
+    fo_binary = (pathlib.Path(args.fo_binary) if args.fo_binary else FO_BINARY).absolute()
     psv_dir = pathlib.Path(args.psv_dir)
 
     # Find all PSV files in the directory
@@ -653,19 +539,9 @@ def main() -> int:
         else:
             print(f"  {n_obs} observations")
 
-        # Plan-driven ephemeris spec for this object (optical pass only).
-        obj_name = name.replace("_", "/")
-        ephem_spec = None
-        if args.plan and obj_name in plan_epoch and args.test_type == "orbit_determination":
-            ephem_spec = {
-                "epoch_mjd_tdb": plan_epoch[obj_name],
-                "dt_days": plan_dts[obj_name],
-                "obs_codes": plan_obs_codes,
-            }
-
         # Run find_orb
         print("  Running find_orb...")
-        fo_result = run_findorb(psv, data_dir, fo_binary, ephem_spec, cfg_dir)
+        fo_result = run_findorb(psv, data_dir, fo_binary, cfg_dir)
 
         if fo_result is None:
             # Failure ROW, following the OrbFit runner's pattern: the reason
@@ -716,56 +592,19 @@ def main() -> int:
         }
         results.append(result)
 
-        # Ephemeris-stage rows: find_orb's fitted orbit propagated to the
-        # plan's epochs. NOTE the semantics — these are fit-then-propagate
-        # (find_orb's own fitted orbit), not a replay of the plan's initial
-        # conditions like the ASSIST / OpenOrb runners.
-        if ephem_spec and fo_result:
-            epoch = ephem_spec["epoch_mjd_tdb"]
-
-            def match_dt(jd):
-                dt = jd - 2400000.5 - epoch
-                best = min(ephem_spec["dt_days"], key=lambda d: abs(d - dt))
-                return best if abs(best - dt) < 5e-3 else None
-
-            n_vec = n_obs_rows = n_unplanned = 0
-            for v in (fo_result.get("vectors") or []):
-                dt = match_dt(v["jd_tt"])
-                if dt is None:
-                    continue
-                if not planned_record(planned, "propagation", obj_name, dt):
-                    n_unplanned += 1
-                    continue
-                results.append({
-                    "object": obj_name, "test_type": "propagation",
-                    "dt_days": dt, "timestamp": timestamp,
-                    "source_version": source_version,
-                    "fo_geo_pos_au": v["pos"], "fo_geo_vel_au_d": v["vel"],
-                    **tool_meta,
-                })
-                n_vec += 1
-            for code, obs_rows in (fo_result.get("observables") or {}).items():
-                for o in obs_rows:
-                    dt = match_dt(o["jd"])
-                    if dt is None:
-                        continue
-                    if not planned_record(planned, "ephemeris", obj_name, dt, code):
-                        n_unplanned += 1
-                        continue
-                    results.append({
-                        "object": obj_name, "test_type": "ephemeris",
-                        "dt_days": dt, "observer": code, "timestamp": timestamp,
-                        "source_version": source_version,
-                        "fo_ra_deg": o["ra_deg"], "fo_dec_deg": o["dec_deg"],
-                        "fo_delta_au": o["delta_au"],
-                        **tool_meta,
-                    })
-                    n_obs_rows += 1
-            print(
-                f"  ephemerides: {n_vec} state vectors, {n_obs_rows} RA/Dec rows"
-                f" ({n_unplanned} at an epoch or observer the plan does not carry, not written)"
-            )
         print()
+
+    # ── Propagation and ephemeris: the catalog state every other tool starts from, no fit ──
+    n_states = 0
+    if states:
+        n_states, records = state_records(plan_rows, fo_binary, cfg_dir, data_dir, psv_dir)
+        for rec in records:
+            results.append({**rec, "timestamp": timestamp, "source_version": source_version, **tool_meta})
+        print(f"  from the catalog state: {n_states} of {len(records)} propagation and ephemeris rows computed")
+        if records and n_states == 0:
+            print("ERROR: find_orb computed NONE of the plan's propagation and ephemeris rows; "
+                  "every one carries fo_unsupported (see above).", file=sys.stderr)
+            return 1
 
     # Save
     output_path = pathlib.Path(args.output)

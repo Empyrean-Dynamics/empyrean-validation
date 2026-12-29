@@ -37,9 +37,11 @@ catalog) never does blind IOD on a long arc — it always **refines a
 prior orbit** against the astrometry. `neofit2.x` is that refit step.
 This runner drives it exactly as the MPC does, but seeds the prior orbit
 from an **IOD-sized random offset of JPL's orbit** instead of a previous MPC
-solution. OrbFit cannot start from observations alone, and the engine returns
-no initial orbit to start it from, so the harness gives it, and GRSS, the same
-start: the size is kete's measured initial-orbit distance from JPL's orbit
+solution. The image has a starting program of its own, `neocp_prelim.x`, made for
+newly found objects. Capped at 600 s an object it led to a fit for 20 of the suite's
+46 objects (21 with `comets_od.x` behind it), against 36 from the offset, with the
+same fit where both work (measured 2026-12-25). So the harness gives OrbFit, and
+GRSS, the same start: the size is kete's measured initial-orbit distance from JPL's orbit
 (`fixtures/od-start-scale.json`), the direction a seeded draw on JPL's
 covariance in its own element space (`src/od_start.rs`). It is never JPL's
 orbit and never a default; an object with no start is refused by name. The
@@ -121,10 +123,9 @@ JSONs.
 
 ## Coverage
 
-OrbFit's natural domain is **orbit determination** (per-arc fitting
-from astrometry). The runner emits `orbfit_*` fields on the OD rows
-only; propagation and ephemeris rows are skipped, matching the
-pattern of `run_findorb.py` (find_orb is also OD-only here).
+The runner emits `orbfit_*` fields on the orbit-determination rows only.
+The image can also propagate a given state (`propagate_orbits.x`) and
+compute ephemerides (`fitobs.x`, `ephem.x`); the suite does not run them.
 
 For propagation comparison, the validation suite uses **ASSIST** as
 the external N-body reference. For ephemeris, the JPL Horizons

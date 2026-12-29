@@ -13,7 +13,7 @@ use crate::schema::ValidationResult;
 
 /// The runners in the order the report prints them: (id, name). The id is the `runners/` directory
 /// name; `empyrean` stands for every distribution channel.
-pub(super) const RUNNERS: [(&str, &str); 11] = [
+pub(super) const RUNNERS: [(&str, &str); 10] = [
     ("empyrean", "empyrean"),
     ("assist", "ASSIST"),
     ("findorb", "find_orb"),
@@ -23,17 +23,28 @@ pub(super) const RUNNERS: [(&str, &str); 11] = [
     ("kete", "kete"),
     ("jorbit", "jorbit"),
     ("oorb", "OpenOrb"),
-    ("adam-core-rust", "adam-core (Rust API)"),
-    ("adam-core", "adam-core (Python)"),
+    ("adam-core-rust", "adam-core"),
 ];
+
+/// One command a runner times: the call, and only the flags the runner sets on it (owner,
+/// 2026-12-25). A flag left at the tool's default is not named.
+pub(super) struct Command {
+    pub axis: &'static str,
+    /// The call as the page prints it.
+    pub call: &'static str,
+    /// The text of the call in one of the runner's files, held to them by a test.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub at: &'static str,
+    /// Each flag as the page prints it, and its text in one of the runner's files.
+    pub flags: &'static [(&'static str, &'static str)],
+}
 
 /// How one runner calls its tool, and what a reader has to know about the numbers.
 pub(super) struct RunnerNotes {
     pub id: &'static str,
-    /// The file that makes the calls, from the repository root.
-    pub file: &'static str,
-    /// (axis, the timed call as the page prints it, the text of the call in `file`).
-    pub calls: &'static [(&'static str, &'static str, &'static str)],
+    /// The files that make the calls, from the repository root; the first is linked.
+    pub files: &'static [&'static str],
+    pub commands: &'static [Command],
     /// Caveats no contract states. Those a contract states are derived ([`contract_caveats`]).
     pub caveats: &'static [&'static str],
 }
@@ -44,33 +55,84 @@ const CAVEAT_MAX: usize = 110;
 
 const OWN_SKY: &str = "Its sky positions include solar light deflection and Horizons' do not: ephemerides not compared.";
 
-pub(super) const NOTES: [RunnerNotes; 11] = [
+const PROP: &str = "propagation";
+const EPH: &str = "ephemeris";
+const OD: &str = "orbit determination";
+
+pub(super) const NOTES: [RunnerNotes; 10] = [
     RunnerNotes {
         id: "empyrean",
-        file: "runners/rust/src/runner.rs",
-        calls: &[
-            ("propagation", "Context::propagate", "ctx.propagate("),
-            (
-                "ephemeris",
-                "Context::generate_ephemeris",
-                "ctx.generate_ephemeris(",
-            ),
-            (
-                "orbit determination",
-                "Context::determine",
-                "ctx.determine(",
-            ),
+        files: &["runners/rust/src/runner.rs"],
+        commands: &[
+            Command {
+                axis: PROP,
+                call: "Context::propagate",
+                at: "ctx.propagate(",
+                flags: &[
+                    ("force_model=Standard", "force_model: tier"),
+                    ("frame=ICRF", "frame: Frame::ICRF"),
+                    (
+                        "excluded_perturbers=[self]",
+                        "excluded_perturbers: excluded",
+                    ),
+                    (
+                        "detection_enabled=false (timed row)",
+                        "events.detection_enabled = false",
+                    ),
+                    ("A1, A2, A3", "with_nongrav("),
+                    ("g(r)", "with_g_function("),
+                    ("DT", "with_non_grav_dt("),
+                ],
+            },
+            Command {
+                axis: EPH,
+                call: "Context::generate_ephemeris",
+                at: "ctx.generate_ephemeris(",
+                flags: &[
+                    (
+                        "force_model=Standard",
+                        "EphemerisConfig::with_force_model(ForceModelTier::Standard)",
+                    ),
+                    (
+                        "excluded_perturbers=[self]",
+                        "eph_config.propagation.excluded_perturbers",
+                    ),
+                    ("A1, A2, A3", "with_nongrav("),
+                    ("g(r)", "with_g_function("),
+                    ("DT", "with_non_grav_dt("),
+                ],
+            },
+            Command {
+                axis: OD,
+                call: "Context::determine",
+                at: "ctx.determine(",
+                flags: &[
+                    ("max_iterations=100", "max_iterations,"),
+                    ("excluded_perturbers=[self]", "excluded_perturbers"),
+                ],
+            },
         ],
         caveats: &[
-            "Timed with close-approach detection off, as the other tools detect nothing.",
+            "Past a close Earth encounter the integration frame alone moves its answer by up to 1.5 km.",
             "σ_eq treats the two fits as independent; they share observations, so it reads low.",
             "σ_eq is withheld where JPL's fit used radar.",
         ],
     },
     RunnerNotes {
         id: "assist",
-        file: "runners/assist/run_assist.py",
-        calls: &[("propagation", "Simulation.integrate", "sim.integrate(")],
+        files: &["runners/assist/run_assist.py"],
+        commands: &[Command {
+            axis: PROP,
+            call: "Simulation.integrate",
+            at: "sim.integrate(",
+            flags: &[
+                (
+                    "particle_params=[A1, A2, A3]",
+                    "extras.particle_params = np.array([a1, a2, a3])",
+                ),
+                ("alpha, nk, nm, nn, r0", "extras.alpha = gr_alpha"),
+            ],
+        }],
         caveats: &[
             "Timing is the integration alone, without building the simulation.",
             OWN_FORCES,
@@ -78,138 +140,278 @@ pub(super) const NOTES: [RunnerNotes; 11] = [
     },
     RunnerNotes {
         id: "findorb",
-        file: "runners/findorb/run_findorb.py",
-        calls: &[(
-            "orbit determination",
-            "fo OBSERVATIONS -c -d 2",
-            "{fo_bin} {obs_file} -c -d 2",
-        )],
-        caveats: &[
-            "Propagates its own fitted orbit, not JPL's state: not on the propagation or ephemeris cards.",
-            "Timing includes starting the program.",
+        files: &[
+            "runners/findorb/findorb_state.py",
+            "runners/findorb/run_findorb.py",
         ],
+        commands: &[
+            Command {
+                axis: PROP,
+                call: "fo",
+                at: "str(fo_bin), f\"-o{name}\"",
+                flags: &[
+                    ("-o<number>", "f\"-o{name}\""),
+                    ("-c -q -i", "\"-c\", \"-q\", \"-i\""),
+                    ("-E 0,17", "STATE_VECTORS, OBSERVABLES = \"0,17\", \"5,17\""),
+                    ("-C Sun", "SUN_CODE = \"Sun\""),
+                    ("-v<epoch>,<state>,eq,A1=,A2=,A3=", "f\"A{i}={a!r}\""),
+                    ("ASTEROID_PERT_LIST=<JPL's 16>", "pert_list=FC.JPL_SIXTEEN"),
+                ],
+            },
+            Command {
+                axis: EPH,
+                call: "fo",
+                at: "str(fo_bin), f\"-o{name}\"",
+                flags: &[
+                    ("-o<number>", "f\"-o{name}\""),
+                    ("-c -q -i", "\"-c\", \"-q\", \"-i\""),
+                    ("-E 5,17", "STATE_VECTORS, OBSERVABLES = \"0,17\", \"5,17\""),
+                    ("-C <site>", "OBSERVABLES, row[\"observer\"]"),
+                    ("-v<epoch>,<state>,eq,A1=,A2=,A3=", "f\"A{i}={a!r}\""),
+                    ("ASTEROID_PERT_LIST=<JPL's 16>", "pert_list=FC.JPL_SIXTEEN"),
+                    ("DISABLE_LIGHT_BENDING=1", "\"DISABLE_LIGHT_BENDING=1\""),
+                ],
+            },
+            Command {
+                axis: OD,
+                call: "fo <observations>",
+                at: "{fo_bin} {obs_file} -c -i",
+                flags: &[("-c -i", "{obs_file} -c -i")],
+            },
+        ],
+        caveats: &["Timing includes starting the program."],
     },
     RunnerNotes {
         id: "layup",
-        file: "runners/layup/fit_one.py",
-        calls: &[(
-            "orbit determination",
-            "layup.orbitfit.orbitfit",
-            "return orbitfit(",
-        )],
-        caveats: &["Reports a reduced chi-square and no RMS.", OWN_FORCES],
+        files: &["runners/layup/fit_one.py"],
+        commands: &[Command {
+            axis: OD,
+            call: "orbitfit",
+            at: "return orbitfit(",
+            flags: &[
+                ("iod=\"auto\"", "iod=\"auto\""),
+                ("engine=\"cartesian\"", "engine=\"cartesian\""),
+                ("fit_nongrav=\"auto\"", "fit_nongrav=\"auto\""),
+                ("debias=True", "debias=True"),
+                ("weight_data=\"supplied\"", "weight_data=\"supplied\""),
+                ("num_workers=1", "num_workers=1"),
+            ],
+        }],
+        caveats: &[
+            "Reports a reduced chi-square and no RMS.",
+            "The suite runs its orbit fit only; it can also propagate and predict.",
+            OWN_FORCES,
+        ],
     },
     RunnerNotes {
         id: "orbfit",
-        file: "runners/orbfit/run_orbfit.py",
-        calls: &[(
-            "orbit determination",
-            "neofit2.x < input",
-            "neofit2.x < input",
-        )],
-        caveats: &[],
+        files: &["runners/orbfit/run_orbfit.py"],
+        commands: &[Command {
+            axis: OD,
+            call: "neofit2.x",
+            at: "neofit2.x < input",
+            flags: &[
+                ("neofit.nop.std", "neofit.nop.std"),
+                ("AST17", "ast_files/AST17.bai AST17.bai"),
+            ],
+        }],
+        caveats: &[
+            "Its own starting program fits 20 of 46 objects in 10 minutes each; the offset fits 36.",
+            "The suite runs its orbit fit only; it can also propagate and predict.",
+        ],
     },
     RunnerNotes {
         id: "grss",
-        file: "runners/grss/run_grss.py",
-        calls: &[
-            ("propagation", "PropSimulation.integrate", "sim.integrate("),
-            ("ephemeris", "PropSimulation.integrate", "sim.integrate("),
-            (
-                "orbit determination",
-                "FitSimulation.filter_lsq",
-                "fs.filter_lsq(",
-            ),
+        files: &["runners/grss/run_grss.py"],
+        commands: &[
+            Command {
+                axis: PROP,
+                call: "PropSimulation.integrate",
+                at: "sim.integrate(",
+                flags: &[
+                    (
+                        "de_kernel=440",
+                        "libgrss.PropSimulation(name, t0, de_kernel, kernel_path)",
+                    ),
+                    ("remove_body(self)", "sim.remove_body(body)"),
+                    ("NongravParameters(A1, A2, A3, g(r))", "NongravParameters"),
+                ],
+            },
+            Command {
+                axis: EPH,
+                call: "PropSimulation.integrate",
+                at: "sim.integrate(",
+                flags: &[
+                    (
+                        "de_kernel=440",
+                        "libgrss.PropSimulation(name, t0, de_kernel, kernel_path)",
+                    ),
+                    ("remove_body(self)", "sim.remove_body(body)"),
+                    ("NongravParameters(A1, A2, A3, g(r))", "NongravParameters"),
+                    ("evalApparentState=True", "evalApparentState"),
+                    ("convergedLightTime=True", "convergedLightTime"),
+                    ("tEvalMargin=1.0", "sim.tEvalMargin = 1.0"),
+                ],
+            },
+            Command {
+                axis: OD,
+                call: "FitSimulation.filter_lsq",
+                at: "fs.filter_lsq(",
+                flags: &[
+                    ("n_iter_max=10", "n_iter_max=ctx[\"n_iter_max\"]"),
+                    (
+                        "cov_init=diag(1e-8, 1e-10)",
+                        "np.diag([1e-8, 1e-8, 1e-8, 1e-10, 1e-10, 1e-10]",
+                    ),
+                    (
+                        "analytic_partials=True",
+                        "fs.analytic_partials = ctx[\"analytic_partials\"]",
+                    ),
+                    ("deweight_obs(5)", "deweight_obs(df, 5, verbose)"),
+                ],
+            },
+        ],
+        caveats: &["Has no initial orbit determination.", OWN_SKY],
+    },
+    RunnerNotes {
+        id: "kete",
+        files: &["runners/kete/run_kete.py"],
+        commands: &[
+            Command {
+                axis: PROP,
+                call: "propagate_n_body",
+                at: "kete.propagate_n_body(",
+                flags: &[
+                    ("include_asteroids=True", "\"include_asteroids\": True"),
+                    ("suppress_errors=False", "\"suppress_errors\": False"),
+                    (
+                        "non_gravs=[new_comet(A1, A2, A3, g(r), DT)]",
+                        "kete.propagation.NonGravModel.new_comet(",
+                    ),
+                    ("own mass set to zero (self-perturbers)", "masses_left_out("),
+                    ("register_mass(Pluto)", "register_pluto("),
+                ],
+            },
+            Command {
+                axis: EPH,
+                call: "propagate_n_body, propagate_two_body",
+                at: "propagate_two_body",
+                flags: &[
+                    ("include_asteroids=True", "\"include_asteroids\": True"),
+                    ("suppress_errors=False", "\"suppress_errors\": False"),
+                    (
+                        "non_gravs=[new_comet(A1, A2, A3, g(r), DT)]",
+                        "kete.propagation.NonGravModel.new_comet(",
+                    ),
+                ],
+            },
+            Command {
+                axis: OD,
+                call: "initial_orbit_determination, fit_orbit",
+                at: "kete.orbit_fitting.fit_orbit(",
+                flags: &[("include_asteroids=True", "\"include_asteroids\": True")],
+            },
+        ],
+        caveats: &[],
+    },
+    RunnerNotes {
+        id: "jorbit",
+        files: &["runners/jorbit/run_jorbit.py"],
+        commands: &[
+            Command {
+                axis: PROP,
+                call: "Particle.integrate",
+                at: "particle.integrate(",
+                flags: &[
+                    (
+                        "gravity=\"default solar system\"",
+                        "\"default solar system\"",
+                    ),
+                    ("A1, A2, A3 (inverse-square g(r))", "nongrav_acceleration"),
+                    ("own body out of Ephemeris(ssos=...)", "_ephemeris_without("),
+                ],
+            },
+            Command {
+                axis: EPH,
+                call: "Particle.ephemeris",
+                at: "particle.ephemeris(",
+                flags: &[
+                    (
+                        "gravity=\"default solar system\"",
+                        "\"default solar system\"",
+                    ),
+                    (
+                        "observer=<harness position of the site>",
+                        "observer=obs_pos",
+                    ),
+                ],
+            },
+        ],
+        caveats: &["The inverse-square g(r) is measured from the barycentre, not the Sun."],
+    },
+    RunnerNotes {
+        id: "oorb",
+        files: &["runners/oorb/run_oorb.py", "runners/oorb/pyoorb_patch.py"],
+        commands: &[
+            Command {
+                axis: PROP,
+                call: "pyoorb.oorb_propagation",
+                at: "oorb_propagation(",
+                flags: &[
+                    ("in_dynmodel=\"N\"", "DYNMODEL_NBODY = \"N\""),
+                    (
+                        "sixteen SB441-N16 asteroids (private asteroid_indices.txt)",
+                        "asteroid_indices.txt",
+                    ),
+                ],
+            },
+            Command {
+                axis: EPH,
+                call: "pyoorb.oorb_ephemeris_basic",
+                at: "oorb_ephemeris_basic(",
+                flags: &[
+                    ("in_dynmodel=\"N\"", "DYNMODEL_NBODY = \"N\""),
+                    ("in_obscode=<site>", "in_obscode=obs_code"),
+                    (
+                        "sixteen SB441-N16 asteroids (private asteroid_indices.txt)",
+                        "asteroid_indices.txt",
+                    ),
+                ],
+            },
         ],
         caveats: &[OWN_SKY],
     },
     RunnerNotes {
-        id: "kete",
-        file: "runners/kete/run_kete.py",
-        calls: &[
-            ("propagation", "propagate_n_body", "kete.propagate_n_body("),
-            ("ephemeris", "propagate_n_body", "kete.propagate_n_body("),
-            (
-                "initial orbit",
-                "initial_orbit_determination",
-                "kete.orbit_fitting.initial_orbit_determination(",
-            ),
-            (
-                "orbit determination",
-                "fit_orbit",
-                "kete.orbit_fitting.fit_orbit(",
-            ),
-        ],
-        caveats: &["Its fit returns no covariance.", OWN_FORCES],
-    },
-    RunnerNotes {
-        id: "jorbit",
-        file: "runners/jorbit/run_jorbit.py",
-        calls: &[
-            ("propagation", "Particle.integrate", "particle.integrate("),
-            ("ephemeris", "Particle.ephemeris", "particle.ephemeris("),
-        ],
-        caveats: &[
-            "Ephemerides from the geocentre only: a ground site needs a live Horizons query.",
-            OWN_FORCES,
-        ],
-    },
-    RunnerNotes {
-        id: "oorb",
-        file: "runners/oorb/run_oorb.py",
-        calls: &[
-            (
-                "propagation",
-                "pyoorb.oorb_propagation",
-                "oorb_propagation(",
-            ),
-            (
-                "ephemeris",
-                "pyoorb.oorb_ephemeris_basic",
-                "oorb_ephemeris_basic(",
-            ),
-        ],
-        caveats: &[OWN_SKY, OWN_FORCES],
-    },
-    RunnerNotes {
         id: "adam-core-rust",
-        file: "runners/adam-core-rust/src/main.rs",
-        calls: &[
-            (
-                "propagation",
-                "AssistPropagator::propagate",
-                "assist.propagate(",
-            ),
-            (
-                "ephemeris",
-                "AssistPropagator::generate_ephemeris",
-                "assist.generate_ephemeris(",
-            ),
-            ("orbit determination", "run_od", "run_od"),
+        files: &[
+            "runners/adam-core-rust/src/main.rs",
+            "runners/adam-core-rust/src/od.rs",
+        ],
+        commands: &[
+            Command {
+                axis: PROP,
+                call: "AssistPropagator::propagate",
+                at: "assist.propagate(",
+                flags: &[("covariance=None", "covariance")],
+            },
+            Command {
+                axis: EPH,
+                call: "AssistPropagator::generate_ephemeris",
+                at: "assist.generate_ephemeris(",
+                flags: &[],
+            },
+            Command {
+                axis: OD,
+                call: "run_od",
+                at: "run_od",
+                flags: &[("CORE_OD_V1", "CORE_OD_V1")],
+            },
         ],
         caveats: &[
             "Its profile fills no missing observation sigmas; the suite does, from Vereš et al. 2017.",
-            "Observations from space are dropped.",
+            "Observations from space and from roving stations are dropped.",
             OWN_FORCES,
         ],
-    },
-    RunnerNotes {
-        id: "adam-core",
-        file: "runners/adam-core/run_adam_core.py",
-        calls: &[
-            (
-                "propagation",
-                "ASSISTPropagator.propagate_orbits",
-                "prop.propagate_orbits(",
-            ),
-            (
-                "ephemeris",
-                "ASSISTPropagator.generate_ephemeris",
-                "prop.generate_ephemeris(",
-            ),
-            ("orbit determination", "run_od", "run_od"),
-        ],
-        caveats: &["Not on the cards: they show the Rust API of the same release."],
     },
 ];
 
@@ -235,16 +437,24 @@ pub(super) fn contract_caveats(c: &ToolContract) -> Vec<String> {
             .collect();
         if c.holds.is_empty() {
             out.push("Holds no non-gravitational term.".to_string());
+        } else if !c.external && lacks.contains(&NgTerm::Amrat) {
+            // The engine takes an AMRAT (`with_srp`); the runner does not pass it on these rows.
+            let rest: Vec<NgTerm> = lacks
+                .iter()
+                .copied()
+                .filter(|t| *t != NgTerm::Amrat)
+                .collect();
+            if !rest.is_empty() {
+                out.push(format!("Holds no {} term.", term_words(&rest)));
+            }
+            out.push("AMRAT is not passed to it.".to_string());
         } else if !lacks.is_empty() {
             out.push(format!("Holds no {} term.", term_words(&lacks)));
         }
     }
     if let Some(s) = c.od_setup {
         if s.needed_help_to_start() {
-            out.push(
-                "Has no initial orbit determination: fits start from an offset of JPL's orbit."
-                    .to_string(),
-            );
+            out.push("Fits start from an offset of JPL's orbit.".to_string());
         }
         match s.model {
             OdModel::GravityOnly => out.push("Fits gravity only.".to_string()),
@@ -342,11 +552,22 @@ fn call_rows(n: &RunnerNotes) -> String {
         "runner",
         &format!(
             "<a href=\"{REPO}{f}\" target=\"_blank\" rel=\"noopener\"><code>{f}</code></a>",
-            f = n.file
+            f = n.files[0]
         ),
     );
-    for (axis, call, _) in n.calls {
-        h.push_str(&kv(axis, &format!("<code>{}</code>", attr_escape(call))));
+    for c in n.commands {
+        let flags: String = c
+            .flags
+            .iter()
+            .map(|(flag, _)| format!("<li><code>{}</code></li>", attr_escape(flag)))
+            .collect();
+        h.push_str(&kv(
+            c.axis,
+            &format!(
+                "<code>{}</code><ul class=\"flags\">{flags}</ul>",
+                attr_escape(c.call)
+            ),
+        ));
     }
     h
 }
@@ -364,15 +585,23 @@ fn reason_kind(why: &str) -> String {
 }
 
 /// The rows a tool named unsupported, one row per kind of reason: how many objects and rows, with
-/// every object's own reason on hover. Empty when it ran every row it was handed.
+/// every object's own reason on hover. A row is one test of one object, horizon and site: the merge
+/// repeats it on every uncertainty method, which is not more rows not run. Empty when the tool ran
+/// every row it was handed.
 fn not_run_table(results: &[ValidationResult], id: &str) -> String {
     // kind -> (reason -> objects, rows)
-    let mut kinds: BTreeMap<String, (BTreeMap<&str, BTreeSet<&str>>, usize)> = BTreeMap::new();
+    type Rows<'a> = BTreeSet<(&'a str, &'a str, i64, &'a str)>;
+    let mut kinds: BTreeMap<String, (BTreeMap<&str, BTreeSet<&str>>, Rows<'_>)> = BTreeMap::new();
     for r in results {
         if let Some(why) = r.unsupported_by(id) {
             let e = kinds.entry(reason_kind(why)).or_default();
             e.0.entry(why).or_default().insert(r.object.as_str());
-            e.1 += 1;
+            e.1.insert((
+                r.test_type.as_str(),
+                r.object.as_str(),
+                r.dt_days as i64,
+                r.observer.as_deref().unwrap_or(""),
+            ));
         }
     }
     if kinds.is_empty() {
@@ -380,7 +609,8 @@ fn not_run_table(results: &[ValidationResult], id: &str) -> String {
     }
     let body: String = kinds
         .iter()
-        .map(|(kind, (reasons, n))| {
+        .map(|(kind, (reasons, rows))| {
+            let n = rows.len();
             let objects: BTreeSet<&str> = reasons.values().flatten().copied().collect();
             let said: Vec<String> = reasons
                 .iter()
@@ -546,12 +776,7 @@ pub(super) fn sections_html(
         } else {
             recorded_settings(results, id)
         };
-        // The Python and Rust packages are one release with one force model.
-        let model = cards::gravity_model(if id == "adam-core" {
-            "adam-core-rust"
-        } else {
-            id
-        });
+        let model = cards::gravity_model(id);
         let gravity = if bodies.is_empty() {
             kv("gravity model", model)
         } else {
@@ -601,15 +826,29 @@ mod tests {
                 .iter()
                 .find(|n| n.id == id)
                 .unwrap_or_else(|| panic!("{id} has no notes"));
-            let src = std::fs::read_to_string(root.join(n.file))
-                .unwrap_or_else(|e| panic!("{}: {e}", n.file));
-            assert!(!n.calls.is_empty(), "{id} names no call");
-            for (axis, _, call) in n.calls {
+            let src: String = n
+                .files
+                .iter()
+                .map(|f| {
+                    std::fs::read_to_string(root.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"))
+                })
+                .collect();
+            assert!(!n.commands.is_empty(), "{id} names no command");
+            for c in n.commands {
                 assert!(
-                    src.contains(call),
-                    "{} does not call {call} ({axis})",
-                    n.file
+                    src.contains(c.at),
+                    "{id} does not call {} ({})",
+                    c.at,
+                    c.axis
                 );
+                for (flag, at) in c.flags {
+                    assert!(
+                        src.contains(at),
+                        "{id} {}: {flag} is not set by `{at}`",
+                        c.axis
+                    );
+                    assert!(flag.chars().count() <= 80, "{id}: {flag}");
+                }
             }
             let contract = if id == "empyrean" { "rust" } else { id };
             assert!(
@@ -626,6 +865,32 @@ mod tests {
         }
     }
 
+    /// The not-run count is of tests, not of merged rows: the merge repeats a tool's row on every
+    /// uncertainty method. Mutation: count the rows and this reads 6.
+    #[test]
+    fn a_row_not_run_is_counted_once_whatever_the_methods() {
+        let mut rows = Vec::new();
+        for method in [
+            "none_detection_on",
+            "first_order_detection_on",
+            "auto_detection_on",
+        ] {
+            for dt in [30.0, 60.0] {
+                let mut r = ValidationResult::empty();
+                r.channel = "core".into();
+                r.object = "67P".into();
+                r.test_type = "propagation".into();
+                r.dt_days = dt;
+                r.propagation_uncertainty = Some(method.into());
+                r.tool_unsupported =
+                    Some([("findorb".into(), "force model not supported: DT".into())].into());
+                rows.push(r);
+            }
+        }
+        let html = not_run_table(&rows, "findorb");
+        assert!(html.contains("<td>2</td></tr>"), "{html}");
+    }
+
     /// A caveat is one short sentence, and the contract's own caveats follow the contract.
     #[test]
     fn caveats_are_short_and_follow_the_contracts() {
@@ -639,14 +904,17 @@ mod tests {
         }
         let has = |id: &str, what: &str| caveats_of(id).iter().any(|c| c.contains(what));
         assert!(has("assist", "Holds no DT, AMRAT or RHO term."));
-        assert!(has("empyrean", "Holds no AMRAT or RHO term."));
-        assert!(has("jorbit", "Holds no non-gravitational term."));
-        assert!(has("grss", "fits start from an offset of JPL's orbit"));
-        assert!(has("orbfit", "fits start from an offset of JPL's orbit"));
-        assert!(!has("findorb", "fits start from an offset"));
+        assert!(has("empyrean", "Holds no RHO term."));
+        assert!(has("empyrean", "AMRAT is not passed to it."));
+        assert!(!has("empyrean", "Holds no AMRAT"));
+        assert!(has("jorbit", "Holds no DT, g(r), AMRAT or RHO term."));
+        assert!(has("findorb", "Holds no DT, g(r), AMRAT or RHO term."));
+        assert!(has("grss", "Fits start from an offset of JPL's orbit."));
+        assert!(has("orbfit", "Fits start from an offset of JPL's orbit."));
+        assert!(!has("findorb", "Fits start from an offset"));
         assert!(has("findorb", "Fits gravity only."));
         // A tool that only fits is not told what it cannot hold in a propagation.
-        assert!(!has("orbfit", "Holds no") && !has("findorb", "Holds no"));
+        assert!(!has("orbfit", "Holds no"));
     }
 
     /// The printed head of a recorded text: whole when short, else cut at its first parenthesis,

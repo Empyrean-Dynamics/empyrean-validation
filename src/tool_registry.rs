@@ -285,11 +285,9 @@ pub static TOOLS: &[ToolSpec] = &[
         od_nobs: fldu!(grss_n_obs_used),
         chi2_rule: Chi2Rule::Always,
     },
-    // adam-core. The report shows one adam-core, the Rust API (slug
-    // `adam-core-rust`, the id its merge fields and CI job use); the Python
-    // package's runner, rows and fields stay in the data and are not shown. No
-    // emp-vs-adam-core position difference is stored, so propagation pairs it
-    // with JPL only.
+    // adam-core, through its public Rust API (slug `adam-core-rust`, the id its merge
+    // fields and CI job use). No emp-vs-adam-core position difference is stored, so
+    // propagation pairs it with JPL only.
     ToolSpec {
         slug: "adam-core-rust",
         label: "adam-core",

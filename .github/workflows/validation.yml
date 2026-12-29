@@ -64,8 +64,8 @@ name: Validation Suite
 #              The rust channel is the reference and is produced by the
 #              `reference` matrix above.
 #   • external — one matrix leg per independent reference implementation
-#              (ASSIST, find_orb, OpenOrb, kete, jorbit, layup, adam-core, adam-core-rust, OrbFit),
-#              or one per object leg for jorbit, OrbFit, kete, adam-core and
+#              (ASSIST, find_orb, OpenOrb, kete, jorbit, layup, adam-core-rust, OrbFit),
+#              or one per object leg for jorbit, OrbFit, kete and
 #              adam-core-rust, each with its own timeout.
 #              Each replays the *prebuilt* plan; needs no secrets and no
 #              private checkout. fail-fast:false so one dead comparator
@@ -256,8 +256,8 @@ env:
   # cheap row fans out. Empty = the table's marks only.
   HEAVY_MIN_S: ${{ inputs.heavy_min_s || '' }}
   # The external tools that run (scripts/schedule.py pack-external cuts jorbit,
-  # OrbFit, kete, adam-core and adam-core-rust into object legs).
-  EXTERNAL_TOOLS: ${{ inputs.external_tools || 'assist,findorb,oorb,kete,jorbit,layup,adam-core,adam-core-rust,orbfit,grss' }}
+  # OrbFit, kete and adam-core-rust into object legs).
+  EXTERNAL_TOOLS: ${{ inputs.external_tools || 'assist,findorb,oorb,kete,jorbit,layup,adam-core-rust,orbfit,grss' }}
   EXTERNAL_LEG_TARGET_MIN: ${{ inputs.external_leg_minutes || '' }}
   # The external tools whose setup or import still reaches JPL, NAIF or the MPC,
   # and so seal after setup instead of before it. No validation job may reach
@@ -909,7 +909,7 @@ jobs:
           echo "Fanning out $count channel legs."
 
       # The external legs: one per tool, or object legs for the tools the
-      # external cost table prices per object (jorbit, OrbFit, kete, adam-core,
+      # external cost table prices per object (jorbit, OrbFit, kete,
       # adam-core-rust), each with a timeout sized to its predicted wall
       # (fixtures/external-costs.json).
       - name: Schedule the external legs
@@ -1412,7 +1412,7 @@ jobs:
     runs-on: ubuntu-latest
     # Each leg's own limit, from the external schedule: 3x its predicted wall
     # (fixtures/external-costs.json: measured job walls, OrbFit's per-object fit
-    # times, and the per-object walls kete, jorbit and both adam-core channels
+    # times, and the per-object walls kete, jorbit and adam-core
     # measured on hosted runs), never under 30 minutes and never over GitHub's
     # 360-minute job limit.
     timeout-minutes: ${{ matrix.timeout }}
@@ -1423,7 +1423,7 @@ jobs:
     # prep. The third-party tool set every leg reads is synced by prep and only RESTORED here.
     strategy:
       fail-fast: false
-      # Jorbit, OrbFit, kete, adam-core and adam-core-rust in object legs of
+      # Jorbit, OrbFit, kete and adam-core-rust in object legs of
       # about 25 minutes (a 30-minute capped adam-core fit is a leg of its own)
       # and the other tools one leg each, OpenOrb's the longest at about 133
       # minutes (scripts/schedule.py pack-external): eight at a time, without
@@ -1462,7 +1462,7 @@ jobs:
           dataset: ${{ env.EMPYREAN_DATASET }}
 
       # Every external tool reads its data from the third-party tool set, its
-      # own folder (`layup/`, `adam-core/`, `adam-core-rust/`, `assist/`,
+      # own folder (`layup/`, `adam-core-rust/`, `assist/`,
       # `findorb/`, `jorbit/`, `orbfit/`, `oorb/`, `kete/`, `grss/`) listing
       # every file it opens,
       # shared kernels included, not the engine kernel set and never JPL, NAIF
@@ -1472,7 +1472,7 @@ jobs:
       # set and saves it to the cache below; this leg only restores it and
       # refuses a miss by name, with no token, no auth step and no gcloud.
       - name: Restore the third-party tool set
-        if: contains(fromJSON('["layup","adam-core","adam-core-rust","assist","findorb","jorbit","orbfit","oorb","kete","grss"]'), matrix.tool) && env.ACT != 'true'
+        if: contains(fromJSON('["layup","adam-core-rust","assist","findorb","jorbit","orbfit","oorb","kete","grss"]'), matrix.tool) && env.ACT != 'true'
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -1485,13 +1485,12 @@ jobs:
       # ACT_THIRD_PARTY_DIR), beside the engine set's /host-data. Only the
       # folders this tool reads are copied.
       - name: Copy the third-party tool set from the host mount (act)
-        if: contains(fromJSON('["layup","adam-core","adam-core-rust","assist","findorb","jorbit","orbfit","oorb","kete","grss"]'), matrix.tool) && env.ACT == 'true'
+        if: contains(fromJSON('["layup","adam-core-rust","assist","findorb","jorbit","orbfit","oorb","kete","grss"]'), matrix.tool) && env.ACT == 'true'
         run: |
           src="${ACT_THIRD_PARTY_DIR:-/host-third-party}"
           # The sentinel files each folder must hold, and the folders each tool reads.
           case "${{ matrix.tool }}" in
             layup)        dirs="layup";          need="layup/de440.bsp layup/debias_hires2018.tgz" ;;
-            adam-core)    dirs="adam-core";      need="adam-core/de440.bsp adam-core/sb441-n16.bsp" ;;
             adam-core-rust) dirs="adam-core-rust"; need="adam-core-rust/de440.bsp adam-core-rust/sb441-n16.bsp adam-core-rust/bias.dat adam-core-rust/obscodes_extended.json adam-core-rust/latest_leapseconds.tls adam-core-rust/earth_200101_990827_predict.bpc adam-core-rust/earth_620120_240827.bpc adam-core-rust/earth_latest_high_prec.bpc adam-core-rust/earth_assoc_itrf93.tf" ;;
             assist)       dirs="assist";         need="assist/linux_p1550p2650.440 assist/sb441-n16.bsp" ;;
             jorbit)       dirs="jorbit";         need="jorbit/de440.bsp jorbit/sb441-n16.bsp" ;;

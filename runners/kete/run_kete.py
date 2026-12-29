@@ -30,8 +30,9 @@ Kete-specific fields:
     kete_od_fit_pos_au       — kete's fitted position at its fit epoch (au, in the
                                frame and about the origin named below; OD rows)
     kete_od_fit_vel_au_d     — its velocity there (au/day)
-    kete_od_fit_cov          — NOT WRITTEN (see _fitted_state): the fit covariance, when
-                               kete's result carries one
+    kete_od_fit_cov          — the fit's 6x6 Cartesian covariance, kete's own
+                               `uncertain_state.cartesian_cov_matrix` (au and au/day, in the
+                               frame and about the origin the three above name), at the fit epoch
     kete_od_fit_frame        — `icrf` or `ecliptic_j2000`: the frame of the three above
     kete_od_fit_origin       — `ssb` or `sun`: their origin
     kete_od_fit_epoch_mjd_tdb — epoch kete fitted at, before propagation to
@@ -42,9 +43,6 @@ Kete-specific fields:
     kete_od_nongrav_g        — the g(r) constants [alpha, r0, m, n, k] of that model
     kete_od_nongrav_dt_modelled — false: DT is not modelled (delay 0.0), never estimated
     kete_od_error            — why an OD row has no fit (OD failure rows)
-    kete_unsupported         — why kete does not run this row at all: the object
-                               is one of the sixteen masses kete integrates
-                               (named unsupported, never run)
 
 kete exposes no iteration count or chi-squared for a fit, so OD rows carry
 neither.
@@ -70,22 +68,25 @@ before kete is imported; a missing file is a hard stop that names it. The
 folder's `bias.dat` is the EFCC18 table OD debiases with. kete embeds its
 observatory codes in the binary.
 
-Force model: the sixteen SB441-N16 asteroid masses, as the engine and every
-other reference integrate. kete's include_asteroids set carries five of them
-(Ceres, Pallas, Vesta, Hygiea, Interamnia) on the folder's Horizons SPKs; the
+Force model: JPL's. The sixteen SB441-N16 asteroid masses, as the engine and every
+other reference integrate, and Pluto. kete's include_asteroids set carries five of the
+sixteen (Ceres, Pallas, Vesta, Hygiea, Interamnia) on the folder's Horizons SPKs; the
 runner registers the other eleven with register_custom_mass under the NAIF ids
 the folder's sb441-n16.bsp carries (2000000+n), each with kete's own mass and
 radius from its built-in table, and checks that kete then integrates exactly
-sixteen. Every propagation runs with suppress_errors=False, so a body without a
-state is an error rather than a NaN. An object that is itself one of the
-sixteen (the plan names it in `excluded_perturbers_naif`) would perturb itself
-and kete cannot leave a body out, so each of its rows is a named unsupported
-row carrying the reason in `kete_unsupported`, never run.
+sixteen. kete's default masses stop at the Sun, eight planets, the Moon and the five
+asteroids; Pluto is registered with `register_mass(9)`. Every propagation runs with
+suppress_errors=False, so a body without a state is an error rather than a NaN. An object
+that is itself one of the sixteen (the plan names it in `excluded_perturbers_naif`) is left
+out of its own forces the way kete allows: its own entry in kete's mass table is
+replaced by a zero mass for that object's rows (propagation, ephemeris and fit) and put back
+after, because the table is process-wide.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import statistics
@@ -135,10 +136,11 @@ KETE_MASS_IDS = frozenset(
 )
 # The plan names a self-perturber by 2000000+n in excluded_perturbers_naif.
 SELF_PERTURBER_NAIF = frozenset(2_000_000 + n for n in SB441_N16)
-SELF_PERTURBER_UNSUPPORTED = (
-    "self-perturber: kete integrates the sixteen SB441-N16 masses and has no "
-    "per-body exclusion, so the object would perturb itself"
-)
+# kete's own NAIF id for each of the sixteen, by the plan's 2000000+n id: the id its mass is
+# registered under (20000000+n for kete's own five, 2000000+n for the eleven the runner adds).
+KETE_ID_OF_PLAN_ID = {2_000_000 + n: (20_000_000 if n in KETE_OWN_FIVE else 2_000_000) + n for n in SB441_N16}
+# Pluto, which kete's default masses leave out and JPL's model carries (NAIF 9, the barycentre).
+PLUTO_NAIF = 9
 KETE_PCK_GLOB = "*combined.bpc"
 
 
@@ -189,10 +191,11 @@ def _load_kete(data_dir: Path) -> None:
     _HAVE_KETE = True
     print(f"kete: {len(names)} kernels from {data_dir} via {KETE_CACHE_DIR}", file=sys.stderr)
     ids = register_sb441_n16(kete)
+    register_pluto(kete)
     KETE_SETTINGS["asteroid_masses"] = (
         f"{len(ids)} (SB441-N16): NAIF {', '.join(str(i) for i in ids)}"
     )
-    print(f"kete: {len(ids)} asteroid masses registered (SB441-N16)", file=sys.stderr)
+    print(f"kete: {len(ids)} asteroid masses registered (SB441-N16), Pluto registered", file=sys.stderr)
 
 
 def register_sb441_n16(kete_mod) -> list[int]:
@@ -215,6 +218,50 @@ def register_sb441_n16(kete_mod) -> list[int]:
     return ids
 
 
+def register_pluto(kete_mod) -> None:
+    """Register Pluto's mass (NAIF 9) with kete's own value, and check that kete holds it.
+
+    kete's default masses are the Sun, eight planets, the Moon and five asteroids; JPL's model
+    also has Pluto. Raises, naming the gap, when kete does not then hold it."""
+    kete_mod.propagation.register_mass(PLUTO_NAIF)
+    held = {naif: mass for _name, naif, mass, _r in kete_mod._core.registered_masses()}
+    if not held.get(PLUTO_NAIF, 0.0) > 0.0:
+        raise KeteDataError(f"kete holds no mass for NAIF {PLUTO_NAIF} (Pluto) after registering it")
+
+
+def left_out_ids(row: dict) -> list[int]:
+    """kete's NAIF ids of the masses to leave out for this plan row: the object's own, when
+    it is one of the sixteen (the plan names it in `excluded_perturbers_naif`). A plan id kete
+    does not integrate is not kete's to leave out and is ignored: it is not in its model."""
+    return [
+        KETE_ID_OF_PLAN_ID[i]
+        for i in (row.get("excluded_perturbers_naif") or ())
+        if i in KETE_ID_OF_PLAN_ID
+    ]
+
+
+@contextlib.contextmanager
+def masses_left_out(naif_ids: list[int]):
+    """Set the masses of ``naif_ids`` to zero in kete's table for the block and put them back
+    after, also when the block raises. kete's table is process-wide, so nothing else may run
+    inside. Registering a NAIF id replaces its entry (kete_core `forces/gravity.rs` `register`);
+    a zero mass is no pull. An id kete does not hold is refused by name."""
+    if not naif_ids:
+        yield
+        return
+    held = {naif: (mass, radius) for _name, naif, mass, radius in kete._core.registered_masses()}
+    missing = [i for i in naif_ids if i not in held]
+    if missing:
+        raise KeteDataError(f"kete holds no mass for NAIF {missing}: nothing to leave out")
+    try:
+        for i in naif_ids:
+            kete.propagation.register_custom_mass(i, 0.0, 0.0)
+        yield
+    finally:
+        for i in naif_ids:
+            kete.propagation.register_custom_mass(i, *held[i])
+
+
 def kete_skips_row(r: dict) -> bool:
     """Whether kete leaves a plan row to another comparator.
 
@@ -231,14 +278,6 @@ def kete_skips_row(r: dict) -> bool:
     if u is not None and not (u == "none" or u.startswith("none_")):
         return True
     return r.get("test_type") == "orbit_determination" and u is not None
-
-
-def kete_unsupported_reason(row: dict) -> str | None:
-    """Why kete does not run this row, or None: an object the plan names as one
-    of the sixteen perturbers would perturb itself in kete."""
-    if SELF_PERTURBER_NAIF & set(row.get("excluded_perturbers_naif") or ()):
-        return SELF_PERTURBER_UNSUPPORTED
-    return None
 
 
 # The one kete release this runner's semantics were validated on (JPL-held non-grav terms, the
@@ -313,18 +352,21 @@ def _kete_state(epoch_mjd_tdb: float, pos_au, vel_au_d):
 # kete's configuration, stamped on every row (merge-external carries it to the
 # report's Configurations appendix).
 KETE_SETTINGS = {
-    "force_model": "planets from kete's DE440s plus the sixteen SB441-N16 asteroid "
-    "masses, every row: kete's include_asteroids five (Ceres, Pallas, Vesta, Hygiea, "
-    "Interamnia) on the folder's Horizons SPKs, the other eleven registered from kete's "
-    "own mass table with their states from sb441-n16.bsp; suppress_errors=False",
+    "force_model": "planets from kete's DE440s, Pluto (register_mass(9)) and the sixteen "
+    "SB441-N16 asteroid masses, every row: kete's include_asteroids five (Ceres, Pallas, "
+    "Vesta, Hygiea, Interamnia) on the folder's Horizons SPKs, the other eleven registered "
+    "from kete's own mass table with their states from sb441-n16.bsp; "
+    "suppress_errors=False",
     "self_perturbers": "an object that is one of the sixteen (Iris, Vesta, Pallas, "
-    "Hygiea) is a named unsupported row: kete has no per-body exclusion",
+    "Hygiea) has its own entry in kete's mass table set to a zero mass "
+    "(register_custom_mass) for its rows, and put back after",
     "non_grav": "the plan's Marsden A1/A2/A3, g(r) and delay through "
     "NonGravModel.new_comet",
     "ephemeris": "light time iterated against the observer from kete's MPC code table",
     "od": "kete initial_orbit_determination then fit_orbit, the propagation force "
     "model, EFCC18 debiasing (bias.dat) in kete's ADES ingestion",
-    "uncertainty": "state only (covariance rows are not replayed)",
+    "uncertainty": "the fit's covariance is kete's cartesian_cov_matrix; covariance rows of "
+    "the plan are not replayed",
 }
 
 
@@ -625,8 +667,8 @@ def _fitted_state(result) -> dict:
     """kete's fitted state at its own fit epoch exactly as kete holds it: position
     (`kete_od_fit_pos_au`), velocity (`kete_od_fit_vel_au_d`), au and au/day, with the frame
     and origin it is in (`kete_od_fit_frame`, `kete_od_fit_origin`), and the fit's covariance
-    nothing is written for a quantity kete did not provide (no covariance: see below). Nothing is
-    rotated or re-centred here; the harness converts the state."""
+    (`kete_od_fit_cov`, kete's `cartesian_cov_matrix`). Nothing is written for a quantity kete
+    did not provide. Nothing is rotated or re-centred here; the harness converts the state."""
     out: dict = {}
     try:
         st = result.state
@@ -639,10 +681,31 @@ def _fitted_state(result) -> dict:
             out["kete_od_fit_origin"] = label["origin"]
     except Exception:  # noqa: BLE001  (a state kete cannot express is not written)
         return out
-    # No covariance is written. kete 3.3.0 carries it on `uncertain_state.cov_matrix`, in
-    # equinoctial elements (p, f, g, h, k, L), which this runner does not convert; the card says
-    # "kete wrote no covariance". (The `result.covariance` this runner once read does not exist.)
+    cov = _fit_covariance(result)
+    if cov is not None and out.get("kete_od_fit_frame") == KETE_COV_FRAME:
+        out["kete_od_fit_cov"] = cov
     return out
+
+
+# The frame kete documents its Cartesian covariance in (`uncertain_state.cartesian_cov_matrix`:
+# Sun-centred and ecliptic, "the frame `state` reports", au and au/day). The harness reads the
+# covariance in the frame of the fitted state it is written beside, so it is written only when
+# the state is labelled that way; a state in any other frame carries no covariance.
+KETE_COV_FRAME = "ecliptic_j2000"
+
+
+def _fit_covariance(result) -> list[list[float]] | None:
+    """kete's own 6x6 Cartesian covariance of the fit (`uncertain_state.cartesian_cov_matrix`,
+    the position and velocity block; rows beyond 6 are fitted force terms), or None when kete
+    gives none or it is not finite. Nothing is converted here."""
+    try:
+        full = result.uncertain_state.cartesian_cov_matrix
+        block = [[float(full[i][j]) for j in range(6)] for i in range(6)]
+    except Exception:  # noqa: BLE001  (a covariance kete cannot give is not written)
+        return None
+    if not all(math.isfinite(v) for row in block for v in row):
+        return None
+    return block
 
 
 def _executive_summary(rows: list[dict]) -> str:
@@ -762,23 +825,19 @@ def main() -> int:
         new["kete_version"] = source_version
         new["kete_settings"] = KETE_SETTINGS
         tt = r.get("test_type")
-        unsupported = kete_unsupported_reason(r)
-        if unsupported is not None and tt in ("propagation", "ephemeris", "orbit_determination"):
-            # A named unsupported row: emitted with its reason, never run.
-            new["kete_unsupported"] = unsupported
-            out_rows.append(new)
-            continue
-        if tt == "propagation":
-            update = _propagate_with_kete(r)
-        elif tt == "ephemeris":
-            update = _ephemeris_with_kete(r)
-        elif tt == "orbit_determination":
-            key = (r["object"], r["t_mjd_tdb"])
-            if key not in od_fits:
-                od_fits[key] = _od_with_kete(r, args.fixtures_dir, debias)
-            update = od_fits[key]
-        else:
-            update = None
+        # An object that is one of the sixteen has its own mass set to zero for its rows only.
+        with masses_left_out(left_out_ids(r)):
+            if tt == "propagation":
+                update = _propagate_with_kete(r)
+            elif tt == "ephemeris":
+                update = _ephemeris_with_kete(r)
+            elif tt == "orbit_determination":
+                key = (r["object"], r["t_mjd_tdb"])
+                if key not in od_fits:
+                    od_fits[key] = _od_with_kete(r, args.fixtures_dir, debias)
+                update = od_fits[key]
+            else:
+                update = None
         if update is None:
             n_skipped += 1
         else:

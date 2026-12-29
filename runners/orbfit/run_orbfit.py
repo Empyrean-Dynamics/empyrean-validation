@@ -15,9 +15,11 @@ OrbFit's production workflow (the one the MPC uses to maintain its NEO
 catalog) never does blind IOD on a long arc: it always refines a *prior*
 orbit against the astrometry. `neofit2.x` is that refit step. We drive it
 exactly as the MPC does, but seed the prior orbit from an IOD-sized random
-offset of JPL's orbit instead of from a previous MPC solution: OrbFit cannot
-start from observations alone, and the engine returns no initial orbit to give
-it. The start is the harness's `od_start` (the same one GRSS is given; its size
+offset of JPL's orbit instead of from a previous MPC solution. The image does
+have a starting program of its own, `neocp_prelim.x`, made for newly found
+objects: capped at 600 s an object it led to a fit for 20 of the suite's 46
+objects (21 with `comets_od.x` behind it), against 36 from the offset, with the
+same fit where both work (measured 2026-12-25). The start is the harness's `od_start` (the same one GRSS is given; its size
 kete's measured IOD distance from JPL, its direction a seeded draw on JPL's
 covariance; `src/od_start.rs`), never JPL's orbit and never a default:
 
@@ -127,6 +129,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import math
 import re
 import shutil
@@ -362,10 +365,13 @@ def run_neofit_container(
         (scratch / "war").mkdir()
 
         nop_src = "neofit.nop.ngr" if is_ngr else "neofit.nop.std"
+        name = f"orbfit-empyrean-{os.getpid()}-{scratch.name}"
         cmd = [
             "docker",
             "run",
             "--rm",
+            "--name",
+            name,
             "--platform",
             platform,
             # OrbFit reads only the image and the mounted scratch; a run
@@ -394,6 +400,8 @@ def run_neofit_container(
                 timeout=timeout_s,
             )
         except subprocess.TimeoutExpired:
+            # Stop the container by name: the docker client's death leaves it running.
+            subprocess.run(["docker", "kill", name], capture_output=True, text=True, check=False)
             return None, f"neofit2.x timed out after {timeout_s:.0f}s"
         if timing is not None:
             timing["neofit_ms"] = neofit_ms_from_stderr(result.stderr)
@@ -614,8 +622,13 @@ ORBFIT_SETTINGS = {
     "of JPL's non-gravitational terms",
     "rejection": "OrbFit's own CMC2003 outlier rejection",
     "seed": "an IOD-sized random offset of JPL's orbit (never JPL's orbit), made heliocentric "
-    "(epoch in TT) by empyrean before the run; OrbFit refits a prior and cannot start from "
-    "observations alone, so it needed help to start",
+    "(epoch in TT) by empyrean before the run; neofit2.x refits a prior orbit. The image's own starting "
+    "program, neocp_prelim.x, led to a fit for 20 of the suite's 46 objects in 600 s each, against 36 "
+    "from the offset, so it needed help to start",
+    "planetary_ephemeris": "DE431 (the image's lib/jpleph, jpleph.431)",
+    "timer": "neofit2.x alone, read inside the container; no container start",
+    "not_run": "propagate_orbits.x, fitobs.x and ephem.x exist in the image and are not run: the suite runs "
+    "OrbFit's orbit fit only",
     "perturbers": "the planets and the image's AST17 massive asteroids; a body the plan "
     "excludes is left out by neofit2.x's own self-perturbation check",
     "self_perturbers": "",  # the plan's excluded AST17 bodies, left out; set in main()
@@ -717,7 +730,7 @@ def process_od_row(
     if inp is None or {k: inp.get(k) for k in want} != want:
         return fail("the plan row carries no heliocentric seed prepared for OrbFit "
                     f"(tool_inputs['orbfit']: {inp})")
-    # OrbFit cannot start from observations alone (`neofit2.x` refits a prior): its start is the
+    # `neofit2.x` refits a prior orbit: its start is the
     # IOD-sized random offset of JPL's orbit the harness drew, the same one GRSS is given, in this
     # basis; never JPL's orbit and never a default. An object with no start is refused by name.
     try:

@@ -117,10 +117,10 @@ pub enum NonGravModel {
     /// In a propagation or an ephemeris: JPL's A1, A2, A3 handed to the tool, without the delay
     /// DT (the tool has no such term).
     JplHeldNoDt,
+    /// JPL's A1, A2 and A3 under the inverse-square law alone (find_orb's `-v` state).
+    JplHeldInverseSquare,
     /// The tool's own ladder: it adopts and fits terms from the data.
     OwnLadder,
-    /// A2 fitted, as OrbFit does.
-    FittedA2,
 }
 
 /// One JPL non-gravitational term of an object's SBDB solution, as a tool can hold it.
@@ -174,6 +174,8 @@ pub const NG_TERMS_MARSDEN: &[NgTerm] =
     &[NgTerm::A1, NgTerm::A2, NgTerm::A3, NgTerm::Dt, NgTerm::Gr];
 /// A1, A2, A3 and the g(r) parameters, with no delay term.
 pub const NG_TERMS_NO_DT: &[NgTerm] = &[NgTerm::A1, NgTerm::A2, NgTerm::A3, NgTerm::Gr];
+/// A1, A2 and A3 under the inverse-square law only: no other g(r) and no delay (find_orb's `-v`).
+pub const NG_TERMS_INVERSE_SQUARE: &[NgTerm] = &[NgTerm::A1, NgTerm::A2, NgTerm::A3];
 /// A gravity-only tool.
 pub const NG_TERMS_NONE: &[NgTerm] = &[];
 
@@ -325,7 +327,8 @@ pub enum OdStart {
     /// declare it (a test pins that none does); it exists so that a setup that hands JPL's orbit
     /// is a named, refused value, not an unrepresentable one.
     JplState,
-    /// A tool that cannot start a fit from observations alone, started from a random offset of
+    /// A tool with no initial orbit determination (GRSS), or whose own starting program reaches far
+    /// fewer objects than a given orbit does (OrbFit), started from a random offset of
     /// JPL's orbit sized like a real initial orbit determination (kete's measured IOD distance
     /// from JPL's orbit, `fixtures/od-start-scale.json`), in a direction drawn from JPL's
     /// covariance in its own element space ([`crate::od_start`]). The engine returns no IOD state
@@ -381,7 +384,7 @@ impl OdSetup {
         self.start == OdStart::JplState
     }
 
-    /// Whether the tool needed help to start: it cannot start from observations alone, so its fit
+    /// Whether the tool needed help to start: it was given an orbit to start from, so its fit
     /// is drawn apart from the tools that can (a different tone and hatching on the cards).
     pub fn needed_help_to_start(&self) -> bool {
         self.start == OdStart::IodSizedOffset
@@ -433,6 +436,10 @@ pub struct ToolContract {
     /// Whether it can start from a given state. A tool that cannot (find_orb propagates the
     /// orbit it fits) is not compared on propagation, and the report says why.
     pub starts_from_state: bool,
+    /// Whether an ephemeris row hands the tool the observer's position (ICRF about the SSB, au)
+    /// from the engine, in [`crate::convert::ToolInput::observer_ssb_au`], because the tool takes
+    /// an observer position and computes none itself.
+    pub takes_observer_position: bool,
 }
 
 /// The epoch tolerance for a tool's propagated state, microseconds: the larger of the contract's
@@ -498,6 +505,12 @@ pub trait Engine {
     fn mjd_utc_of_tdb(&self, mjd_tdb: f64) -> Result<f64, String>;
     /// A TDB MJD for a UTC MJD.
     fn mjd_tdb_of_utc(&self, mjd_utc: f64) -> Result<f64, String>;
+    /// An observer's position at a TDB MJD, ICRF about the SSB, au: an MPC site by its code
+    /// (`500` the geocentre). An engine that cannot say refuses by name.
+    fn observer_ssb_au(&self, code: &str, mjd_tdb: f64) -> Result<[f64; 3], String> {
+        let _ = (code, mjd_tdb);
+        Err("an observer position needs the engine".into())
+    }
 
     /// TDB - TT in seconds at a TDB epoch, from the engine's own UTC-TDB conversion and the exact
     /// TAI offsets: the engine's TDB - UTC is `N + 32.184 + (TDB - TT)` with `N` the integer
@@ -610,6 +623,7 @@ fn prepare_input_with(
         epoch_mjd: in_scale(c.epoch_mjd_tdb)?,
         target_mjd: in_scale(c.target_mjd_tdb)?,
         target_mjd_utc: utc,
+        observer_ssb_au: None,
         pos: [s[0] * k, s[1] * k, s[2] * k],
         vel: [s[3] * k, s[4] * k, s[5] * k],
     })
@@ -985,52 +999,60 @@ identity_adapter!(
         epoch: EXACT,
         nongrav: NonGravModel::JplHeld,
         holds: NG_TERMS_NO_DT,
-        holds_evidence: "runners/assist/run_assist.py:308-333 sets particle_params (A1, A2, A3) and extras.alpha, nk, nm, nn, r0 (ASSIST src/forces.c reads those and no delay); the runner has no DT argument",
+        holds_evidence: "runners/assist/run_assist.py (`propagate_assist`) sets particle_params (A1, A2, A3) and extras.alpha, nk, nm, nn, r0 (ASSIST src/forces.c reads those and no delay); the runner has no DT argument",
         od_setup: None,
         light_time_model: "not applicable: state propagation only",
         sky_model: None,
         sky_evidence: "not applicable: ASSIST integrates a state and reports no sky position",
         fit_covariance: false,
         starts_from_state: true,
+        takes_observer_position: false,
     }
 );
 
-// find_orb propagates the orbit it fits itself: it cannot start from a given state, so it takes
-// the observations and is not compared on propagation. Its fit is ecliptic about the Sun, TT.
-identity_adapter!(
+// find_orb takes a state on its command line (`fo -v`) and propagates it with no fit: heliocentric,
+// equatorial J2000 (`eq`). It labels its time TT and looks DE440 up with that number unconverted, so
+// its clock is TDB and it is handed TDB. Its fit is ecliptic about the Sun, TT.
+engine_adapter!(
     FindOrb,
     ToolContract {
         id: "findorb",
         external: true,
-        input: Basis::CATALOG,
+        input: Basis::new(ICRF, SUN, Scale::Tdb),
         sky_input: None,
-        state_out: None,
+        state_out: Some(Basis::new(ICRF, SUN, Scale::Tdb)),
         sky_out: sky(Angle::Deg, Some(Dist::Au), LightTime::NotReported),
         fit_out: fit(ECL, SUN, ECL, Scale::Tt),
-        epoch: EXACT,
-        nongrav: NonGravModel::None,
-        holds: NG_TERMS_NONE,
-        holds_evidence: "find_orb fits its own orbit and cannot start from JPL state (starts_from_state is false), so the force-model rule is not applied",
+        epoch: EpochReporting {
+            note: "evaluates at the instant it is handed; prints a vector's date to 0.9 s and a sky row's in UTC of its own clock, both checked by the runner, never an independent epoch",
+            ..REQUESTED_ONLY
+        },
+        nongrav: NonGravModel::JplHeldInverseSquare,
+        holds: NG_TERMS_INVERSE_SQUARE,
+        holds_evidence: "find_orb/elem_out.cpp:3024 extract_state_vect_from_text reads `A1=`, `A2=`, `A3=` on the `-v` state and sets the inverse-square law for them (force_model | 0x10); the option sets no other g(r) and no delay. Measured on Apophis after a year: 22 m from Horizons with the terms, 1258 m without",
         od_setup: Some(OdSetup {
             start: OdStart::OwnIod,
             model: OdModel::GravityOnly,
             evidence: "`fo` runs on the observation file alone (run_findorb.py:308): its own IOD; no environ.dat key and no fo.cpp option (fo.cpp:625-680) selects a non-gravitational model (it is chosen from a prior-orbit file or the interactive menu, findorb.cpp:3670), so it cannot be told which terms to estimate non-interactively: gravity-only"
         }),
-        light_time_model: "find_orb own; not reported in the result",
+        light_time_model: "distance over c, iterated four times (orb_func.cpp light_time_lag); not reported in the result",
         sky_model: Some(SkyModel {
             light_time: SkyLightTime::Newtonian,
-            deflection: SolarDeflection::Differential,
+            deflection: SolarDeflection::None,
             aberration: SkyAberration::None
         }),
-        sky_evidence: "find_orb/orb_func.cpp:755 use_light_bending = 1 and :786 light_bending() inside light_time_lag (:757-790); the observables ephemeris path (ephem0.cpp:2638-2643) turns bending off only when the environment sets DISABLE_LIGHT_BENDING, which runners/findorb/run_findorb.py does not set; no aberration term in ephem0.cpp",
+        sky_evidence: "find_orb/ephem0.cpp:2639 turns light bending off (use_light_bending = 0) when the environment sets DISABLE_LIGHT_BENDING, which runners/findorb/findorb_state.py does; light time iterated in light_time_lag (orb_func.cpp); no stellar aberration. Measured on Eros: 0.008 mas from Horizons with it off, 2.8 mas with it on",
         fit_covariance: true,
-        starts_from_state: false,
+        starts_from_state: true,
+        takes_observer_position: false,
     }
 );
 
 // OpenOrb's Python module (pyoorb, patched at build time, run in process) takes a heliocentric
-// ECLIPTIC orbit with epochs in TT, the basis the OrbFit input already uses, and returns a
-// heliocentric ecliptic state in TT. The epoch declared below is the one the CLI measured
+// ECLIPTIC orbit and returns a heliocentric ecliptic state. Its clock is TDB: it labels TT and TDB
+// with one and the same number (Time_class.f90:494-499) and reads DE440 with it unconverted
+// (planetary_data.f90:572-613, integrators.f90:2185), so the epochs it is handed and the epochs it
+// returns are TDB numbers whatever code the runner passes for the scale. The epoch declared below is the one the CLI measured
 // (printed to a fixed number of digits); the module hands back a double, so the declared
 // resolution is a conservative upper bound until the owner re-rules the epoch tolerance.
 engine_adapter!(
@@ -1038,9 +1060,9 @@ engine_adapter!(
     ToolContract {
         id: "oorb",
         external: true,
-        input: Basis::new(ECL, SUN, Scale::Tt),
+        input: Basis::new(ECL, SUN, Scale::Tdb),
         sky_input: None,
-        state_out: Some(Basis::new(ECL, SUN, Scale::Tt)),
+        state_out: Some(Basis::new(ECL, SUN, Scale::Tdb)),
         sky_out: sky(Angle::Deg, Some(Dist::Au), LightTime::NotReported),
         fit_out: None,
         epoch: EpochReporting {
@@ -1052,11 +1074,11 @@ engine_adapter!(
             // epoch (CONTRACT.md row 4 says what it does check).
             sky_independent: false,
             independent: true,
-            note: "prints its propagated epoch (MJD TT) to 8 decimals; its ephemeris epoch (MJD UTC, 10 decimals) is the --start-mjd-utc it was given, built into a time and printed back: a round trip of the UTC-TT conversion, not an independent epoch",
+            note: "prints its propagated epoch (MJD, a TDB number) to 8 decimals; its ephemeris epoch (MJD UTC, 10 decimals) is the --start-mjd-utc it was given, built into a time and printed back: a round trip, not an independent epoch. The planets it reads for an ephemeris sit at the UTC epoch converted to TT and used as a TDB number: true UTC puts them up to 1.657 ms early, at most about 50 m, 0.07 mas at 1 au (computed from the source, not measured)",
         },
         nongrav: NonGravModel::None,
         holds: NG_TERMS_NONE,
-        holds_evidence: "classes/Orbit_class.f90 has no non-gravitational term (grep yarkovsky|nongrav|marsden: 0 matches); runners/oorb/run_oorb.py NONGRAV_UNSUPPORTED",
+        holds_evidence: "classes/Orbit_class.f90 has no non-gravitational term (grep yarkovsky|nongrav|marsden: 0 matches); runners/oorb/run_oorb.py NONGRAV_UNSUPPORTED. The runner integrates the sixteen SB441-N16 bodies through a private asteroid_indices.txt",
         od_setup: None,
         light_time_model: "iterative solution of distance over c plus the Sun's Shapiro delay (Orbit_class.f90:5431-5441; default from commit 2334c5c, at most 3 mas from the single-step commit, measured)",
         sky_model: Some(SkyModel {
@@ -1067,12 +1089,13 @@ engine_adapter!(
         sky_evidence: "classes/Orbit_class.f90:4788-4812 applies the Sun's relativistic light deflection to the unit vector (Mignard, Karttunen p146); :5431-5441 adds the Shapiro log term 2 mu/c^3 ln(...) to the light time; no stellar aberration in getEphemeris (:4735-4815)",
         fit_covariance: false,
         starts_from_state: true,
+        takes_observer_position: false,
     }
 );
 
 // OrbFit's differential correction is seeded with a heliocentric ecliptic J2000 orbit (its own
-// ECLM J2000), epoch in TT; it writes its fit in the same frame and scale, with its own
-// non-gravitational A2.
+// ECLM J2000), epoch in TT; it writes its fit in the same frame and scale, under its own
+// force model that is gravity only on every row.
 engine_adapter!(
     OrbFit,
     ToolContract {
@@ -1084,19 +1107,20 @@ engine_adapter!(
         sky_out: None,
         fit_out: fit(ECL, SUN, ECL, Scale::Tt),
         epoch: EXACT,
-        nongrav: NonGravModel::FittedA2,
+        nongrav: NonGravModel::None,
         holds: NG_TERMS_NONE,
-        holds_evidence: "orbit fit only: its default fit estimates no non-grav term (OD), no propagation or ephemeris rows",
+        holds_evidence: "the suite runs its orbit fit only, whose default estimates no non-grav term; the image can propagate and predict (propagate_orbits.x, fitobs.x, ephem.x), which the suite does not run",
         od_setup: Some(OdSetup {
             start: OdStart::IodSizedOffset,
             model: OdModel::GravityOnlyByDefault,
-            evidence: "`neofit2.x` refits a prior and never does blind IOD (run_orbfit.py:10-40), so it cannot start from observations alone: the seed is the IOD-sized random offset of JPL's orbit the harness prepared (`od_start` in the tool-inputs sidecar, the same start as GRSS, `src/od_start.rs`), never JPL's orbit; no `.ngr` option file is given, so the fit is its default gravity-only one: it is told nothing of JPL's non-gravitational terms"
+            evidence: "`neofit2.x` refits a prior orbit, as the MPC runs it (src/neodys/neofit2.f90:16-17): the seed is the IOD-sized random offset of JPL's orbit the harness prepared (`od_start` in the tool-inputs sidecar, the same start as GRSS, `src/od_start.rs`), never JPL's orbit. The image's own starting program, `neocp_prelim.x`, is made for newly found objects: capped at 600 s an object it led to a fit for 20 of 46 objects, 21 with `comets_od.x` behind it, against 36 from the offset (measured 2026-12-25). No `.ngr` option file is given, so the fit is its default gravity-only one: it is told nothing of JPL's non-gravitational terms"
         }),
-        light_time_model: "not applicable: orbit fit only",
+        light_time_model: "not run: the suite runs its orbit fit only",
         sky_model: None,
-        sky_evidence: "not applicable: orbit fit only",
+        sky_evidence: "not run: the suite runs its orbit fit only",
         fit_covariance: true,
         starts_from_state: true,
+        takes_observer_position: false,
     }
 );
 
@@ -1115,17 +1139,18 @@ identity_adapter!(
         epoch: EXACT,
         nongrav: NonGravModel::OwnLadder,
         holds: NG_TERMS_NONE,
-        holds_evidence: "orbit fit only: it adopts its own terms (OD), no propagation or ephemeris rows",
+        holds_evidence: "the suite runs its orbit fit only, which adopts its own terms; layup can propagate (`propagate_row`) and predict (`predict`), which the suite does not run",
         od_setup: Some(OdSetup {
             start: OdStart::OwnIod,
             model: OdModel::Automatic,
             evidence: "layup.orbitfit runs its own IOD and `fit_nongrav=auto` (fit_one.py:89); no `initial_guess` is passed (`--guess` is optional in fit_one.py:42, and run_layup.py never sets it)"
         }),
-        light_time_model: "not applicable: orbit fit only",
+        light_time_model: "not run: the suite runs its orbit fit only",
         sky_model: None,
-        sky_evidence: "not applicable: orbit fit only",
+        sky_evidence: "not run: the suite runs its orbit fit only",
         fit_covariance: true,
         starts_from_state: true,
+        takes_observer_position: false,
     }
 );
 
@@ -1159,39 +1184,12 @@ identity_adapter!(
         sky_evidence: "grss 4.5.7 src/interpolate.cpp:307 get_glb_correction (src/observe.cpp:31-136, differential solar deflection, absolute on target and relative to stars); interpolate.cpp:377-381 adds get_delta_delay_relativistic (observe.cpp:516-557, Shapiro) to the light time; stellar aberration is commented out (interpolate.cpp:197-201)",
         fit_covariance: true,
         starts_from_state: true,
+        takes_observer_position: false,
     }
 );
 
-// adam-core (Python): its ephemeris takes an ecliptic barycentric orbit; it writes the frame it
+// adam-core (Rust API): its ephemeris takes an ecliptic barycentric orbit; it writes the frame it
 // was given back (the harness reads the label).
-engine_adapter!(
-    AdamCore,
-    ToolContract {
-        id: "adam-core",
-        external: true,
-        input: Basis::CATALOG,
-        sky_input: Some(Basis::new(ECL, SSB, Scale::Tdb)),
-        state_out: CATALOG_STATE_OUT,
-        sky_out: sky(Angle::Deg, Some(Dist::Au), LightTime::NotReported),
-        fit_out: fit(ICRF, SSB, ICRF, Scale::Tdb),
-        epoch: EXACT,
-        nongrav: NonGravModel::None,
-        holds: NG_TERMS_NO_DT,
-        holds_evidence: "runners/adam-core/adam_core_common.py:269-299 maps A1/A2/A3 and ALN/R0/NM/NN/NK; adam_core 0.8.0 NonGravitationalParameters has no DT, so a delay is named unsupported",
-        od_setup: Some(OdSetup {
-            start: OdStart::OwnIod,
-            model: OdModel::GravityOnly,
-            evidence: "CORE_OD_V1 carries a complete IOD stage (adam_core/orbit_determination/profiles.py:12,96-101); the pipeline has no non-gravitational fit parameter (non_gravitational_parameters is only carried from the seed, fitted_orbits.py:205)"
-        }),
-        light_time_model: "adam-core own: iterated distance over c, no stellar aberration (the option defaults to off)",
-        sky_model: Some(SkyModel::HORIZONS_ASTROMETRIC),
-        sky_evidence: "adam_core_rs_coords 0.8.0 src/ephemeris.rs:511 light time rho / c (iterated); src/propagation/ephemeris.rs:44 stellar_aberration false by default and not set by runners/adam-core; no deflection or Shapiro term in the crate (grep: none)",
-        fit_covariance: true,
-        starts_from_state: true,
-    }
-);
-
-// adam-core (Rust): the same engine conventions as the Python one.
 engine_adapter!(
     AdamCoreRust,
     ToolContract {
@@ -1216,6 +1214,7 @@ engine_adapter!(
         sky_evidence: "adam_core_rs_coords 0.8.0 src/ephemeris.rs:511 light time rho / c (iterated); EphemerisOptions::default() src/propagation/ephemeris.rs:34-50 stellar_aberration false, used by runners/adam-core-rust/src/main.rs:367-372; no deflection or Shapiro term (grep: none)",
         fit_covariance: true,
         starts_from_state: true,
+        takes_observer_position: false,
     }
 );
 
@@ -1248,7 +1247,7 @@ impl ToolAdapter for Kete {
         },
         nongrav: NonGravModel::JplHeld,
         holds: NG_TERMS_MARSDEN,
-        holds_evidence: "runners/kete/run_kete.py:331-351 passes A1, A2, A3, alpha, r_0, m, n, k and dt to NonGravModel.new_comet",
+        holds_evidence: "runners/kete/run_kete.py `_kete_prop_opts` passes A1, A2, A3, alpha, r_0, m, n, k and dt to NonGravModel.new_comet",
         od_setup: Some(OdSetup {
             start: OdStart::OwnIod,
             model: OdModel::GravityOnlyByDefault,
@@ -1256,9 +1255,10 @@ impl ToolAdapter for Kete {
         }),
         light_time_model: "runner-composed from kete calls: three two-body step-backs with kete's own c, Newtonian",
         sky_model: Some(SkyModel::HORIZONS_ASTROMETRIC),
-        sky_evidence: "runners/kete/run_kete.py:416-421 composes the light time by three two-body step-backs with kete's own c and subtracts positions; no deflection or aberration call",
-        fit_covariance: false,
+        sky_evidence: "runners/kete/run_kete.py `_ephemeris_with_kete` composes the light time by three two-body step-backs with kete's own c and subtracts positions; no deflection or aberration call",
+        fit_covariance: true,
         starts_from_state: true,
+        takes_observer_position: false,
     };
     fn convert_inputs(c: &CatalogState, _: &dyn Engine) -> Result<ToolInput, String> {
         identity_inputs(c, &Self::CONTRACT)
@@ -1268,7 +1268,10 @@ impl ToolAdapter for Kete {
     }
 }
 
-// jorbit: equatorial barycentric TDB au, sky in radians.
+// jorbit: equatorial barycentric TDB au, sky in radians. It holds A1, A2 and A3 through its own
+// `nongrav_acceleration` (inverse-square, measured from the barycentre, not the Sun) and nothing
+// else: an object whose solution needs another g(r) or a delay is excluded by name. Its observer
+// is a barycentric position the harness hands over, for every site, the geocentre included.
 identity_adapter!(
     Jorbit,
     ToolContract {
@@ -1280,15 +1283,16 @@ identity_adapter!(
         sky_out: sky(Angle::Rad, None, LightTime::NotReported),
         fit_out: None,
         epoch: REQUESTED_ONLY,
-        nongrav: NonGravModel::None,
-        holds: NG_TERMS_NONE,
-        holds_evidence: "runners/jorbit/run_jorbit.py:108 `none: jorbit models gravity only`; jorbit 1.7.3 has no non-gravitational term",
+        nongrav: NonGravModel::JplHeldInverseSquare,
+        holds: NG_TERMS_INVERSE_SQUARE,
+        holds_evidence: "jorbit 1.7.3 accelerations/nongrav.py `nongrav_acceleration`: A1 radial, A2 transverse, A3 normal from the state's acceleration_func_kwargs, with g = 1/r^2 where r and the radial direction are taken from the barycentre (jorbit positions are barycentric), not the Sun; no other g(r), no delay. The runner (run_jorbit.py `_acc_with_nongrav`) adds it to jorbit's default ephemeris acceleration through Particle(gravity=<Partial>). Measured against Horizons: Phaethon at +10 y 70.8 km gravity only, 2.0 km with it; Apophis at -10 y 158.6 km, 0.13 km",
         od_setup: None,
         light_time_model: "jorbit own (light travel time from dense output)",
         sky_model: Some(SkyModel::HORIZONS_ASTROMETRIC),
         sky_evidence: "jorbit 1.7.3 astrometry/sky_projection.py:96-165 on_sky: backward Taylor step by the light travel time, no deflection or aberration (grep of jorbit/astrometry: none)",
         fit_covariance: false,
         starts_from_state: true,
+        takes_observer_position: true,
     }
 );
 
@@ -1315,6 +1319,7 @@ macro_rules! channel {
                 sky_evidence: "the engine's ephemeris is light time only: no deflection, no aberration (owner's list, validation contract rule 4)",
                 fit_covariance: true,
                 starts_from_state: true,
+                takes_observer_position: false,
             }
         );
     };
@@ -1370,7 +1375,6 @@ register!(
     OrbFit,
     Layup,
     Grss,
-    AdamCore,
     AdamCoreRust,
     Kete,
     Jorbit,
@@ -1381,9 +1385,13 @@ register!(
     EmpyreanCore,
 );
 
-/// The adapter registered for a tool id (`adam_core_rust` and `adam-core-rust` are one id).
+/// The adapter registered for a tool id, or for the prefix its runner names its fields with
+/// (`adam_core_rust` is `adam-core-rust`; find_orb's fields start with `fo`).
 pub fn adapter(id: &str) -> Option<&'static Registered> {
-    let id = id.replace('_', "-");
+    let id = match id {
+        "fo" => "findorb".to_string(),
+        _ => id.replace('_', "-"),
+    };
     ADAPTERS.iter().find(|a| a.contract.id == id)
 }
 
@@ -1436,6 +1444,24 @@ mod with_engine {
             empyrean::Epoch::new(mjd_utc, empyrean::TimeScale::UTC)
                 .mjd_tdb()
                 .map_err(|e| format!("engine time conversion: {e}"))
+        }
+        fn observer_ssb_au(&self, code: &str, mjd_tdb: f64) -> Result<[f64; 3], String> {
+            let got = self
+                .0
+                .get_observers(
+                    &[code],
+                    &[empyrean::Epoch::from_mjd_tdb(mjd_tdb)],
+                    empyrean::Frame::ICRF,
+                    empyrean::Origin::SSB,
+                )
+                .map_err(|e| format!("engine observer {code} at MJD {mjd_tdb} TDB: {e}"))?;
+            match got.as_slice() {
+                [o] => Ok(o.position),
+                other => Err(format!(
+                    "engine observer {code} at MJD {mjd_tdb} TDB: expected one state, got {}",
+                    other.len()
+                )),
+            }
         }
     }
 }
@@ -1497,7 +1523,7 @@ mod tests {
                 "the runner directory `runners/{name}` has no adapter"
             );
         }
-        assert!(n >= 14, "the runner directories were read: {n}");
+        assert!(n >= 13, "the runner directories were read: {n}");
         for c in ["rust", "python", "c", "cli", "core"] {
             assert!(adapter(c).is_some(), "channel `{c}` has no adapter");
         }
@@ -1513,7 +1539,7 @@ mod tests {
                 a.contract.id
             );
         }
-        assert_eq!(ADAPTERS.len(), 15);
+        assert_eq!(ADAPTERS.len(), 14);
     }
 
     #[test]
@@ -1653,6 +1679,20 @@ mod tests {
         assert!(fit_state_label(&Assist::CONTRACT).is_err());
     }
 
+    /// Only jorbit is handed an observer position, and an engine that cannot give one refuses by
+    /// name. Mutation: set the flag on another tool, or return a guessed position, and this fails.
+    #[test]
+    fn only_jorbit_takes_an_observer_position_and_no_engine_refuses_it() {
+        let takers: Vec<&str> = ADAPTERS
+            .iter()
+            .filter(|a| a.contract.takes_observer_position)
+            .map(|a| a.contract.id)
+            .collect();
+        assert_eq!(takers, ["jorbit"]);
+        let err = NoEngine.observer_ssb_au("500", 60000.0).unwrap_err();
+        assert!(err.contains("needs the engine"), "{err}");
+    }
+
     /// The declared OpenOrb epoch resolution is the printed digits, measured, plus the digits the
     /// runner hands it: every epoch in the captured output has exactly `OORB_EPOCH_DECIMALS`
     /// decimals, and the declared resolution is one unit of the last of each, plus the three f64
@@ -1754,22 +1794,23 @@ mod tests {
     }
 
     #[test]
-    fn jorbit_declares_it_reports_no_independent_epoch_and_every_other_fitting_or_propagating_tool_does()
-     {
+    fn jorbit_and_find_orb_report_no_independent_epoch_and_every_other_tool_does() {
         let j = &Jorbit::CONTRACT.epoch;
         assert!(
             !j.independent
                 && j.note == "evaluates at the requested instant; reports no independent epoch"
         );
-        for a in ADAPTERS.iter().filter(|a| a.contract.id != "jorbit") {
-            assert!(a.contract.epoch.independent, "{}", a.contract.id);
+        for a in ADAPTERS {
+            let none = ["jorbit", "findorb"].contains(&a.contract.id);
+            assert_eq!(a.contract.epoch.independent, !none, "{}", a.contract.id);
         }
     }
 
     #[test]
-    fn kete_declares_it_writes_no_covariance() {
+    fn kete_declares_it_writes_its_own_fit_covariance() {
         let by_id = |id: &str| adapter(id).unwrap().contract.fit_covariance;
-        assert!(!by_id("kete"));
+        assert!(by_id("kete"));
+        assert!(!by_id("jorbit"));
         assert!(by_id("grss"));
     }
 
@@ -1832,14 +1873,10 @@ mod tests {
     }
 
     #[test]
-    fn find_orb_cannot_start_from_a_state_and_every_other_tool_can() {
+    fn every_tool_starts_from_a_state() {
+        // find_orb was declared unable to until 2026-12-25; `fo -v` does it.
         for a in ADAPTERS {
-            assert_eq!(
-                a.contract.starts_from_state,
-                a.contract.id != "findorb",
-                "{}",
-                a.contract.id
-            );
+            assert!(a.contract.starts_from_state, "{}", a.contract.id);
         }
     }
 
@@ -1847,7 +1884,8 @@ mod tests {
     fn the_converting_adapters_are_the_ones_whose_runners_used_to_convert() {
         let mut ids: Vec<&str> = prepared_tools().map(|a| a.contract.id).collect();
         ids.sort_unstable();
-        assert_eq!(ids, ["adam-core", "adam-core-rust", "oorb", "orbfit"]);
+        // find_orb's runner never converted: it takes the heliocentric state from the harness.
+        assert_eq!(ids, ["adam-core-rust", "findorb", "oorb", "orbfit"]);
     }
 
     #[cfg(feature = "kernel-tests")]
@@ -1955,10 +1993,10 @@ mod tests {
             "c",
             "cli",
             "core",
-            "adam-core",
             "adam-core-rust",
             "kete",
             "jorbit",
+            "findorb",
         ];
         for id in compared {
             let c = adapter(id).unwrap().contract;
@@ -1971,7 +2009,6 @@ mod tests {
         for (id, words) in [
             ("grss", vec!["includes solar light deflection", "Shapiro"]),
             ("oorb", vec!["includes solar light deflection", "Shapiro"]),
-            ("findorb", vec!["includes solar light deflection"]),
         ] {
             let why = sky_exclusion(adapter(id).unwrap().contract)
                 .unwrap_or_else(|| panic!("{id} is compared"));
@@ -2045,16 +2082,14 @@ mod tests {
             Some("force model not supported: DT")
         );
         assert_eq!(
-            reason("adam-core", &[Dt]).as_deref(),
-            Some("force model not supported: DT")
-        );
-        assert_eq!(
             reason("oorb", &[A2, Gr]).as_deref(),
             Some("force model not supported: A2, g(r)")
         );
+        // jorbit holds A1 to A3 under the inverse-square law, like find_orb, and nothing more.
+        assert_eq!(reason("jorbit", &[A1, A2, A3]), None);
         assert_eq!(
-            reason("jorbit", &[A1]).as_deref(),
-            Some("force model not supported: A1")
+            reason("jorbit", &[A1, Dt, Gr]).as_deref(),
+            Some("force model not supported: DT, g(r)")
         );
         assert_eq!(reason("oorb", &[]), None);
         for id in ["kete", "rust", "python", "c", "cli", "core"] {
@@ -2064,8 +2099,12 @@ mod tests {
                 "{id} holds every term"
             );
         }
-        // find_orb fits its own orbit: the force-model rule is not applied to it.
-        assert_eq!(reason("findorb", &[A1, Dt]), None);
+        // find_orb's `-v` state takes A1 to A3 under the inverse-square law and nothing else.
+        assert_eq!(reason("findorb", &[A1, A2, A3]), None);
+        assert_eq!(
+            reason("findorb", &[A1, A2, Dt, Gr]).as_deref(),
+            Some("force model not supported: DT, g(r)")
+        );
         // The leading words are the one string the harness, the runners and the report share.
         assert!(FORCE_MODEL_NOT_SUPPORTED.starts_with("force model"));
     }
@@ -2195,7 +2234,7 @@ mod tests {
             )
         );
         assert_eq!(
-            label("adam-core").1,
+            label("adam-core-rust").1,
             "gravity-only (cannot estimate non-grav)"
         );
         assert_eq!(
@@ -2205,8 +2244,7 @@ mod tests {
         for id in ["grss", "orbfit"] {
             assert_eq!(
                 label(id).0,
-                "cannot start from observations without an initial orbit; started from an \
-                 IOD-sized offset of JPL's orbit",
+                "started from an IOD-sized offset of JPL's orbit",
                 "{id}"
             );
             assert_eq!(

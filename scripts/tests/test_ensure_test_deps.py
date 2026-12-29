@@ -224,7 +224,6 @@ def test_test_runner_gives_each_named_skip_its_environment():
         "KETE_DATA_DIR",
         "JORBIT_DATA_DIR",
         "GRSS_DATA_DIR",
-        "ADAM_CORE_DATA_DIR",
         "OORB_DATA_DIR",
         "FIXTURES_PSV",
     ):

@@ -1,5 +1,6 @@
-"""run_oorb: the patched pyoorb in process, data from the oorb folder, BC430 perturbers on,
-and a BC430 body a named unsupported row.
+"""run_oorb: the patched pyoorb in process, data from the oorb folder, the sixteen SB441-N16
+perturbers on (a private indices file), an object among them left out in a process of its own,
+and OpenOrb's clock read as TDB.
 
     OORB_DATA_DIR=<third-party>/oorb <python with pytest> -m pytest runners/oorb/tests -q
 """
@@ -103,49 +104,97 @@ def test_a_conf_without_the_lines_is_refused(cli, tmp_path):
         cli.write_conf(shipped, tmp_path / "c")
 
 
-def test_staging_links_every_file_and_names_what_is_missing(runner, tmp_path):
+REGISTERED = "".join(f"{n}\n" for n in (1, 2, 4, 10, 704, 3, 15, 52, 16, 7, 65, 87, 88, 31, 511, 107, 433, 21, 5))
+
+
+def test_staging_links_every_file_but_the_indices_which_are_written_private(runner, tmp_path):
     src = tmp_path / "oorb"
     src.mkdir()
     for n in runner.OORB_DATA_FILES[:-1]:
-        (src / n).write_text("x")
+        (src / n).write_text(REGISTERED if n == "asteroid_indices.txt" else "x")
     assert runner.stage_data(src, tmp_path / "d") == ["asteroid_masses.txt"]
     (src / "asteroid_masses.txt").write_text("x")
     assert runner.stage_data(src, tmp_path / "d") == []
     for n in runner.OORB_DATA_FILES:
         link = tmp_path / "d" / n
-        assert link.is_symlink() and link.resolve() == (src / n).resolve()
+        if n == "asteroid_indices.txt":
+            # a file of its own: the registered one is never changed or linked
+            assert not link.is_symlink()
+            assert (src / n).read_text() == REGISTERED
+        else:
+            assert link.is_symlink() and link.resolve() == (src / n).resolve()
+
+
+def _active(text):
+    return [int(l) for l in text.splitlines() if not l.startswith("#")]
+
+
+def test_the_private_indices_keep_only_the_sixteen_active_in_the_files_own_order(runner):
+    out = runner.private_indices(REGISTERED)
+    lines = out.splitlines()
+    # every registered line stays, in its place (OpenOrb pairs line i with line i of the mass and
+    # ephemeris files); the three that are not JPL's (433, 21, 5) are switched off with `#`
+    assert [l.lstrip("#") for l in lines] == [l.strip() for l in REGISTERED.splitlines()]
+    assert sorted(_active(out)) == sorted(runner.SB441_N16)
+    assert {l for l in lines if l.startswith("#")} == {"#433", "#21", "#5"}
+
+
+def test_a_body_left_out_is_commented_out_of_the_private_indices(runner):
+    out = runner.private_indices(REGISTERED, (7,))
+    assert 7 not in _active(out) and "#7" in out.splitlines()
+    assert sorted(_active(out)) == sorted(set(runner.SB441_N16) - {7})
+    assert runner.private_indices(REGISTERED, (7,)).count("#") == 4  # 433, 21, 5 and 7
+
+
+def test_a_number_of_the_sixteen_missing_from_the_registered_file_is_refused_by_name(runner):
+    short = "".join(f"{n}\n" for n in (1, 2, 4, 10, 704, 3, 15, 52, 16, 7, 65, 87, 88, 31, 511))
+    with pytest.raises(runner.OorbDataError, match=r"\[107\]"):
+        runner.private_indices(short)
+
+
+def test_a_line_the_registered_file_switched_off_is_switched_on_when_it_is_one_of_the_sixteen_and_a_body_outside_them_cannot_be_left_out(runner):
+    text = REGISTERED.replace("107\n", "#107\n")  # present in the file but switched off there
+    out = runner.private_indices(text)  # 107 is in the file and is one of the sixteen: active again
+    assert 107 in _active(out)
+    with pytest.raises(runner.OorbDataError, match="not among the sixteen"):
+        runner.private_indices(REGISTERED, (433,))
+
+
+def test_the_private_file_is_what_a_staged_folder_holds(runner, tmp_path):
+    src = tmp_path / "oorb"
+    src.mkdir()
+    for n in runner.OORB_DATA_FILES:
+        (src / n).write_text(REGISTERED if n == "asteroid_indices.txt" else "x")
+    runner.stage_data(src, tmp_path / "d", (4,))
+    got = (tmp_path / "d" / "asteroid_indices.txt").read_text()
+    assert got == runner.private_indices(REGISTERED, (4,))
+    assert (src / "asteroid_indices.txt").read_text() == REGISTERED
 
 
 def test_settings_name_the_model(runner):
     for key in ("commit", "dynamical_model", "perturbers", "self_perturbers", "relativity",
                 "planetary_ephemeris", "frame"):
         assert key in runner.OORB_SETTINGS
-    assert "BC430" in runner.OORB_SETTINGS["perturbers"]
+    assert "BC430" in runner.OORB_SETTINGS["perturbers"] and "sixteen" in runner.OORB_SETTINGS["perturbers"]
+    assert "300" not in runner.OORB_SETTINGS["perturbers"]
+    assert runner.OORB_SETTINGS["clock"].startswith("TDB")
 
 
-def test_self_perturbers_come_from_the_indices_file_and_the_fixtures(runner, tmp_path):
-    (tmp_path / "asteroid_indices.txt").write_text("1\n433 \n#4\n7\n")
-    assert runner.bc430_numbers(tmp_path) == {1, 433, 7}  # a commented line is inactive
-    fx = tmp_path / "fx"
-    fx.mkdir()
-    (fx / "Eros.psv").write_text("# version=2017\npermID |provID|stn\n  433 |     |500\n")
-    (fx / "C_2023 A3.psv").write_text("permID|provID|stn\n|C/2023 A3|500\n")
-    assert runner.fixture_number(fx, "Eros") == 433
-    assert runner.fixture_number(fx, "C/2023 A3") is None  # unnumbered: never a BC430 body
-    assert runner.fixture_number(fx, "Nowhere") is None
-    (fx / "Ceres.psv").write_text("permID|provID|stn\n4|     |500\n")  # 4 is commented out
-    assert runner.self_perturbers({"Eros", "C/2023 A3", "Nowhere", "Ceres"}, fx, tmp_path) == {"Eros"}
+def test_the_plan_names_the_body_to_leave_out_by_its_own_id(runner):
+    assert runner.left_out_numbers({"excluded_perturbers_naif": [2000007]}) == (7,)
+    assert runner.left_out_numbers({"excluded_perturbers_naif": [2000004, 2000010]}) == (4, 10)
+    # an id that is not one of the sixteen is not in OpenOrb's model here, so it is not its to leave out
+    assert runner.left_out_numbers({"excluded_perturbers_naif": [2000433]}) == ()
+    assert runner.left_out_numbers({"excluded_perturbers_naif": []}) == ()
+    assert runner.left_out_numbers({}) == ()
+    assert not hasattr(runner, "SELF_PERTURBER_UNSUPPORTED"), "the refusal is gone"
 
 
-def test_the_self_perturber_reason_is_the_shared_vocabulary(runner):
-    reason = runner.SELF_PERTURBER_UNSUPPORTED
-    assert reason.startswith("self-perturber: ")  # as adam-core and layup word it
-    assert "BC430" in reason and "cannot leave a body out" in reason
-
-
-def test_a_self_perturber_is_a_named_unsupported_row_never_run(runner, tmp_path, monkeypatch):
-    """Eros (BC430 number 433) gets one unsupported row per plan row with the
-    reason and no position, and oorb is never called for it; Apophis runs."""
+def test_a_self_perturber_runs_in_a_process_of_its_own_with_its_line_commented_out(runner, tmp_path, monkeypatch):
+    """Iris (7) runs, not refused: its rows go to a process loaded from a folder whose private
+    asteroid_indices.txt has `#7`; Apophis and Eros (not one of the sixteen) run in this process, whose
+    folder has only the sixteen active, 7 included. Mutation: run Iris in this process (the mask is
+    read once, at oorb_init), or skip its rows, and this fails."""
     import json
 
     prefix = tmp_path / "install"
@@ -154,11 +203,7 @@ def test_a_self_perturber_is_a_named_unsupported_row_never_run(runner, tmp_path,
     data = tmp_path / "oorb"
     data.mkdir()
     for n in runner.OORB_DATA_FILES:
-        (data / n).write_text("433\n" if n == "asteroid_indices.txt" else "x")
-    fx = tmp_path / "fx"
-    fx.mkdir()
-    (fx / "Eros.psv").write_text("permID|provID|stn\n433|     |500\n")
-    (fx / "Apophis.psv").write_text("permID|provID|stn\n99942|     |500\n")
+        (data / n).write_text(REGISTERED if n == "asteroid_indices.txt" else "x")
     ran = []
 
     def fake_kind(kind):
@@ -167,36 +212,44 @@ def test_a_self_perturber_is_a_named_unsupported_row_never_run(runner, tmp_path,
             return {"oorb_native": {}} if kind == "p" else {"oorb_native_sky": {}}
         return run
 
-    inits = []
+    inits, own = [], []
     monkeypatch.setattr(runner, "init_process", lambda staged: inits.append(staged))
     monkeypatch.setattr(runner, "_propagate", fake_kind("p"))
     monkeypatch.setattr(runner, "_ephemeris", fake_kind("e"))
+
+    def fake_own(staged, items):
+        own.append((staged, [r["object"] for _k, r in items]))
+        return [fake_kind("p" if k == "propagation" else "e")(r) for k, r in items]
+
+    monkeypatch.setattr(runner, "run_in_own_process", fake_own)
     plan = [{"object": o, "test_type": t, "dt_days": 30.0, "observer": "500",
-             "propagation_uncertainty": "none_detection_on"}
-            for o in ("Apophis", "Eros") for t in ("propagation", "ephemeris")]
+             "propagation_uncertainty": "none_detection_on",
+             **({"excluded_perturbers_naif": [2000007]} if o == "Iris" else {})}
+            for o in ("Apophis", "Iris", "Eros") for t in ("propagation", "ephemeris")]
     (tmp_path / "plan.json").write_text(json.dumps(plan))
     (tmp_path / "inputs.json").write_text("[]")
     out = tmp_path / "o.json"
     monkeypatch.setattr(sys, "argv", ["run_oorb.py", "--input", str(tmp_path / "plan.json"),
                                       "--tool-inputs", str(tmp_path / "inputs.json"),
                                       "--output", str(out), "--prefix", str(prefix), "--data-dir",
-                                      str(data), "--fixtures-dir", str(fx), "--jobs", "1"])
+                                      str(data), "--jobs", "1"])
     assert runner.main() == 0
     rows = json.loads(out.read_text())
     assert [(r["object"], r["test_type"]) for r in rows] == [(p["object"], p["test_type"]) for p in plan]
-    assert sorted(ran) == [("Apophis", "e"), ("Apophis", "p")]  # Eros never run
-    assert len(inits) == 1 and pathlib.Path(inits[0]).name == "data", "one ephemeris load in this process"
-    for r in rows:
-        assert r["oorb_settings"]["self_perturbers"].startswith("Eros: named unsupported")
-        if r["object"] == "Eros":
-            assert r["oorb_unsupported"] == runner.SELF_PERTURBER_UNSUPPORTED
-            assert "oorb_native" not in r and "oorb_native_sky" not in r
-        else:
-            assert "oorb_unsupported" not in r
+    assert all("oorb_unsupported" not in r for r in rows), "no self-perturber refusal"
+    assert sorted(ran) == sorted((o, k) for o in ("Apophis", "Iris", "Eros") for k in "pe")
+    assert len(inits) == 1 and pathlib.Path(inits[0]).name == "data"
+    assert 7 in _active((pathlib.Path(inits[0]) / "asteroid_indices.txt").read_text())
+    assert len(own) == 1 and own[0][1] == ["Iris", "Iris"]
+    left_out_file = pathlib.Path(own[0][0]) / "asteroid_indices.txt"
+    assert 7 not in _active(left_out_file.read_text()) and "#7" in left_out_file.read_text()
+    assert sorted(_active(left_out_file.read_text())) == sorted(set(runner.SB441_N16) - {7})
+    assert all(r["oorb_settings"]["self_perturbers"].startswith("Iris: each runs in a process of its own")
+               for r in rows)
 
 
 def _prepared(**over):
-    inp = {"frame": "ecliptic_j2000", "origin": "sun", "time_scale": "tt", "distance_unit": "au",
+    inp = {"frame": "ecliptic_j2000", "origin": "sun", "time_scale": "tdb", "distance_unit": "au",
            "epoch_mjd": 59999.9992, "target_mjd": 60029.9992, "target_mjd_utc": 60029.9988,
            "pos": [0.999, -0.002, -0.003], "vel": [-1e-6, 0.015, -3e-6]}
     inp.update(over)
@@ -208,8 +261,10 @@ def test_the_runner_passes_the_prepared_input_through_and_converts_nothing(runne
     assert inp["pos"] == [0.999, -0.002, -0.003] and inp["epoch_mjd"] == 59999.9992
     # No plan input: nothing to run, and nothing is made up from the SSB state.
     assert runner._oorb_input({"ic_pos_au": [1.0, 0.0, 0.0]}) is None
-    for bad in ({"origin": "ssb"}, {"frame": "icrf"}, {"time_scale": "tdb"}):
-        with pytest.raises(ValueError, match="not heliocentric ecliptic"):
+    # OpenOrb's clock is TDB (it reads DE440 at the number unconverted, planetary_data.f90:613), so
+    # the harness hands it TDB: a TT input is refused by name, never run as if it were TDB.
+    for bad in ({"origin": "ssb"}, {"frame": "icrf"}, {"time_scale": "tt"}):
+        with pytest.raises(ValueError, match="not heliocentric ecliptic au in TDB"):
             runner._oorb_input(_prepared(**bad))
 
 
@@ -223,30 +278,34 @@ def test_the_runner_no_longer_carries_a_sun_state_a_rotation_or_a_leap_table(run
 @pytest.mark.skipif(not (DATA and FIXTURES and BIN.exists() and HAVE_PYOORB),
                     reason="set OORB_DATA_DIR and FIXTURES_PSV; build oorb (make setup-oorb)")
 def test_main_propagates_with_the_registered_data(runner, tmp_path):
-    """A real oorb run: Apophis (not a BC430 body) runs with the asteroids, Eros
-    (BC430 number 433) is a named unsupported row; every row is stamped. Run in one process
-    and in two spawned workers: the same numbers."""
+    """A real oorb run on the registered folder: Apophis and Eros (a BC430 body that is not one of the
+    sixteen, so it is integrated by nothing but itself) run; Iris, one of the sixteen, runs with its
+    own line commented out, in a process of its own, and so lands elsewhere than the same state with
+    its mass on. Run in one process and in two spawned workers: the same numbers. Hardcoded states
+    only; the data is the registered folder."""
     import json
     import subprocess
 
-    def prop(obj):
+    def prop(obj, **extra):
         return {"object": obj, "test_type": "propagation", "epoch_mjd_tdb": 60000.0,
                 "t_mjd_tdb": 60030.0, "dt_days": 30.0, "propagation_uncertainty": "none_detection_on",
-                "ic_pos_au": [2.5, 0.3, 0.1], "ic_vel_au_d": [-0.002, 0.011, 0.001]}
+                "ic_pos_au": [2.5, 0.3, 0.1], "ic_vel_au_d": [-0.002, 0.011, 0.001], **extra}
 
+    names = ("Apophis", "Eros", "Iris", "Iris on")
     plan = tmp_path / "plan.json"
-    plan.write_text(json.dumps([prop("Apophis"), prop("Eros")]))
+    plan.write_text(json.dumps([
+        prop("Apophis"), prop("Eros"),
+        prop("Iris", excluded_perturbers_naif=[2000007]), prop("Iris on")]))
     inputs = tmp_path / "inputs.json"
     inputs.write_text(json.dumps([
         {"object": o, "test_type": "propagation", "dt_days": 30.0, "observer": None,
          "tool_inputs": _prepared(pos=[2.5, 0.3, 0.1], vel=[-0.002, 0.011, 0.001])["tool_inputs"]}
-        for o in ("Apophis", "Eros")]))
+        for o in names]))
 
     def run(jobs, name):
         out = tmp_path / name
         argv = ["--input", str(plan), "--tool-inputs", str(inputs), "--output", str(out),
-                "--prefix", str(HERE / "install"), "--jobs", str(jobs),
-                "--data-dir", DATA, "--fixtures-dir", FIXTURES]
+                "--prefix", str(HERE / "install"), "--jobs", str(jobs), "--data-dir", DATA]
         # The script itself, in a process of its own: `oorb_init` answers an error the second time a
         # process calls it, and the agreement test has already called it in this one.
         r = subprocess.run([sys.executable, str(RUNNER), *argv], capture_output=True, text=True)
@@ -256,11 +315,13 @@ def test_main_propagates_with_the_registered_data(runner, tmp_path):
     one = run(1, "o1.json")
     rows = run(2, "o2.json")
     assert [r.get("oorb_native", {}).get("pos") for r in one] == [r.get("oorb_native", {}).get("pos") for r in rows]
-    assert all(r["oorb_time_ms"] > 0 for r in rows if "oorb_native" in r)
-    assert len(rows[0]["oorb_native"]["pos"]) == 3 and "oorb_unsupported" not in rows[0]
-    assert rows[1]["oorb_unsupported"] == runner.SELF_PERTURBER_UNSUPPORTED
-    assert "oorb_native" not in rows[1]
-    assert "Eros" in rows[0]["oorb_settings"]["self_perturbers"]
+    assert all("oorb_unsupported" not in r and r["oorb_time_ms"] > 0 for r in rows)
+    assert all(len(r["oorb_native"]["pos"]) == 3 for r in rows)
+    assert all(r["oorb_native"]["time_scale"] == "tdb" for r in rows)
+    iris_out, iris_on = rows[2]["oorb_native"]["pos"], rows[3]["oorb_native"]["pos"]
+    assert iris_out != iris_on, "its own mass must be out of the left-out run"
+    assert rows[0]["oorb_native"]["pos"] == iris_on, "the same state, mass on, in this process"
+    assert rows[0]["oorb_settings"]["self_perturbers"].startswith("Iris: each runs in a process of its own")
     assert all(r["oorb_version"] == r["source_version"] for r in rows)
     assert rows[0]["oorb_settings"]["commit"] == "2334c5c0a351ff11d13502ee6436abebd0b138bc"
 
@@ -270,7 +331,7 @@ def test_the_native_epoch_is_the_one_the_module_wrote_not_the_one_asked_for(runn
     asked = 60029.9992
     assert got["oorb_native"]["epoch_mjd"] == asked + 1e-9 != asked
     assert got["oorb_native"]["pos"] == [1.5, 2.5, 3.5]
-    assert got["oorb_native"]["frame"] == "ecliptic_j2000" and got["oorb_native"]["time_scale"] == "tt"
+    assert got["oorb_native"]["frame"] == "ecliptic_j2000" and got["oorb_native"]["time_scale"] == "tdb"
 
 
 def test_the_sky_epoch_is_the_one_the_module_wrote_not_the_one_asked_for(runner, fake):
@@ -281,7 +342,10 @@ def test_the_sky_epoch_is_the_one_the_module_wrote_not_the_one_asked_for(runner,
     assert got["time_scale"] == "utc" and got["frame"] == "icrf"
 
 
-def test_the_module_is_called_with_the_ecliptic_state_in_tt_and_the_nbody_model(runner, fake):
+def test_the_module_is_called_with_the_tdb_numbers_under_its_tt_label_and_the_nbody_model(runner, fake):
+    """OpenOrb's `TT` label is its TDB clock: the module is handed the TDB numbers unchanged with
+    its scale code 3, and nothing converts them. Mutation: add TT - TDB in the runner, or label the
+    result `tt`, and this or the native-label test fails."""
     runner._propagate({"object": "X", "dt_days": 30.0, "tool_inputs": _prepared()["tool_inputs"]})
     kind, orb, when, model = fake.calls[-1]
     assert kind == "propagation" and model == "N"
@@ -392,7 +456,7 @@ def test_the_settings_drop_the_start_up_line_and_name_the_patch_in_one_line(runn
     assert "warmed up once per process" in timer and "in process" in timer
     patch = runner.OORB_SETTINGS["patch"]
     assert "\n" not in patch and len(patch) < 120
-    assert "patched at build time" in patch and "BC430" in patch and "1.0 d" in patch
+    assert "patched at build time" in patch and "asteroid perturbers on" in patch and "1.0 d" in patch
     assert not any("start-up" in str(v) for v in runner.OORB_SETTINGS.values())
 
 

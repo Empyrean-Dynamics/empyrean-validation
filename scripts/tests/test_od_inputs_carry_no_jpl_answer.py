@@ -1,9 +1,9 @@
 """No orbit-determination runner input carries JPL's answer (owner's rulings, 2026-12-17).
 
 A tool fits from the observations: no JPL orbit or catalog state as its start, no JPL non-grav
-VALUES held fixed (term NAMES to estimate are allowed). Two tools cannot start from observations
-alone: OrbFit (`neofit2.x` refits a prior and never does blind IOD) and GRSS (no IOD at all), and
-the engine 0.11.0 wrapper exposes no way to get the IOD state empyrean's own fit starts from
+VALUES held fixed (term NAMES to estimate are allowed). Two tools are given an orbit to
+start from: GRSS (no IOD at all) and OrbFit (`neofit2.x` refits a prior orbit; the image's own
+starting program led to a fit for 20 of 46 objects against 36 from the offset), and the engine 0.11.0 wrapper exposes no way to get the IOD state empyrean's own fit starts from
 (`Context::determine` runs IOD and differential correction in one call). They are started from an
 IOD-sized random offset of JPL's orbit instead (`src/od_start.rs`): the size is kete's measured IOD
 distance from JPL (`fixtures/od-start-scale.json`), the direction a seeded draw on JPL's covariance.
@@ -33,11 +33,10 @@ def function_source(path, name):
 # (file, the function that runs the fit)
 CLEAN = [
     ("runners/kete/run_kete.py", "_od_with_kete"),
-    ("runners/adam-core/run_adam_core.py", "od_one"),
     ("runners/layup/run_layup.py", "_fit_one"),
     ("runners/findorb/run_findorb.py", "run_findorb"),
 ]
-# The two tools that cannot start from observations alone: file, the function that makes the seed,
+# The two tools that are given an orbit to start from: file, the function that makes the seed,
 # the token that proves the drawn start is the seed, and the token that must NOT be the seed.
 NEEDS_HELP = [
     ("runners/orbfit/run_orbfit.py", "process_od_row", 'write_eq0_seed(desig, start_in["pos"], start_in["vel"]',
@@ -51,7 +50,7 @@ def test_the_od_functions_of_the_unblocked_tools_touch_no_jpl_state_or_value():
     for path, fn in CLEAN:
         src = function_source(path, fn)
         # find_orb's one function also runs the propagation arm's ephemeris stage, which reads
-        # nothing of JPL either; the scan is the same for all four.
+        # nothing of JPL either; the scan is the same for all three.
         hit = FORBIDDEN.search(src)
         assert hit is None, f"{path}:{fn} carries `{hit.group(0)}`"
 
@@ -84,7 +83,7 @@ def test_the_contract_declares_grss_and_orbfit_as_needing_help_and_no_tool_a_jpl
         i = rs.index(f'id: "{tool}"')
         j = rs.index("od_setup:", i)
         assert "OdStart::IodSizedOffset" in rs[j : j + 200], tool
-    for tool in ("findorb", "layup", "adam-core", "adam-core-rust", "kete"):
+    for tool in ("findorb", "layup", "adam-core-rust", "kete"):
         i = rs.index(f'id: "{tool}"')
         j = rs.index("od_setup:", i)
         assert "OdStart::OwnIod" in rs[j : j + 200], tool

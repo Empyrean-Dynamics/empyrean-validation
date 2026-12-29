@@ -34,7 +34,7 @@ import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-KNOWN_TOOLS = ("assist", "findorb", "oorb", "kete", "jorbit", "layup", "adam-core", "adam-core-rust", "orbfit", "grss")
+KNOWN_TOOLS = ("assist", "findorb", "oorb", "kete", "jorbit", "layup", "adam-core-rust", "orbfit", "grss")
 TIERS = ("approximate", "basic", "standard")
 NUMBER = re.compile(r"^[0-9]+(\.[0-9]+)?$")
 COUNT = re.compile(r"^[1-9][0-9]{0,3}$")

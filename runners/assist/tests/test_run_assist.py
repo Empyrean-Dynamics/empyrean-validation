@@ -86,6 +86,8 @@ def run_main(runner, monkeypatch, tmp_path, rows):
     def propagate(pos, vel, epoch, target, ephem, **kw):
         propagated.append((epoch, target, ephem, kw["config"], kw["with_stm"]))
         calls.append(kw)
+        if (target - epoch) in getattr(run_main, "fail_dts", ()):
+            raise RuntimeError("REBOUND blew up")
         capped = getattr(run_main, "cap_dts", ())
         if (target - epoch) in capped and kw.get("walltime_cap_s") is not None:
             raise runner.WalltimeExceeded(kw["walltime_cap_s"] + 0.5, kw["walltime_cap_s"])
@@ -340,3 +342,42 @@ def test_the_wall_clock_cap_rides_the_timed_call_and_a_capped_row_is_timed_at_th
         assert r["assist_fail_cap_s"] == 10.0
     ok = [r for r in got if r["dt_days"] == 30.0]
     assert len(ok) == 6 and all(r["assist_time_ms"] == 1.0 and "status" not in r for r in ok)
+
+
+def test_every_object_the_plan_names_runs_there_is_no_object_list(runner, monkeypatch, tmp_path):
+    """The runner used to skip, silently, every plan object missing from a hard-coded list (2024 YR4,
+    Toutatis, Phaethon and eight more never reached ASSIST and were named nowhere). Every object the
+    plan carries now runs on every arm, whatever its name. Mutation: restore a name filter and the
+    objects below lose their rows."""
+    names = ("2024 YR4", "Toutatis", "Phaethon", "Not In Any List 7")
+    rows = [plan_row(n, "NEO", 30.0, "none_detection_on", excluded=[]) for n in names]
+    got, propagated, _ = run_main(runner, monkeypatch, tmp_path, rows)
+    for n in names:
+        mine = [r for r in got if r["object"] == n]
+        assert {r["propagation_uncertainty"] for r in mine} == ARMS, n
+        assert all("assist_native" in r and "assist_unsupported" not in r for r in mine), n
+    assert len(propagated) == 4 * 6 + 1
+    assert not hasattr(runner, "ALL_OBJECTS") and not hasattr(runner, "Obj")
+    assert "SKIP" not in RUNNER.read_text()
+
+
+def test_a_run_that_raises_is_a_named_row_with_its_time_never_a_row_left_out(runner, monkeypatch, tmp_path):
+    """A generic exception from one arm's propagation wrote nothing: no row, no time, no name. It
+    is now a row carrying the error in `assist_unsupported` and the time the attempt took, and the
+    other arms and horizons are unaffected. Mutation: swallow the exception again and the six
+    failure rows vanish."""
+    rows = [plan_row("Eros", "NEO", dt, "none_detection_on", excluded=[]) for dt in (30.0, 365.0)]
+    run_main.fail_dts = (365.0,)
+    try:
+        got, _prop, _data = run_main(runner, monkeypatch, tmp_path, rows)
+    finally:
+        run_main.fail_dts = ()
+    failed = [r for r in got if r.get("assist_unsupported")]
+    assert len(failed) == 6 and {r["dt_days"] for r in failed} == {365.0}
+    assert {r["propagation_uncertainty"] for r in failed} == ARMS
+    for r in failed:
+        assert r["assist_unsupported"] == "RuntimeError: REBOUND blew up"
+        assert isinstance(r["assist_time_ms"], float) and r["assist_time_ms"] >= 0.0
+        assert "assist_native" not in r
+    ok = [r for r in got if r["dt_days"] == 30.0]
+    assert len(ok) == 6 and all("assist_unsupported" not in r for r in ok)

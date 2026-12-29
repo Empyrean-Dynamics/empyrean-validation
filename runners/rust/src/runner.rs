@@ -644,12 +644,10 @@ fn build_uncertainty_axes(uncertainty_axis: bool, is_close_approach: bool) -> Ve
 /// the strip drops it and no replay channel or external tool sees it.
 ///
 /// The ASSIST-matched arms (`..._assist_default_like`,
-/// `..._assist_asteroid_institute_like`) are not run: the public
-/// `BuiltSystem` freezes the encounter-floor angle at the default tolerance, so
-/// a call at ASSIST's asteroid-institute tolerance is refused ("BuiltSystem key
-/// mismatch"), and the default-knob arm is no faster than this one and its
-/// state differs from `detection_on` in the last digits (the starting-step knob
-/// changes the step sequence).
+/// `..._assist_asteroid_institute_like`) are not run: the default-knob arm is no
+/// faster than this one and its state differs from `detection_on` in the last
+/// digits (the starting-step knob changes the step sequence), and every tool runs
+/// at its own default tolerance (owner, 2026-12-21).
 pub const TIMING_ARM: &str = empyrean_validation::schema::uncertainty_modes::NONE_DETECTION_OFF;
 
 /// `config` with per-step close-approach detection off (the timing-only arm).
@@ -744,7 +742,7 @@ fn observers_for_ephemeris(
 /// The orbit one axis of an object's sweep propagates, or `None` when the axis
 /// needs the object's SBDB covariance and the record publishes none.
 ///
-/// - `attach == false` (the `none` method): the Horizons Cartesian state at the
+/// - `attach == false` (the `none` method): the catalog (SBDB) state at the
 ///   plan epoch with no covariance, the f64-only path.
 /// - `attach == true`: the SBDB solution's state at the covariance's own epoch
 ///   with the covariance's packed joint ([`empyrean_validation::seed`]), plus the
@@ -822,6 +820,7 @@ fn drop_rows_without_covariance(
             dropped.push(DroppedRow {
                 id,
                 reason: reason.to_string(),
+                time_ms: None,
             });
         }
     };
@@ -869,6 +868,7 @@ fn drop_unavailable_objects(
             DroppedRow {
                 reason: format!("{prefix}: {} ({why})", id.object),
                 id,
+                time_ms: None,
             }
         })
         .collect()
@@ -1263,18 +1263,6 @@ fn propagation_base_row(
         layup_flag_name: None,
         layup_flag_meaning: None,
         layup_time_ms: None,
-        adam_core_vs_horizons_km: None,
-        adam_core_separation_arcsec: None,
-        adam_core_d_ra_arcsec: None,
-        adam_core_d_dec_arcsec: None,
-        adam_core_d_rho_km: None,
-        adam_core_time_ms: None,
-        adam_core_chi2: None,
-        adam_core_reduced_chi2: None,
-        adam_core_n_obs_used: None,
-        adam_core_n_obs_rejected: None,
-        adam_core_converged: None,
-        adam_core_sigma_source: None,
         adam_core_rust_vs_horizons_km: None,
         adam_core_rust_separation_arcsec: None,
         adam_core_rust_d_ra_arcsec: None,
@@ -1515,7 +1503,7 @@ pub fn run_propagation_validation(
                             match propagation_row_inputs(data, tier_str, dt) {
                                 Ok(v) => v,
                                 Err(reason) => {
-                                    dropped.push(DroppedRow { id: row_id, reason });
+                                    dropped.push(DroppedRow { id: row_id, reason, time_ms: None });
                                     continue;
                                 }
                             };
@@ -1552,6 +1540,7 @@ pub fn run_propagation_validation(
                         let mut emp_state: Option<[f64; 3]> = None;
                         let mut failed = false;
                         let mut fail_reason: Option<String> = None;
+                        let mut failed_ms: Option<f64> = None;
 
                         if !prop_warmed {
                             prop_warmed = true;
@@ -1589,6 +1578,7 @@ pub fn run_propagation_validation(
                                     }
                                 }
                                 Err(e) => {
+                                    failed_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
                                     eprintln!(
                                         "  {} {tier_str} dt={dt:+.0}d {} empyrean FAIL ({e})",
                                         data.name, axis.tag,
@@ -1606,6 +1596,7 @@ pub fn run_propagation_validation(
                                     "empyrean Ok but states.len()=0 (likely AGM mixture-only return)"
                                         .to_string()
                                 }),
+                                time_ms: failed_ms.or(emp_times.first().copied()),
                             });
                             continue;
                         }
@@ -1682,6 +1673,7 @@ pub fn run_propagation_validation(
                         dropped.push(DroppedRow {
                             id: row_id,
                             reason: ephemeris_missing_reason(data, obs_code, dt),
+                            time_ms: None,
                         });
                         continue;
                     };
@@ -1707,6 +1699,7 @@ pub fn run_propagation_validation(
                             dropped.push(DroppedRow {
                                 id: row_id,
                                 reason: format!("SKIP (observer: {e})"),
+                                time_ms: None,
                             });
                             continue;
                         }
@@ -1715,6 +1708,7 @@ pub fn run_propagation_validation(
                         dropped.push(DroppedRow {
                             id: row_id,
                             reason: "the observer lookup returned no observer".to_string(),
+                            time_ms: None,
                         });
                         continue;
                     }
@@ -1741,6 +1735,7 @@ pub fn run_propagation_validation(
                                 dropped.push(DroppedRow {
                                     id: row_id,
                                     reason: format!("SKIP ({e})"),
+                                    time_ms: None,
                                 });
                                 continue;
                             }
@@ -1772,6 +1767,7 @@ pub fn run_propagation_validation(
                     let mut eph_out = None;
                     let mut eph_failed = false;
                     let mut eph_fail_reason: Option<String> = None;
+                    let mut eph_failed_ms: Option<f64> = None;
                     for _ in 0..TIMED_CALLS {
                         let t0 = Instant::now();
                         match ctx.generate_ephemeris(
@@ -1784,6 +1780,7 @@ pub fn run_propagation_validation(
                                 eph_out = Some(eph);
                             }
                             Err(e) => {
+                                eph_failed_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
                                 eprintln!("  {} dt={dt:+.0}d FAIL ({e})", data.name);
                                 eph_failed = true;
                                 eph_fail_reason = Some(format!("FAIL ({e})"));
@@ -1795,6 +1792,7 @@ pub fn run_propagation_validation(
                         dropped.push(DroppedRow {
                             id: row_id,
                             reason: eph_fail_reason.unwrap_or_default(),
+                            time_ms: eph_failed_ms,
                         });
                         continue;
                     }
@@ -1805,6 +1803,7 @@ pub fn run_propagation_validation(
                                 dropped.push(DroppedRow {
                                     id: row_id,
                                     reason: no_entry_reason(eph.outcomes.first()),
+                                    time_ms: None,
                                 });
                                 continue;
                             };
@@ -2001,18 +2000,6 @@ pub fn run_propagation_validation(
                                 layup_flag_name: None,
                                 layup_flag_meaning: None,
                                 layup_time_ms: None,
-                                adam_core_vs_horizons_km: None,
-                                adam_core_separation_arcsec: None,
-                                adam_core_d_ra_arcsec: None,
-                                adam_core_d_dec_arcsec: None,
-                                adam_core_d_rho_km: None,
-                                adam_core_time_ms: None,
-                                adam_core_chi2: None,
-                                adam_core_reduced_chi2: None,
-                                adam_core_n_obs_used: None,
-                                adam_core_n_obs_rejected: None,
-                                adam_core_converged: None,
-                                adam_core_sigma_source: None,
                                 adam_core_rust_vs_horizons_km: None,
                                 adam_core_rust_separation_arcsec: None,
                                 adam_core_rust_d_ra_arcsec: None,
@@ -2061,6 +2048,7 @@ pub fn run_propagation_validation(
                             dropped.push(DroppedRow {
                                 id: row_id,
                                 reason: "no ephemeris timing run executed".to_string(),
+                                time_ms: None,
                             });
                             continue;
                         }
@@ -2166,7 +2154,11 @@ pub fn emit_propagation_rows(
                             &engine_version,
                             &timestamp,
                         )),
-                        Err(reason) => dropped.push(DroppedRow { id: row_id, reason }),
+                        Err(reason) => dropped.push(DroppedRow {
+                            id: row_id,
+                            reason,
+                            time_ms: None,
+                        }),
                     }
                 }
             }
@@ -2666,18 +2658,6 @@ fn run_radar_od(
         layup_flag_name: None,
         layup_flag_meaning: None,
         layup_time_ms: None,
-        adam_core_vs_horizons_km: None,
-        adam_core_separation_arcsec: None,
-        adam_core_d_ra_arcsec: None,
-        adam_core_d_dec_arcsec: None,
-        adam_core_d_rho_km: None,
-        adam_core_time_ms: None,
-        adam_core_chi2: None,
-        adam_core_reduced_chi2: None,
-        adam_core_n_obs_used: None,
-        adam_core_n_obs_rejected: None,
-        adam_core_converged: None,
-        adam_core_sigma_source: None,
         adam_core_rust_vs_horizons_km: None,
         adam_core_rust_separation_arcsec: None,
         adam_core_rust_d_ra_arcsec: None,
@@ -3626,18 +3606,6 @@ pub fn run_od_validation(
                 layup_flag_name: None,
                 layup_flag_meaning: None,
                 layup_time_ms: None,
-                adam_core_vs_horizons_km: None,
-                adam_core_separation_arcsec: None,
-                adam_core_d_ra_arcsec: None,
-                adam_core_d_dec_arcsec: None,
-                adam_core_d_rho_km: None,
-                adam_core_time_ms: None,
-                adam_core_chi2: None,
-                adam_core_reduced_chi2: None,
-                adam_core_n_obs_used: None,
-                adam_core_n_obs_rejected: None,
-                adam_core_converged: None,
-                adam_core_sigma_source: None,
                 adam_core_rust_vs_horizons_km: None,
                 adam_core_rust_separation_arcsec: None,
                 adam_core_rust_d_ra_arcsec: None,

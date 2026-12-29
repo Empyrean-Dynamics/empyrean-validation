@@ -200,9 +200,15 @@ pub fn read_sidecar(results: &Path) -> Result<Option<Vec<ComparatorOutcome>>, St
     }
     let raw =
         std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    serde_json::from_str(&raw)
-        .map(Some)
-        .map_err(|e| format!("parse {}: {e}", path.display()))
+    let mut outcomes: Vec<ComparatorOutcome> =
+        serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    // A sidecar written while the adam-core Python channel existed names it; it is gone.
+    let before = outcomes.len();
+    outcomes.retain(|o| o.tool != crate::schema::REMOVED_ADAM_CORE_TOOL);
+    if outcomes.len() < before {
+        eprintln!("  dropped the removed adam-core (Python package) channel's comparator outcome");
+    }
+    Ok(Some(outcomes))
 }
 
 /// One runner record, with every read of it written to the file's ledger.

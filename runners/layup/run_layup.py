@@ -77,17 +77,26 @@ observation groups into a single fit.
 Design — one fit per subprocess (not layup's native batch): layup is built to
 fit many objects in a single process (one input file grouped by primary id,
 fanned out over ``--num-workers`` in ``--chunksize`` blocks), which amortizes its
-heavy cold start (importing jax/numba/sorcha, JIT, SPICE-kernel load, ASSIST
-init — a ~3 s per-process floor). This runner deliberately does NOT batch, for
-two reasons: (1) **individual fit times** — layup's output carries no per-object
-time column, so a batch reports only a wall-clock total, whereas per-fixture
-subprocesses give a real (if cold-start-dominated) ``layup_time_ms`` per object;
-and (2) **crash isolation** — layup fits via ``concurrent.futures`` +
+per-call costs (the imports, the SPICE-kernel load, and in every ``orbitfit`` call
+the parse of the 594 MB ``bias.dat`` and the start of a ``spawn`` worker process).
+This runner deliberately does NOT batch, for two reasons: (1) **individual fit
+times** — layup's output carries no per-object time column, so a batch reports only
+a wall-clock total, whereas per-fixture subprocesses give a real ``layup_time_ms`` per
+object; and (2) **crash isolation** — layup fits via ``concurrent.futures`` +
 ``np.concatenate([f.result() …])``, so one bad object (e.g. an internal
 ``np.sort`` type error, or a missing-obscode / satellite-``sys`` ingest error)
 aborts the whole batch; separate subprocesses contain the failure to that one
-object. The cost is the repeated cold start, so ``layup_time_ms`` here is
-the wall clock of `orbitfit` inside the fit driver (the process start, the imports and the input read are outside the timer; the process is fresh for the object, so there is no warm-up and the first call's JIT is inside the timer, like find_orb's).
+object.
+
+``layup_time_ms`` is layup's own per-object fit (``_orbitfit``: the debiasing of each
+observation, the observations, the initial orbit, the fit). The bias table is loaded
+before it and the pool's worker start is not paid (``fit_one.py`` runs ``orbitfit`` with
+the pool replaced by an in-process loop; loading data is outside the timer). The process is
+fresh for the object, so there is no warm-up. The fit is bit-identical to the public call's.
+
+layup can also propagate a fitted orbit (``layup.propagate.propagate_row``) and predict
+sky positions (``layup.predict.predict``). The suite runs its fit only; that is the
+suite's choice, not a limit of layup.
 
 Radar OD (``fixtures/psv-radar/``) is out of scope for this first integration —
 this runner does optical OD only, matching the ``orbit_determination`` rows.
@@ -159,9 +168,15 @@ def unsupported_reason(obj_name: str) -> str | None:
 # layup's own documented best-practice settings, recorded on every row. fit_one.py
 # makes the call; each value cites where layup 1.1.0 documents it.
 LAYUP_SETTINGS = {
-    "timer": "orbitfit in a fresh process per object, no warm-up: JIT and start-up of the call are inside the timer, like find_orb",
+    "timer": "layup's own per-object fit (_orbitfit: the debiasing of each observation, the observations, the "
+    "initial orbit, the fit), run in process by the public orbitfit call with its worker pool replaced; "
+    "loading data (the 594 MB bias table, parsed once before the timer) and the worker start are outside "
+    "it, and so are the process start, the imports, the input read and the observer-state setup. A fresh "
+    "process per object, so no warm-up",
     "interface": "layup 1.1.0 Python API, layup.orbitfit.orbitfit, one process per object (fit_one.py); "
     "the CLI cannot set weight_data='supplied' or fit_nongrav",
+    "not_run": "layup.propagate.propagate_row and layup.predict.predict exist and are not run: the suite "
+    "runs layup's orbit fit only",
     "weight_data": "supplied: each observation's rmsRA/rmsDec used directly (layup orbitfit docstring: "
     "'e.g. ADES-reported uncertainties')",
     "sigma_fill": "reported rmsRA/rmsDec kept; a missing one filled by the shared public Veres et al. 2017 "

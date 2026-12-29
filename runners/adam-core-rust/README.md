@@ -1,11 +1,8 @@
 # adam-core-rust external-reference runner
 
 Runs the empyrean validation plan through **adam-core's released public Rust
-API**: tool id `adam-core-rust`. It is the same adam-core release as the
-[`adam-core/`](../adam-core/) channel (the PyPI wheels), reached through its Rust
-crates instead of Python, so the suite compares one release through two public
-surfaces, the way empyrean itself is run through its core, python, c and cli
-channels.
+API**: tool id `adam-core-rust`, shown on the report as plain adam-core. It is
+the one adam-core channel of the suite.
 
 ## License
 
@@ -21,39 +18,37 @@ nothing here is linked into empyrean. This crate has its own `Cargo.lock` and
 
 | Axis | adam-core call |
 |---|---|
-| propagation | `adam_assist::AssistPropagator::from_paths(de440, sb441-n16)` at its public default IAS15 integrator (epsilon 1e-6, min_dt 1e-9, initial_dt 1e-6, adaptive mode Global, the Python channel's settings), then `Propagator::propagate` on the plan IC (SSB, equatorial, TDB) to `t_mjd_tdb` |
+| propagation | `adam_assist::AssistPropagator::from_paths(de440, sb441-n16)` at its public default IAS15 integrator (epsilon 1e-6, min_dt 1e-9, initial_dt 1e-6, adaptive mode Global), then `Propagator::propagate` on the plan IC (SSB, equatorial, TDB) to `t_mjd_tdb` |
 | ephemeris | `AssistPropagator::generate_ephemeris` with `EphemerisOptions::default()`. adam-core's typed ephemeris takes ecliptic Cartesian orbits and observers, so the IC is rotated with adam-core's own `rotate_frame`; observers come from `AdamCoreSpiceBackend::observer_states_from_codes` (ecliptic, Sun-centred, as `Observers.from_codes`) |
 | orbit determination | `adam_core::run_od` under the public `CORE_OD_V1` profile (EFCC18 debias, then nightly-batch deweighting with a cap of four), bound to the registered EFCC18 table, with ASSIST as the ABI-v2 provider (`AssistPropagator::external_propagator`) |
 
 adam-core's own crates carry no N-body integrator. Their only built-in
-propagator is two-body, which this channel never uses. The Python channel
-likewise refuses `run_od(propagator=None)`. `adam_assist` 0.7.0 is the only
-released ASSIST provider for `adam_core` 0.8.0 (it requires the `^0.8` crates),
-and both adam-core channels run the same release pair.
+propagator is two-body, which this channel never uses. `adam_assist` 0.7.0 is the
+only released ASSIST provider for `adam_core` 0.8.0 (it requires the `^0.8`
+crates).
 
 ### OD input
 
 - **ADES PSV.** It is read by adam-core's Rust reader
   (`ades_string_to_observations`) after stripping each cell's fixed-width
-  padding, the same normalization the Python channel applies before its reader.
+  padding.
   The Rust reader drops the last character of `obsTime` unconditionally (the
   `Z`), so a padded `...Z   ` would not parse.
 - **Stations adam-core cannot place.** These are stations with no ground site
   in the registered observatory table that are also not SPICE bodies: the
-  space-based codes C51, C53, C57 and the like. They are dropped and counted
+  space-based codes C51, C53, C57 and the like, and observers from roving
+  stations. They are dropped and counted
   (`adam_core_rust_n_obs_dropped_spacebased`, `adam_core_rust_dropped_stations`).
 - **Missing sigma.** `CORE_OD_V1` has no fill stage and refuses a non-finite
   variance. The runner fills only the missing sigmas from the suite's shared
   public Vereš et al. (2017) model before the fit, through
   [`sigmafill/fill_json.py`](../sigmafill/fill_json.py). That is the same
-  `fill_missing` the Python runners import: one implementation, the same labels
+  `fill_missing` the Python runners (layup) import: one implementation, the same labels
   (`adam_core_rust_sigma_source`), and a reported sigma is never overwritten.
 - **Observation covariance.** It is built by adam-core's ADES route,
   `ades_angular_covariance_flat`: lon sigma rmsRA / cos(dec), lat sigma rmsDec,
-  and a null rmsCorr counts as zero correlation. The Python channel hands its
-  `SourceCatalog` the same values (the RA-axis sigma rmsRA / cos(dec), a zero
-  null correlation), so both channels weight the observations alike; the
-  recorded `observation_covariance` setting names the route.
+  and a null rmsCorr counts as zero correlation; the recorded
+  `observation_covariance` setting names the route.
 
 ## Data: the registered set, by explicit path
 
@@ -74,32 +69,14 @@ then probe a `python3`, then `~/.cache`, then fetch a wheel from PyPI. The
 runner also sets `ADAM_CORE_KERNEL_OFFLINE=1`, so a stray call fails instead of
 fetching. A missing file stops the run, with every missing file named.
 
-The Python channel reads Earth orientation and observatory codes from whatever
-PyPI data packages pip resolves at setup. Those versions float: on 2026-11-11
-pip resolved naif-eop-high-prec 2026.11.11, naif-eop-historical 2026.8.8,
-naif-eop-predict 2026.8.7 and mpc-obscodes 2026.11.7. This channel reads the
-versions the crate pins. Each channel records every such file's name, package
-version and sha256 in its settings, under the same fields (`earth_orientation`,
-`leapseconds`, `obscodes`), so the Configurations appendix shows which files
-each read. The Python channel also records `spice_planets_kernel`: its SPICE
-reads DE440 from a PyPI package while its ASSIST opens the registered copy (the
-same bytes). Here SPICE and ASSIST open the one registered `de440.bsp`
-(`planets_kernel`).
+The runner reads the versions the crate pins, and records every such file's name,
+package version and sha256 in its settings (`earth_orientation`, `leapseconds`,
+`obscodes`), so the Configurations appendix shows which files it read. SPICE and
+ASSIST open the one registered `de440.bsp` (`planets_kernel`).
 
-The two sets of files differ in coverage:
-
-- **This channel.** The pinned high-precision kernel ends on 2026-07-26 (last
-  datum 2026-04-29). After that date, Earth orientation comes from the pinned
-  low-accuracy long-term predict, whose last datum is 2024-08-27.
-- **The Python channel.** Its predict file's last datum is 2026-08-06.
-
-On the plan's post-2026 ephemeris rows the two channels' topocentric range
-differs by up to about 55 m, and RA by up to about 0.1 mas; the geocentre (500)
-agrees exactly, and propagation agrees bit for bit (the same ASSIST backend).
-This was measured on Achilles, Apophis and 2020 CD3: running this channel on
-the Python channel's Earth-orientation files makes every ephemeris row
-identical to the Python channel's, and swapping the observatory table alone
-changes nothing.
+The pinned high-precision Earth-orientation kernel ends on 2026-07-26 (last datum
+2026-04-29). After that date, Earth orientation comes from the pinned
+low-accuracy long-term predict, whose last datum is 2024-08-27.
 
 ## Recorded on every row
 
@@ -136,14 +113,12 @@ report's Configurations appendix prints them.
 - **Wall cap.** Each object's fit runs in its own child process under a wall
   cap (`--timeout-min`, default 30, recorded as `od_timeout_min`). A capped
   object is a named row (`adam_core_rust_timed_out`, its reason), never a drop.
-  `make` passes `ADAM_CORE_TIMEOUT_MIN`, the one cap both adam-core channels
-  take; the Python channel kills its child at the same cap, records it in the
-  same words and names a capped object with the same reason.
+  `make` passes `ADAM_CORE_TIMEOUT_MIN`.
 - **Fits without an orbit.** A refused `run_od` carries adam-core's own error.
   A fit with no orbit carries adam-core's stage, code and message, as an
   unsupported reason. A fit whose refinement did not converge but kept a best
   state is `converged: false` with that state's statistics and adam-core's
-  reason in `adam_core_rust_failure`, as the Python channel reports it.
+  reason in `adam_core_rust_failure`.
 - **Progress.** One progress line per OD object before the fit and one after,
   with its wall time, so a log shows where the time went.
 
@@ -172,6 +147,6 @@ reduce concatenates the legs (`scripts/channel-chunks.py concat-external`).
 
 | Crate | Pin | Notes |
 |---|---|---|
-| adam_core | `=0.8.0` (crates.io, MIT) | the release the Python channel runs |
+| adam_core | `=0.8.0` (crates.io, MIT) | the adam-core release the suite runs |
 | adam_assist | `=0.7.0` (crates.io, GPL-3.0) | `default-features = false`, so adam-core's resolver feature is off |
 | libassist-sys, librebound-sys | `=1.2.1`, `=4.6.0` (via adam_assist) | vendored ASSIST and REBOUND C, compiled by `cc`; no build-time fetch |
