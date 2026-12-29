@@ -713,7 +713,7 @@ def main() -> int:
         type=Path,
         default=None,
         help="JSON list of row identities with `reps`: the timing repetitions those "
-        "rows run instead of the default best-of-3 (a replica leg of the heavy row runs it once).",
+        "rows run instead of the default one (a replica leg of the heavy row runs it once).",
     )
     p.add_argument(
         "--fixtures-dir",

@@ -637,9 +637,10 @@ fn run_daemon(ctx: &Context) -> Result<(), Box<dyn std::error::Error>> {
 
     eprintln!("ready");
     let mut warmed_up = false;
+    let mut eph_warmed_up = false;
     // Timing repetitions for the NEXT prop / eph line only, set by a `reps N`
     // line (no reply): the heavy row's three timing repetitions run on three
-    // legs, one each. None = the default best-of-3.
+    // legs, one each. None = the default, one timed call.
     let mut pending_reps: Option<usize> = None;
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -667,7 +668,12 @@ fn run_daemon(ctx: &Context) -> Result<(), Box<dyn std::error::Error>> {
                 Ok(out) => writeln!(stdout, "{out}")?,
                 Err(e) => writeln!(stdout, "fail {e}")?,
             },
-            "eph" => match daemon_eph(ctx, rest, take_reps(&mut pending_reps, "eph")) {
+            "eph" => match daemon_eph(
+                ctx,
+                rest,
+                &mut eph_warmed_up,
+                take_reps(&mut pending_reps, "eph"),
+            ) {
                 Ok(out) => writeln!(stdout, "{out}")?,
                 Err(e) => writeln!(stdout, "fail {e}")?,
             },
@@ -683,7 +689,7 @@ fn run_daemon(ctx: &Context) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// The timing repetitions the next prop / eph line runs: the pending `reps N`
-/// count (consumed), else the default best-of-3. With
+/// count (consumed), else the default, one timed call. With
 /// `EMPYREAN_RUNNER_ECHO_REPS` set in the environment the applied count is
 /// reported on stderr, which is how the tests see it.
 fn take_reps(pending: &mut Option<usize>, what: &str) -> usize {
@@ -694,8 +700,9 @@ fn take_reps(pending: &mut Option<usize>, what: &str) -> usize {
     n
 }
 
-/// Default timed repetitions per row (best of N).
-const DEFAULT_TIMING_RUNS: usize = 3;
+/// Timed calls per row: one, the suite's timing protocol (a warm-up, then every
+/// call timed once).
+const DEFAULT_TIMING_RUNS: usize = 1;
 
 /// Parse the EXCL token of a prop / eph daemon line: `-` (no exclusion) or the
 /// plan row's `excluded_perturbers_naif` as comma-separated NAIF ids, mapped to
@@ -992,7 +999,12 @@ fn daemon_prop(
     }
 }
 
-fn daemon_eph(ctx: &Context, rest: &str, n_reps: usize) -> Result<String, String> {
+fn daemon_eph(
+    ctx: &Context,
+    rest: &str,
+    warmed_up: &mut bool,
+    n_reps: usize,
+) -> Result<String, String> {
     // Same as prop (18 fields) plus a trailing observer code.
     let mut tokens = rest.split_whitespace();
     let mut floats = Vec::with_capacity(18);
@@ -1058,7 +1070,12 @@ fn daemon_eph(ctx: &Context, rest: &str, n_reps: usize) -> Result<String, String
     // The row's perturber exclusions, exactly as the core channel applies them
     // to its ephemeris config.
     cfg.propagation.excluded_perturbers = excluded;
-    let _ = ctx.generate_ephemeris(std::slice::from_ref(&orbit), &observers, &cfg);
+    // One untimed warm-up per process, as every tool gets.
+    if !*warmed_up {
+        let _ = ctx.generate_ephemeris(std::slice::from_ref(&orbit), &observers, &cfg);
+        *warmed_up = true;
+        eprintln!("eph warmup done");
+    }
     let mut best_ms = f64::INFINITY;
     let mut last_ra = f64::NAN;
     let mut last_dec = f64::NAN;
@@ -1399,13 +1416,13 @@ fn run_prop(
         let _ = ctx.propagate(std::slice::from_ref(&orbit), &[target], &cfg);
     }
 
-    // Best-of-3 — keeps timing comparable to rust/python/c channels. The last
+    // Timed once, as every channel times a row. The last
     // result is kept so the delivered per-method products can be read off it.
     let mut best_ms = f64::INFINITY;
     let mut last_pos = [0.0f64; 3];
     let mut last_vel = [0.0f64; 3];
     let mut last_result: Option<empyrean::PropagationResult> = None;
-    for _ in 0..3 {
+    for _ in 0..DEFAULT_TIMING_RUNS {
         let t0 = Instant::now();
         let result = ctx.propagate(std::slice::from_ref(&orbit), &[target], &cfg)?;
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1526,7 +1543,7 @@ fn run_eph(
             .unwrap_or(UncertaintyMethod::FirstOrder),
     )?;
 
-    // Best-of-3 with one warm-up.
+    // One warm-up, then timed once.
     let _ = ctx.generate_ephemeris(std::slice::from_ref(&orbit), &observers, &cfg);
     let mut best_ms = f64::INFINITY;
     let mut last_ra = f64::NAN;
@@ -1534,7 +1551,7 @@ fn run_eph(
     let mut last_rho = f64::NAN;
     let mut last_lt = f64::NAN;
     let mut last_eph: Option<empyrean::EphemerisResult> = None;
-    for _ in 0..3 {
+    for _ in 0..DEFAULT_TIMING_RUNS {
         let t0 = Instant::now();
         let entries = ctx.generate_ephemeris(std::slice::from_ref(&orbit), &observers, &cfg)?;
         let ms = t0.elapsed().as_secs_f64() * 1000.0;

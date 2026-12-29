@@ -133,7 +133,7 @@ def _arm_of(tag: str | None) -> str | None:
 
 
 # Sampling methods cost ~100-120 propagations per call, so — like the rust
-# channel's `timing_runs = 1` — they are timed once rather than best-of-N.
+# channel's `timing_runs = 1` — they are timed once whatever `--n-timing-runs` asks.
 _SAMPLING_TAGS = frozenset(
     {"sigma_point", "monte_carlo", "gaussian_mixture"}
 )
@@ -1415,7 +1415,7 @@ def main() -> int:
         help="output python-channel JSON",
     )
     p.add_argument("--data-dir", type=str, default=None)
-    p.add_argument("--n-timing-runs", type=int, default=3)
+    p.add_argument("--n-timing-runs", type=int, default=1)
     p.add_argument(
         "--reps-override",
         type=Path,

@@ -98,3 +98,11 @@ def test_every_results_file_reduce_reads_is_in_the_artifact_it_downloads():
     prep = next(paths for _, n, paths in uploads if n == "Upload plan + rust reference")
     carried = {p.removeprefix("empyrean-validation/results/") for p in prep}
     assert not needed - carried, f"reduce reads {sorted(needed - carried)}, which no artifact it downloads carries"
+
+
+def test_the_core_channel_times_every_row_once():
+    """validate-core's own default is three timed calls, so every invocation must ask for one."""
+    mk = (ROOT / "Makefile").read_text()
+    recipe = mk[mk.index("\n$(CORE_OUT):") :].split("\n\n", 1)[0]
+    calls = recipe.count("$(CORE_BIN) --")
+    assert calls == 3 and recipe.count("$(CORE_BIN) --n-timing-runs 1 ") == calls

@@ -178,14 +178,12 @@ precheck ─► prep ─► reference ×N ─► assemble ─┬─► empyrean 
 - **reference** runs the rust reference (propagation, ephemeris, orbit
   determination) one leg at a time: a leg runs `validate run --select` over its
   rows and `validate od` over the objects it owns, so a slow or failing leg
-  costs only its own rows. The one row that costs 42 minutes per run (2020 CD3,
-  propagation, dt = -5475 d, `auto`; every channel times it best of three) runs
-  its three timing repetitions on three legs, one each.
+  costs only its own rows. Every channel times every row once. A row the cost
+  table marks heavy would run on a leg of its own; it marks none today.
 - **assemble** reassembles the legs into the reference
   ([`scripts/assemble-reference.py`](scripts/assemble-reference.py): every
   candidate row must be a result or named as refused in the dropped file of the
-  leg that ran it, and the heavy row's replicas must be identical bit for bit,
-  keeping the minimum time), fails naming any missing row or absent leg, strips
+  leg that ran it), fails naming any missing row or absent leg, strips
   the reference into
   the plan, and packs the plan's rows into cost-balanced channel legs
   ([`scripts/schedule.py`](scripts/schedule.py): longest-first from the

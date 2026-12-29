@@ -823,7 +823,7 @@ endif
 # per object (an object is a self-balancing unit: fit cost is NOT predictable
 # from any cheap proxy, Didymos fits 6,034 observations in 25.4 min while Eros
 # fits 13,150 in 47 s), but one object holds the single row that costs 42
-# minutes per run, timed best of three, so a leg now takes ROWS, packed by the
+# minutes per run, so a leg now takes ROWS, packed by the
 # committed cost table (see schedule-reference below).
 SHARD_DIR := $(RESULTS_DIR)/shards
 
@@ -862,8 +862,8 @@ sys.exit('ERROR: $(OBJECTS_JSON) is empty — no objects to validate.') if not d
 print(f'Wrote {len(d)} objects to $(OBJECTS_JSON)')"
 
 # The reference is computed in cost-balanced LEGS, not one job per object: the
-# one object holding the 42-minute 2020 CD3 propagation row (timed best of three
-# in every channel) outran every job budget, and an object-level split cannot
+# one object holding the 42-minute 2020 CD3 propagation row (then timed best of
+# three in every channel) outran every job budget, and an object-level split cannot
 # cut it. A candidate row is a propagation or ephemeris row the rust runner
 # requests; `validate run --list-rows` prints them in emission order and needs
 # no engine call, so prep lists them, packs them (with one OD unit per object)
@@ -1361,9 +1361,9 @@ ifneq ($(WITH_CORE),1)
 endif
 
 # A replica leg of the heavy row (a leg with repetition overrides) runs the rows
-# that carry one in their own validate-core process with --n-timing-runs 1, the
-# rest as usual, and joins the two outputs: validate-core has no per-row
-# repetition input, and none is needed.
+# that carry one in their own validate-core process, the rest in another, and
+# joins the two outputs. Every row is timed once (--n-timing-runs 1): the binary's
+# own default is three.
 $(CORE_OUT): $(call channel_plan,core) $(CORE_BIN) | check-plan fixtures od-fixtures check-data-dir
 	@echo "──── Core channel: replay plan via empyrean-core ───────"
 	@if [ -n "$(LEG)" ] && [ "$$(python3 -c "import json;print(len(json.load(open('$(RESULTS_DIR)/validation_plan.leg-core.reps.json'))))")" != "0" ]; then \
@@ -1373,14 +1373,14 @@ $(CORE_OUT): $(call channel_plan,core) $(CORE_BIN) | check-plan fixtures od-fixt
 	        --rest-out $(RESULTS_DIR)/validation_plan.leg-core.rest.json || exit 1; \
 	    echo "[]" > $(CORE_OUT).rest; \
 	    if [ "$$(python3 -c "import json;print(len(json.load(open('$(RESULTS_DIR)/validation_plan.leg-core.rest.json'))))")" != "0" ]; then \
-	        $(DYLD) $(CORE_BIN) --input $(RESULTS_DIR)/validation_plan.leg-core.rest.json --output $(CORE_OUT).rest \
+	        $(DYLD) $(CORE_BIN) --n-timing-runs 1 --input $(RESULTS_DIR)/validation_plan.leg-core.rest.json --output $(CORE_OUT).rest \
 	            --fixtures-dir $(FIXTURES_PSV) || exit 1; \
 	    fi; \
 	    $(DYLD) $(CORE_BIN) --n-timing-runs 1 --input $(RESULTS_DIR)/validation_plan.leg-core.once.json \
 	        --output $(CORE_OUT).once --fixtures-dir $(FIXTURES_PSV) || exit 1; \
 	    python3 $(ROOT)/scripts/channel-chunks.py join --out $(CORE_OUT) $(CORE_OUT).rest $(CORE_OUT).once || exit 1; \
 	else \
-	    $(DYLD) $(CORE_BIN) --input $(call channel_plan,core) --output $(CORE_OUT) \
+	    $(DYLD) $(CORE_BIN) --n-timing-runs 1 --input $(call channel_plan,core) --output $(CORE_OUT) \
 	        --fixtures-dir $(FIXTURES_PSV); \
 	fi
 

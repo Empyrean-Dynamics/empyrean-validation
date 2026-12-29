@@ -149,18 +149,18 @@ def _daemon_lines(binary: Path, lines: list[str]) -> tuple[list[str], list[str]]
 def test_the_daemon_applies_the_reps_line_to_the_next_row_only_and_echoes_it() -> None:
     row = _row("propagation", 30.0, propagation_uncertainty="first_order_detection_on", ic_pos_au=[1.0, 0.1, 0.05], ic_vel_au_d=[-0.002, 0.017, 0.001])
     line = drive._prop_daemon_line(row)
-    out, echoed = _daemon_lines(_binary(), ["reps 1", line, line])
+    out, echoed = _daemon_lines(_binary(), ["reps 2", line, line])
     assert all(o.startswith("ok") for o in out), out
-    assert echoed == ["reps applied: prop 1", "reps applied: prop 3"]
+    assert echoed == ["reps applied: prop 2", "reps applied: prop 1"]
 
 
 @pytest.mark.skipif(_binary() is None or not _DATA_DIR.exists(), reason="daemon binary or data dir unavailable")
 def test_a_refused_line_does_not_leave_its_reps_count_for_the_next_row() -> None:
-    """`reps 1`, then a prop line the daemon cannot parse, then a good one: the
-    good row runs the default best-of-three, not the count meant for the refused one."""
+    """`reps 2`, then a prop line the daemon cannot parse, then a good one: the
+    good row runs the default, one timed call, not the count meant for the refused one."""
     row = _row("propagation", 30.0, propagation_uncertainty="first_order_detection_on", ic_pos_au=[1.0, 0.1, 0.05], ic_vel_au_d=[-0.002, 0.017, 0.001])
     good = drive._prop_daemon_line(row)
-    out, echoed = _daemon_lines(_binary(), ["reps 1", "prop 1 2 3", good])
+    out, echoed = _daemon_lines(_binary(), ["reps 2", "prop 1 2 3", good])
     assert out[0].startswith("fail"), out
     assert out[1].startswith("ok"), out
-    assert echoed[-1] == "reps applied: prop 3", echoed
+    assert echoed[-1] == "reps applied: prop 1", echoed

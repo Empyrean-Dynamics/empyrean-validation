@@ -67,18 +67,18 @@ def leg(tmp_path, monkeypatch):
     return go, tmp_path, heavy, light, eph
 
 
-def test_the_overridden_row_runs_once_and_every_other_row_keeps_the_default(leg):
+def test_the_overridden_row_runs_its_count_and_every_other_row_keeps_the_default(leg):
     go, tmp, heavy, _light, eph = leg
-    (tmp / "reps.json").write_text(json.dumps([_entry(heavy, 1), _entry(eph, 2)]))
+    (tmp / "reps.json").write_text(json.dumps([_entry(heavy, 2), _entry(eph, 3)]))
     seen = go("--reps-override", str(tmp / "reps.json"))
-    assert seen["prop"] == {60000.0 - 5475.0: 1, 60000.0 - 3650.0: 3}
-    assert seen["eph"] == {60000.0 - 5475.0: 2}
+    assert seen["prop"] == {60000.0 - 5475.0: 2, 60000.0 - 3650.0: 1}
+    assert seen["eph"] == {60000.0 - 5475.0: 3}
 
 
-def test_without_an_override_every_row_runs_the_default_best_of_three(leg):
+def test_without_an_override_every_row_is_timed_once(leg):
     go, *_ = leg
     seen = go()
-    assert set(seen["prop"].values()) == {3} and set(seen["eph"].values()) == {3}
+    assert set(seen["prop"].values()) == {1} and set(seen["eph"].values()) == {1}
 
 
 def test_an_override_for_a_row_not_in_the_input_is_refused_by_name(leg):
@@ -103,7 +103,7 @@ def test_zero_repetitions_and_a_row_listed_twice_are_refused(tmp_path):
 
 def test_a_python_row_with_override_one_calls_the_engine_once(monkeypatch):
     """The plumbing end to end into the engine call: with the stubbed engine
-    call counted, `n_timing_runs=1` is one call and the default is three."""
+    call counted, `n_timing_runs=1` is one call and 3 is three."""
     calls = []
 
     def fake_propagate(**kw):

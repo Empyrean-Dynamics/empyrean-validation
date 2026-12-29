@@ -11,14 +11,15 @@ name: Validation Suite
 #   precheck ─► prep ─┬─► reference ×N ─► assemble ─┬─► empyrean ×N ──────────┐
 #                     │   (light row legs)     │      ├─► external ×N ──────────┤
 #                     │                        └──┐   │   (object legs)         │
-#                     ├─► reference-heavy ×3 ─────┴─► assemble-final ───────────┼─► reduce
-#                     └─► empyrean-heavy ×12 ──────────────────────────────────┘
+#                     ├─► reference-heavy ×N ─────┴─► assemble-final ───────────┼─► reduce
+#                     └─► empyrean-heavy ×N ───────────────────────────────────┘
 #
-#   The heavy propagation row (2020 CD3, dt -5475 d, auto: 42 minutes a run,
-#   timed best of three) is off the critical path: its plan row is built in
-#   prep with no engine call, its rust and channel timing replicas run from
-#   prep in parallel with the light reference, and assemble-final checks the
-#   reference's strip equals the plan everything replayed, failing closed.
+#   A propagation row the cost table marks heavy is off the critical path: its
+#   plan row is built in prep with no engine call, its rust and channel runs
+#   start from prep in parallel with the light reference, and assemble-final
+#   checks the reference's strip equals the plan everything replayed, failing
+#   closed. Every row is timed once and the table marks none heavy today, so
+#   both heavy jobs are skipped.
 #
 #   • prep   — build the engine and harness binaries, sync the kernel set, and
 #              fetch the pinned inputs snapshot (SBDB, Horizons, ADES PSVs)
@@ -39,11 +40,9 @@ name: Validation Suite
 #              artifact. Running all three axes over the whole catalog in ONE
 #              job took 176 min and blew the 180-minute ceiling, discarding
 #              ~3 hours of completed fits (empyrean-qhhw); a leg per object
-#              could not cut the one object holding the 42-minute 2020 CD3
-#              propagation row, which every channel times best of three. That
-#              row is decoupled: its three timing repetitions run on the
-#              reference-heavy legs, one each, and assemble-final checks them
-#              identical and keeps the minimum.
+#              could not cut the one object holding a 42-minute 2020 CD3
+#              propagation row. A row the cost table marks heavy is decoupled
+#              onto the reference-heavy legs.
 #              Legs restore prep's caches read-only and fail on a miss rather
 #              than re-downloading 2 GB of kernels per leg. fail-fast:false, so
 #              one slow leg cannot cancel the others.
@@ -601,9 +600,9 @@ jobs:
   # 47 s), so the schedule is priced from measured costs
   # (fixtures/costs.json, refreshed by PR from a named run), and an object-level
   # leg cannot hold the one object whose single propagation row costs 42
-  # minutes per run, timed best of three. That row is decoupled (prep's heavy
-  # file): its three timing repetitions run on the reference-heavy legs, from
-  # prep, so these light legs no longer wait on it. A stale cost table costs
+  # minutes per run. A row the table marks heavy is decoupled (prep's heavy
+  # file) onto the reference-heavy legs, from prep, so these light legs never
+  # wait on it. A stale cost table costs
   # balance, never results: every candidate row still lands exactly once.
   #
   # fail-fast:false so one slow leg does not cancel the others; `assemble` is
@@ -1121,7 +1120,7 @@ jobs:
     # uncertainty method on every channel; a leg per channel does not fit (run
     # 171, 2026-10-22: python and core were each still replaying at 240
     # minutes), and a leg per object chunk does not either: the chunk holding
-    # 2020 CD3 (one row that costs 42 minutes per run, timed best of three)
+    # 2020 CD3 (one row that costs 42 minutes per run, then timed best of three)
     # was modeled at 284 and 311 minutes for c and cli and both were cancelled
     # at the limit (run 42506609035). Each leg replays only its rows: `make
     # run-<channel> PLAN_PREBUILT=1 LEG=<leg>` asserts the full prebuilt plan
