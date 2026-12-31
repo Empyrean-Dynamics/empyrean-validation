@@ -50,11 +50,17 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 # The harness consumes only PUBLIC crates: the published `empyrean`
 # wrapper (optional, behind the `distribution` feature) supplies the SBDB / Horizons query clients (disk-cached via
 # `cache_dir`) used by the plan generator, and `hyperjet` supplies the
-# linear-algebra kernels the covariance comparison uses. Both are pinned
-# exactly to the release generation this harness version validates, so a
-# checkout of a validation tag reproduces the validation-of-record.
+# linear-algebra kernels the covariance comparison uses. `empyrean` is pinned
+# exactly to the release this harness version validates, so a checkout of a
+# validation tag reproduces the validation-of-record. `hyperjet` is pinned
+# exactly to the version the next reference core runner binds: that runner
+# links this library beside the engine's own hyperjet, and cargo cannot hold
+# two different exact pins of one crate. The functions the harness calls
+# (`linalg::mat_cholesky`, `linalg::mat_symmetric_eigen`, `statistics::chi2_sf`,
+# `statistics::ln_gamma`, `statistics::upper_inc_gamma_reg`) are the same source
+# in 1.15.0 and 1.16.0, so no number in a 0.11.0 report moves with this pin.
 empyrean = { version = "=0.11.0", optional = true }
-hyperjet = "=1.15.0"
+hyperjet = "=1.16.0"
 # EFCC2020 star-catalog debiasing (covariance-realism family): same
 # HEALPix crate the engine's own debiasing uses, so the harness and the
 # engine assign identical tiles for identical positions.

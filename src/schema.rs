@@ -995,6 +995,13 @@ pub struct ValidationResult {
     pub od_iterations: Option<u32>,
     /// Whether the differential corrector reached strict convergence.
     pub od_converged: Option<bool>,
+    /// The engine's fit-acceptability judgement (`AcceptabilityReport::fit_acceptable`):
+    /// the AND of the post-fit quality gates. Kept apart from the raw
+    /// [`od_converged`](Self::od_converged) flag, so a fit that converged but
+    /// is not acceptable reads as exactly that. `None` when the channel
+    /// reported no verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_fit_acceptable: Option<bool>,
     /// Post-fit RMS of RA residuals (arcsec).
     pub od_rms_ra_arcsec: Option<f64>,
     /// Post-fit RMS of Dec residuals (arcsec).
@@ -1169,6 +1176,92 @@ pub struct ValidationResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub od_joint_covariance_width: Option<u32>,
 
+    /// The fit's own epoch (MJD TDB): where the posterior stands. Equal to
+    /// the delivered orbit's epoch unless the date asked lay outside the
+    /// data and the orbit is the engine's flight of the posterior to it
+    /// ([`od_delivery`](Self::od_delivery) `"transported"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_fit_epoch_mjd_tdb: Option<f64>,
+    /// How the orbit was delivered at the date asked: `"solved"` (the fit
+    /// solved there) or `"transported"` (the engine flew the posterior
+    /// there). `None` when the channel did not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_delivery: Option<String>,
+    /// The method tag of a transported delivery's row
+    /// (`first_order`, `second_order`, `sigma_point`, `monte_carlo`,
+    /// `gaussian_mixture`), as the engine resolved it. `None` on a solved
+    /// delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_transport_method: Option<String>,
+    /// Why an `auto` transport carries the method it does: the engine's
+    /// own statement of the row verdict, the destruction probability or the
+    /// component verdict that climbed it. `None` under an explicit method and on a
+    /// solved delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_transport_auto_basis: Option<String>,
+    /// The body each published possible destruction belongs to (the
+    /// engine's origin name), parallel to
+    /// [`od_destruction_epochs_mjd_tdb`](Self::od_destruction_epochs_mjd_tdb) and
+    /// [`od_destruction_probabilities`](Self::od_destruction_probabilities).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub od_destruction_bodies: Vec<String>,
+    /// The epoch (MJD TDB) of each published possible destruction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub od_destruction_epochs_mjd_tdb: Vec<f64>,
+    /// The destruction probability of the posterior (the probability
+    /// that the object was destroyed, below the loss surface, at the encounter)
+    /// at each published encounter, as villeneuve states it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub od_destruction_probabilities: Vec<f64>,
+    /// The bound beside each [`od_destruction_probabilities`](Self::od_destruction_probabilities)
+    /// entry, parallel to it: the destruction probability over every perigee
+    /// of a capture, on which the engine decides. The estimate counts each
+    /// capture once by its largest perigee probability; the two are equal past no
+    /// capture. Empty on a file written before the bound existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub od_destruction_probabilities_upper: Vec<f64>,
+    /// First moment of the delivered row less its nominal (the state
+    /// part), when the delivered row is a sampled one whose mean is not
+    /// its nominal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_covariance_mean_offset: Option<[f64; 6]>,
+
+    /// The residual half of the fit verdict
+    /// (`AcceptabilityReport::residuals_acceptable`):
+    /// [`od_fit_acceptable`](Self::od_fit_acceptable) is this AND
+    /// [`od_kept_coverage_ok`](Self::od_kept_coverage_ok).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_residuals_acceptable: Option<bool>,
+    /// Whether the rows the fit kept represent enough of the arc
+    /// (`AcceptabilityReport::kept_coverage_ok`): `false` when a whole
+    /// stretch of the arc was abandoned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_kept_coverage_ok: Option<bool>,
+    /// The fraction of the arc the kept rows represent
+    /// (`AcceptabilityReport::kept_coverage_value`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_kept_coverage_value: Option<f64>,
+    /// The threshold the coverage is judged against
+    /// (`AcceptabilityReport::kept_coverage_threshold`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_kept_coverage_threshold: Option<f64>,
+    /// What the captured-object selection tried and delivered
+    /// (`ODResult::non_grav_selection`), as one statement: the capture
+    /// check's verdict, the model delivered and each candidate's outcome.
+    /// `None` when the fit ran no selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_non_grav_selection: Option<String>,
+    /// \\(C_R A/m\\) of a delivered radial fit (`ODResult::cr_area_to_mass`),
+    /// m^2/kg: the product of the radiation-pressure coefficient and the
+    /// area-to-mass ratio, not the area-to-mass ratio. `None` when the fit
+    /// delivered no radial solution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_cr_area_to_mass: Option<f64>,
+    /// One standard deviation of
+    /// [`od_cr_area_to_mass`](Self::od_cr_area_to_mass), m^2/kg.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_cr_area_to_mass_sigma: Option<f64>,
+
     // ── Test-configuration axis ─────────────────────────────────────
     /// The uncertainty method **requested** for this row. One of the
     /// [`uncertainty_modes`] tags — the seven-way method axis the plan carries
@@ -1296,6 +1389,52 @@ pub struct ValidationResult {
     /// Mixture components the engine refused to linearize on the sky.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mix_n_sky_linearization_refused: Option<u32>,
+    /// The weight of every member that flew and resolved its encounter,
+    /// the zone-missed ones included (the denominator of a target-plane
+    /// mixture's impact probability).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mix_weight_flown: Option<f64>,
+    /// Members that never reached the close-approach zone the split was
+    /// taken at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mix_n_zone_missed: Option<u32>,
+    /// The retained split depth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mix_retained_depth: Option<u8>,
+    /// The value the splitter acted on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mix_split_criterion: Option<f64>,
+
+    // ── Destruction probability (propagation rows) ─────────────────
+    /// The best estimate of the destruction probability of the delivered
+    /// row (the probability that the object was destroyed, its uncertainty
+    /// below the loss surface, at the encounter named by the largest bound
+    /// on the row; each capture counted once by its largest perigee
+    /// probability). Every statement the engine made rides `notes`; this and the
+    /// fields below carry the one with the largest bound. `None` when the
+    /// engine stated no destruction probability for the row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destruction_probability: Option<f64>,
+    /// The bound beside
+    /// [`destruction_probability`](Self::destruction_probability): the
+    /// destruction probability over every perigee of a capture, on which the
+    /// engine decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destruction_probability_upper: Option<f64>,
+    /// The onset (MJD TDB) of the rows the statement qualifies: the first
+    /// perigee of a capture at which the bound is too large, which can
+    /// precede the perigee the statement names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destruction_onset_mjd_tdb: Option<f64>,
+    /// How many perigees of the capture the statement counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destruction_n_perigees: Option<u32>,
+    /// `Some(true)` when the engine could not measure the destruction
+    /// probability at a perigee of a captured object (the method has no disc
+    /// there): the row's destruction probability is unknown, never zero. Rides
+    /// beside the numbers above, which a measured statement on the same row may fill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destruction_probability_not_measured: Option<bool>,
 
     // ── External-reference comparisons ──────────────────────────────
     /// |ASSIST − Horizons| in km. ASSIST is an independent N-body
@@ -2605,6 +2744,7 @@ impl ValidationResult {
             n_obs_used: None,
             od_iterations: None,
             od_converged: None,
+            od_fit_acceptable: None,
             od_rms_ra_arcsec: None,
             od_rms_dec_arcsec: None,
             od_rms_combined_arcsec: None,
@@ -2642,6 +2782,22 @@ impl ValidationResult {
             od_solve_for_used: None,
             od_warnings: Vec::new(),
             od_joint_covariance_width: None,
+            od_fit_epoch_mjd_tdb: None,
+            od_delivery: None,
+            od_transport_method: None,
+            od_transport_auto_basis: None,
+            od_destruction_bodies: Vec::new(),
+            od_destruction_epochs_mjd_tdb: Vec::new(),
+            od_destruction_probabilities: Vec::new(),
+            od_destruction_probabilities_upper: Vec::new(),
+            od_covariance_mean_offset: None,
+            od_residuals_acceptable: None,
+            od_kept_coverage_ok: None,
+            od_kept_coverage_value: None,
+            od_kept_coverage_threshold: None,
+            od_non_grav_selection: None,
+            od_cr_area_to_mass: None,
+            od_cr_area_to_mass_sigma: None,
             propagation_uncertainty: None,
             input_cov_source: None,
             input_cov: None,
@@ -2657,6 +2813,15 @@ impl ValidationResult {
             mix_n_unresolved: None,
             mix_n_curvature_refused: None,
             mix_n_sky_linearization_refused: None,
+            mix_weight_flown: None,
+            mix_n_zone_missed: None,
+            mix_retained_depth: None,
+            mix_split_criterion: None,
+            destruction_probability: None,
+            destruction_probability_upper: None,
+            destruction_onset_mjd_tdb: None,
+            destruction_n_perigees: None,
+            destruction_probability_not_measured: None,
             assist_vs_horizons_km: None,
             emp_vs_assist_km: None,
             assist_time_ms: None,
@@ -3815,6 +3980,95 @@ mod tests {
         assert!(s.contains("mix_n_sky_linearization_refused"));
         let r2: ValidationResult = serde_json::from_str(&s).unwrap();
         assert_eq!(r, r2);
+    }
+
+    /// The destruction-probability bound, onset and not-measured fields are optional on read
+    /// (a file written before them reads with each empty) and omitted when
+    /// empty (those bytes are unchanged), and a populated row round-trips.
+    #[test]
+    fn destruction_probability_bound_fields_read_old_files_and_round_trip() {
+        let none = ValidationResult::empty();
+        let s_none = serde_json::to_string(&none).unwrap();
+        for key in [
+            "od_destruction_probabilities_upper",
+            "\"destruction_probability\"",
+            "destruction_probability_upper",
+            "destruction_onset_mjd_tdb",
+            "destruction_n_perigees",
+            "destruction_probability_not_measured",
+        ] {
+            assert!(!s_none.contains(key), "{key} must be omitted when empty");
+        }
+        // An old file has none of the keys and still reads, each empty.
+        let old: ValidationResult = serde_json::from_str(&s_none).unwrap();
+        assert!(old.od_destruction_probabilities_upper.is_empty());
+        assert_eq!(old.destruction_probability_upper, None);
+        assert_eq!(old.destruction_probability_not_measured, None);
+
+        let mut r = ValidationResult::empty();
+        r.od_destruction_probabilities = vec![0.139];
+        r.od_destruction_probabilities_upper = vec![0.506];
+        r.destruction_probability = Some(0.139);
+        r.destruction_probability_upper = Some(0.506);
+        r.destruction_onset_mjd_tdb = Some(61000.125);
+        r.destruction_n_perigees = Some(5);
+        r.destruction_probability_not_measured = Some(true);
+        let s = serde_json::to_string(&r).unwrap();
+        for key in [
+            "od_destruction_probabilities_upper",
+            "destruction_onset_mjd_tdb",
+            "destruction_n_perigees",
+        ] {
+            assert!(s.contains(key), "{key}");
+        }
+        let r2: ValidationResult = serde_json::from_str(&s).unwrap();
+        assert_eq!(r, r2);
+    }
+
+    /// The fit-verdict, transport, destruction and mixture-detail fields are
+    /// channel outputs, not plan inputs: none may be carried into the plan or be
+    /// a cleared plan key.
+    #[test]
+    fn engine_verdict_fields_are_not_carried_into_the_plan() {
+        let keys = [
+            "od_fit_acceptable",
+            "od_fit_epoch_mjd_tdb",
+            "od_delivery",
+            "od_transport_method",
+            "od_transport_auto_basis",
+            "od_destruction_bodies",
+            "od_destruction_epochs_mjd_tdb",
+            "od_destruction_probabilities",
+            "od_destruction_probabilities_upper",
+            "od_covariance_mean_offset",
+            "od_residuals_acceptable",
+            "od_kept_coverage_ok",
+            "od_kept_coverage_value",
+            "od_kept_coverage_threshold",
+            "od_non_grav_selection",
+            "od_cr_area_to_mass",
+            "od_cr_area_to_mass_sigma",
+            "mix_weight_flown",
+            "mix_n_zone_missed",
+            "mix_retained_depth",
+            "mix_split_criterion",
+            "destruction_probability",
+            "destruction_probability_upper",
+            "destruction_onset_mjd_tdb",
+            "destruction_n_perigees",
+            "destruction_probability_not_measured",
+        ];
+        assert_eq!(keys.len(), 26);
+        for key in keys {
+            assert!(
+                !crate::plan::PLAN_CARRIED_KEYS.contains(&key),
+                "{key} must not be in the plan contract"
+            );
+            assert!(
+                !crate::plan::PLAN_CLEARED_KEYS.contains(&key),
+                "{key} must not be a cleared plan key either"
+            );
+        }
     }
 
     /// The per-method output fields are channel outputs, not plan inputs; they
