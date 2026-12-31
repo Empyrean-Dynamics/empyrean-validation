@@ -323,9 +323,11 @@ committing.
 
 ### What the current pins validate
 
-The committed manifests pin **empyrean `0.11.0`** (crates.io and PyPI)
-and **hyperjet `1.15.0`**, against the **empyrean-core `0.11.1`** reference
-channel (villeneuve 1.26.5, scott 1.19.5). Four properties of that
+The committed manifests pin **empyrean `0.11.0`** (crates.io and PyPI),
+against the **empyrean-core `0.11.1`** reference channel (villeneuve 1.26.5,
+scott 1.19.5, hyperjet 1.15.0). The harness's own linear algebra is
+**hyperjet `1.16.0`**, the version the next reference core runner binds; the
+functions it calls are the same source in both. Four properties of that
 generation shape how a run is set up:
 
 - **Every time crosses the distribution's API with its scale.** The Rust
